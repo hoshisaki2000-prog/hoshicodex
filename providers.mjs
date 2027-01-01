@@ -221,7 +221,7 @@ function validModel(value) {
 
 function forwardedHeaders(headers) {
   const allowed = ['user-agent', 'originator', 'accept', 'openai-beta', 'version',
-    'session-id', 'thread-id', 'conversation-id', 'session_id', 'conversation_id',
+    'session-id', 'thread-id', 'conversation-id', 'session_id', 'thread_id', 'conversation_id',
     'x-client-request-id', 'x-openai-internal-codex-responses-lite'];
   return Object.fromEntries(Object.entries(headers).filter(([name]) =>
     allowed.includes(name) || name.startsWith('x-codex-')));
@@ -316,6 +316,37 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
   const progressEvents = new EventTarget();
   const retryEvents = new EventTarget();
   const onProgress = () => progressEvents.dispatchEvent(new Event('progress'));
+  let mainThread;
+  let contextUsage;
+  let contextCompacting = false;
+  let snapshotPending = false;
+  const snapshotWaiters = new Set();
+  function contextUpdated() {
+    snapshotPending = false;
+    for (const resolve of snapshotWaiters) resolve();
+  }
+  function isMainRequest(req) {
+    const identities = ['session_id', 'session-id', 'thread_id', 'thread-id',
+      'conversation_id', 'conversation-id'].map(name => req.headers[name]).filter(value => value !== undefined);
+    return !probe && mainThread && req.url === '/v1/responses' && identities.length > 0 &&
+      identities.every(value => typeof value === 'string' && value === mainThread);
+  }
+  async function awaitContextSnapshot(stop) {
+    if (!snapshotPending || contextCompacting) return;
+    await new Promise((resolve, reject) => {
+      const finish = () => { cleanup(); resolve(); };
+      const abort = () => { cleanup(); reject(stop.reason); };
+      const timer = setTimeout(finish, 250);
+      function cleanup() {
+        clearTimeout(timer);
+        snapshotWaiters.delete(finish);
+        stop.removeEventListener('abort', abort);
+      }
+      snapshotWaiters.add(finish);
+      stop.addEventListener('abort', abort, { once: true });
+      if (stop.aborted) abort();
+    });
+  }
   function onFailure(event) {
     handle.error = streamError(event);
     // Once generated output has been exposed, retrying could repeat tool work.
@@ -339,6 +370,21 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
     const stop = AbortSignal.any(signals);
     async function relay() {
       const body = await parseBody(req, 48 * 1024 * 1024);
+      const mainRequest = isMainRequest(req);
+      const onCompleted = () => { if (mainRequest && !contextCompacting) snapshotPending = true; };
+      if (mainRequest) {
+        // stdout usage notifications and HTTP requests use separate transports.
+        // Wait for the completed response's snapshot, rather than racing the
+        // next tool follow-up against a single event-loop tick. Older wrappers
+        // that omit usage still proceed after a short, bounded wait.
+        await awaitContextSnapshot(stop);
+        if (!contextCompacting && contextUsage && contextUsage.used >= contextUsage.limit * 0.85) {
+          const error = new ProviderError('上下文即将用满，正在准备压缩后继续。');
+          error.contextWindowExceeded = true;
+          error.preemptiveCompaction = true;
+          throw error;
+        }
+      }
       body.model = profile.model;
       if (probe && instructions) {
         body.tools = [];
@@ -376,7 +422,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
           onRetry: detail => retryEvents.dispatchEvent(new CustomEvent('retry', { detail })) });
       if (profile.protocol === 'chat') {
         if (req.url !== '/v1/responses') throw new ProviderError('此模型暂不支持压缩上下文，请新建对话。');
-        return send(body, stop, () => handleChat({ body, res, probe, request: chatRequest, onProgress, onFailure }));
+        return send(body, stop, () => handleChat({ body, res, probe, request: chatRequest, onProgress, onFailure, onCompleted }));
       }
       async function chatRequest(payload) {
         const upstream = await post('/chat/completions', payload);
@@ -400,7 +446,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
       }
       res.writeHead(upstream.statusCode, resultHeaders);
       const source = !compact && resultHeaders['content-type'].includes('text/event-stream')
-        ? Readable.from(responseStream(upstream, { onProgress, onFailure }), { objectMode: false }) : upstream;
+        ? Readable.from(responseStream(upstream, { onProgress, onFailure, onCompleted }), { objectMode: false }) : upstream;
       const text = Readable.from(redact(source, secret), { objectMode: false });
       await pipeline(probe ? probeEvents(text) : text, res);
     }
@@ -424,6 +470,23 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
   });
   const handle = {
     token, failureSignal: failure.signal, progressEvents, retryEvents,
+    setContextState({ threadId, usage, compacting } = {}) {
+      if (!threadId) {
+        contextUsage = undefined;
+        contextCompacting = false;
+        contextUpdated();
+        return;
+      }
+      if (typeof threadId !== 'string') return;
+      mainThread ??= threadId;
+      if (threadId !== mainThread) return;
+      // Each snapshot replaces the previous usage, including a compaction's
+      // explicit absence of usage. Never inherit a stale full context window.
+      contextUsage = Number.isSafeInteger(usage?.used) && usage.used >= 0 &&
+        Number.isSafeInteger(usage?.limit) && usage.limit > 0 ? { used: usage.used, limit: usage.limit } : undefined;
+      contextCompacting = compacting === true;
+      contextUpdated();
+    },
     close() {
       lifetime.abort();
       server.close();

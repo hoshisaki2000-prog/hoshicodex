@@ -257,3 +257,33 @@ test('queued work receives only the latest usage from the same account, model an
   assert.equal(changed.turn.contextUsage, undefined);
   changed.complete();
 });
+
+test('stopping after compaction and reopening a chat never restores an older full window', async t => {
+  const f = fixture(t);
+  const alice = f.open('alice');
+  const chat = await send(alice, 'fill the context');
+  const first = await f.call(0);
+  first.turn.onEvent({ type: 'thread', threadId: 'alice-thread' });
+  first.turn.onEvent({ type: 'details', details: { usage: { used: 90_000, limit: 100_000 } } });
+  first.complete();
+  await new Promise(setImmediate);
+  assert.deepEqual((await alice.request('chats/' + chat.id)).chat.usage, { used: 90_000, limit: 100_000 });
+  await send(alice, 'compact then continue', { chatId: chat.id });
+  const second = await f.call(1);
+  assert.deepEqual(second.turn.contextUsage, { used: 90_000, limit: 100_000 });
+  second.turn.onEvent({ type: 'details', details: {
+    activity: [{ seq: 1, kind: 'compact', status: 'completed' }] } });
+  await alice.request('chats/' + chat.id + '/stop', {});
+  assert.equal((await alice.request('chats/' + chat.id)).chat.usage, null);
+  await alice.close();
+  const reopened = f.open('alice');
+  const saved = await reopened.request('chats/' + chat.id);
+  assert.equal(saved.chat.usage, null);
+  assert.deepEqual(saved.messages.find(message => message.role === 'assistant').details.usage,
+    { used: 90_000, limit: 100_000 }, 'historical usage remains available on its original message');
+  await send(reopened, 'continue existing work', { chatId: chat.id });
+  const third = await f.call(2);
+  assert.equal(third.turn.threadId, 'alice-thread');
+  assert.equal(third.turn.contextUsage, undefined);
+  third.complete();
+});

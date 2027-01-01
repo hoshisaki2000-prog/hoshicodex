@@ -520,7 +520,7 @@ function watch(id) {
     lastSnapshot = performance.now();
     const follow = prefs.local.autoScroll && nearEnd();
     messages[messages.length - 1] = message;
-    if (message.details.usage && message.details.usage.used !== chat.usage?.used) {
+    if (JSON.stringify(message.details.usage ?? null) !== JSON.stringify(chat.usage ?? null)) {
       chat.usage = message.details.usage;
       updateInfo();
     }

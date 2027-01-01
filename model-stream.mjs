@@ -69,6 +69,9 @@ export async function* responseStream(stream, options) {
     try { event = JSON.parse(value); }
     catch { throw new ModelStreamError('模型服务返回了无效的流式数据，请检查接口协议。'); }
     if (['response.failed', 'response.incomplete', 'error'].includes(event?.type)) options?.onFailure?.(event);
+    // Notify before publishing the final event delimiter. The CLI cannot report
+    // this response's usage until it has consumed that complete SSE event.
+    if (event?.type === 'response.completed') options?.onCompleted?.();
     yield line + '\n';
     if (['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event?.type)) return;
   }

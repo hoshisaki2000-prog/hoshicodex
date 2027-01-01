@@ -150,15 +150,23 @@ export async function runRootTurn(turn, access) {
   return runWithAccess(turn, access);
 }
 
-async function runWithAccess({ provider, ...turn }, rootAccess) {
+// A site-owned administrator runner may retain its existing host-account socket.
+// The trusted transport is a separate argument, never an option in turn data.
+export async function runLegacyHostTurn(turn, socketPath) {
+  if (typeof socketPath !== 'string' || !isAbsolute(socketPath)) throw new Error('宿主执行通道无效。');
+  if (turn.ephemeral) return runTurn(turn);
+  return runWithAccess(turn, undefined, socketPath);
+}
+
+async function runWithAccess({ provider, ...turn }, rootAccess, legacyHostSocket) {
   if (!provider) throw new Error('请先选择提供商。');
   const instructions = [turn.instructions, modeInstructions.get(turn.mode)].filter(Boolean).join('\n\n');
-  if (!rootAccess && process.env.NODE_ENV !== 'test' && !sandboxStatus().available) {
+  if (!rootAccess && !legacyHostSocket && process.env.NODE_ENV !== 'test' && !sandboxStatus().available) {
     return runTextTurn({ provider, ...turn, instructions });
   }
   const relay = await provider.openRelay(turn.signal, instructions);
   try {
-    await executeTurn({ ...turn, model: provider.model, relay, rootAccess });
+    await executeTurn({ ...turn, model: provider.model, relay, rootAccess, legacyHostSocket });
   } catch (error) {
     if (error.name === 'AbortError' || error instanceof ReconnectTimeoutError || error instanceof ContextCompactionError) throw error;
     throw relay.error || error;
@@ -170,7 +178,7 @@ async function runWithAccess({ provider, ...turn }, rootAccess) {
 async function executeTurn({
   cwd, threadId, prompt = '', images = [], model, effort, fastMode, onEvent, signal, relay,
   readOnly = false, ephemeral = false, codexHome, mode, messages = [], home = process.env.HOME,
-  rootAccess, contextUsage,
+  rootAccess, legacyHostSocket, contextUsage,
 }) {
   const planning = mode === 'plan';
   const manageContext = Boolean(threadId) && !ephemeral && validContextUsage(contextUsage);
@@ -178,8 +186,9 @@ async function executeTurn({
   // Explicitly restore default mode when continuing with an implementation.
   const setMode = planning || Boolean(threadId);
   if (planning) readOnly = true;
-  const sandbox = rootAccess ? 'danger-full-access' : readOnly ? 'read-only' : 'workspace-write';
-  const policy = rootAccess ? { type: 'dangerFullAccess' } : readOnly ? { type: 'readOnly', networkAccess: false } : {
+  const privileged = Boolean(rootAccess || (legacyHostSocket && !readOnly));
+  const sandbox = privileged ? 'danger-full-access' : readOnly ? 'read-only' : 'workspace-write';
+  const policy = privileged ? { type: 'dangerFullAccess' } : readOnly ? { type: 'readOnly', networkAccess: false } : {
     type: 'workspaceWrite', writableRoots: [], networkAccess: false,
     excludeTmpdirEnvVar: true, excludeSlashTmp: true,
   };
@@ -216,13 +225,15 @@ async function executeTurn({
   ];
   // A legacy service may still point CODEX_BIN at the old single-user wrapper.
   // Production tasks always use the sandbox shipped in this application.
-  const command = rootAccess
+  const command = legacyHostSocket
+    ? { command: '/usr/bin/socat', args: ['-t5', 'STDIO', 'UNIX-CONNECT:' + legacyHostSocket] }
+    : rootAccess
     ? { command: process.execPath, args: [fileURLToPath(new URL('./admin-client.mjs', import.meta.url))] }
     : process.env.NODE_ENV === 'test' && process.env.CODEX_BIN
     ? { command: process.env.CODEX_BIN, args }
     : codexCommand(args, { home, codexHome, cwd, dataHome: process.env.HOME });
   const child = spawn(command.command, command.args, {
-    cwd,
+    cwd: legacyHostSocket ? undefined : cwd,
     env: {
       ...childEnv(home, codexHome), CODEX_PANEL_SESSION: relay.token,
       NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
@@ -242,18 +253,29 @@ async function executeTurn({
   let stopping = false;
   let compacting;
   let automaticCompaction;
+  let relayContextUsage = manageContext ? contextUsage : undefined;
   const retiredTurns = new Set();
   let recovered = false;
+  let preemptiveRecoveryReady = false;
   let compactTimer;
   let startTimer;
   let reconnectTimer;
   let upstreamRetrying = false;
+  let lastVisibleProgress = Date.now();
+  let generationReported = false;
   let interruptTimer;
   let terminateTimer;
   let killTimer;
 
   function send(message) {
     if (child.stdin.writable) child.stdin.write(JSON.stringify(message) + '\n');
+  }
+
+  function syncContextState() {
+    if (!ephemeral && activeThread) relay.setContextState?.({
+      threadId: activeThread, usage: relayContextUsage,
+      compacting: Boolean(compacting || automaticCompaction),
+    });
   }
 
   function killGroup(signalName) {
@@ -289,7 +311,15 @@ async function executeTurn({
     reconnectTimer = undefined;
     // An earlier failed attempt must not replace a later error after recovery.
     relay.error = undefined;
-    if (announce) onEvent({ type: 'status', text: '已重新连接，正在继续处理' });
+    if (announce) {
+      visibleProgress();
+      onEvent({ type: 'status', text: '已重新连接，正在继续处理' });
+    }
+  }
+
+  function visibleProgress() {
+    lastVisibleProgress = Date.now();
+    generationReported = false;
   }
 
   function modelProgress(method, params) {
@@ -304,6 +334,7 @@ async function executeTurn({
   }
 
   function startTurn(id, turnInput) {
+    visibleProgress();
     clearTimeout(startTimer);
     startTimer = setTimeout(() => finish(new Error('Codex 启动超时。'), true), 60_000);
     send({
@@ -327,10 +358,17 @@ async function executeTurn({
       '上下文压缩超时，已停止本轮。已完成的操作会保留，请稍后重试或新建对话。'), true), 120_000);
   }
 
+  function contextRecoveryAvailable() {
+    return !recovered || (relay.error?.preemptiveCompaction && preemptiveRecoveryReady);
+  }
+
   function beginCompaction(reason, beforePrompt = false) {
-    if (stopping || recovered || compacting) return false;
+    if (stopping || compacting || !contextRecoveryAvailable()) return false;
     recovered = true;
+    preemptiveRecoveryReady = false;
     compacting = { beforePrompt, turnId: undefined, acknowledged: false, completed: false };
+    relayContextUsage = undefined;
+    syncContextState();
     failure = undefined;
     relay.error = undefined;
     reconnected(false);
@@ -349,6 +387,9 @@ async function executeTurn({
     if (completedTurn) retiredTurns.add(completedTurn);
     compacting = undefined;
     automaticCompaction = undefined;
+    preemptiveRecoveryReady = false;
+    relayContextUsage = undefined;
+    syncContextState();
     clearTimeout(compactTimer);
     compactTimer = undefined;
     failure = undefined;
@@ -365,7 +406,7 @@ async function executeTurn({
     if (error) {
       if (id === 2 && threadId) return finish(new Error('无法恢复这段 Codex 对话，请检查会话是否可用。'));
       if (id === 5) return finish(new ContextCompactionError('上下文压缩失败，请稍后重试或新建对话。'));
-      if ((id === 3 || id === 6) && !recovered && (contextFailure(error.data) || contextFailure(relay.error))) {
+      if ((id === 3 || id === 6) && contextRecoveryAvailable() && (contextFailure(error.data) || contextFailure(relay.error))) {
         // A rejected turn/start never accepted the new prompt. Submit that
         // original input after compaction, rather than a generic continuation.
         if (beginCompaction('对话上下文已满，正在压缩后继续', true)) return;
@@ -383,7 +424,8 @@ async function executeTurn({
           sandbox,
           modelProvider: 'panel',
           config: {
-            ...(manageContext ? { model_auto_compact_token_limit: Math.floor(contextUsage.limit * 0.85) } : {}),
+            ...(manageContext ? { model_auto_compact_token_limit: Math.floor(contextUsage.limit * 0.85),
+              model_auto_compact_token_limit_scope: 'total' } : {}),
             sandbox_workspace_write: {
               network_access: false, writable_roots: [],
               exclude_tmpdir_env_var: true, exclude_slash_tmp: true,
@@ -397,10 +439,11 @@ async function executeTurn({
         return finish(new Error('Codex 会话标识无效。'));
       }
       if (result.approvalPolicy !== 'never' || result.sandbox?.type !== policy.type ||
-          (!rootAccess && result.sandbox.networkAccess !== false)) {
+          (!privileged && result.sandbox.networkAccess !== false)) {
         return finish(new Error('无法应用所选的 Codex 执行权限。'));
       }
       onEvent({ type: 'thread', threadId: activeThread });
+      syncContextState();
       if (stopping) return;
       if (manageContext && contextUsage.used >= contextUsage.limit * 0.85) {
         beginCompaction('上下文即将用满，正在提前压缩', true);
@@ -431,6 +474,9 @@ async function executeTurn({
         if (compacting.acknowledged && !compacting.turnId) completeCompaction();
       } else if (automaticCompaction) {
         automaticCompaction = undefined;
+        preemptiveRecoveryReady = false;
+        relayContextUsage = undefined;
+        syncContextState();
         clearTimeout(compactTimer);
         compactTimer = undefined;
         details.turnEvent(method, params);
@@ -441,7 +487,15 @@ async function executeTurn({
     if (method === 'thread/tokenUsage/updated') {
       // Compatible app-server wrappers may omit turnId on this thread-scoped
       // notification. Never accept another thread's usage or retired turns.
-      if (!compacting && !automaticCompaction && (!params.turnId || params.turnId === turnId)) details.turnEvent(method, params);
+      if (!compacting && !automaticCompaction && (!params.turnId || params.turnId === turnId)) {
+        const usage = { used: params.tokenUsage?.last?.totalTokens, limit: params.tokenUsage?.modelContextWindow };
+        relayContextUsage = validContextUsage(usage) ? usage : undefined;
+        // Only fresh, scoped usage may authorize another proactive recovery.
+        // Repeated context errors without progress retain the single-attempt guard.
+        preemptiveRecoveryReady = Boolean(relayContextUsage && usage.used >= usage.limit * 0.85);
+        syncContextState();
+        details.turnEvent(method, params);
+      }
       return;
     }
     if (method === 'turn/started') {
@@ -459,11 +513,17 @@ async function executeTurn({
       if (method === 'item/started') {
         if (!compacting) {
           automaticCompaction = params.item.id;
+          preemptiveRecoveryReady = false;
+          relayContextUsage = undefined;
+          syncContextState();
           onEvent({ type: 'status', text: '上下文即将用满，正在压缩' });
         }
         compactDeadline();
       } else if (method === 'item/completed' && !compacting && automaticCompaction) {
         automaticCompaction = undefined;
+        preemptiveRecoveryReady = false;
+        relayContextUsage = undefined;
+        syncContextState();
         clearTimeout(compactTimer);
         compactTimer = undefined;
         onEvent({ type: 'status', text: '上下文已压缩，正在继续' });
@@ -472,7 +532,10 @@ async function executeTurn({
     // This deadline covers only a broken model connection. Metadata, repeated
     // retry notices and unrelated child threads cannot keep it alive. Actual
     // model/tool progress ends it, so long commands keep their normal limits.
-    if (modelProgress(method, params)) reconnected();
+    if (modelProgress(method, params)) {
+      reconnected();
+      if (!method.startsWith('item/reasoning/') && params.item?.type !== 'reasoning') visibleProgress();
+    }
     if (method === 'item/started' && isToolItem(params.item)) answer.beforeTool();
     details.turnEvent(method, params);
     switch (method) {
@@ -500,8 +563,8 @@ async function executeTurn({
         if (params.turn.status === 'interrupted') return finish(aborted());
         if (params.turn.status !== 'completed') {
           if (compacting) return finish(new ContextCompactionError('上下文压缩失败，请稍后重试或新建对话。'));
-          if (!recovered && (contextFailure(relay.error) || contextFailure(failure) || contextFailure(params.turn.error))) {
-            if (beginCompaction(relay.error?.sessionTurnLimitExceeded
+          if (contextRecoveryAvailable() && (contextFailure(relay.error) || contextFailure(failure) || contextFailure(params.turn.error))) {
+            if (beginCompaction(relay.error?.preemptiveCompaction ? '上下文即将用满，正在提前压缩' : relay.error?.sessionTurnLimitExceeded
               ? '会话已达回复上限，正在压缩上下文' : '对话上下文已满，正在压缩后继续')) return;
           }
           return finish(failure || turnError(params.turn.error));
@@ -522,8 +585,15 @@ async function executeTurn({
     reconnected();
     if (upstreamRetrying) {
       upstreamRetrying = false;
+      visibleProgress();
       onEvent({ type: 'status', text: '上游连接已恢复，正在继续处理' });
     }
+    // Semantic relay signals contain no model text. Announce a quiet, active
+    // generation once, without replacing the compaction phase or restarting work.
+    if (!turnId || compacting || automaticCompaction || generationReported ||
+        Date.now() - lastVisibleProgress < 20_000) return;
+    generationReported = true;
+    onEvent({ type: 'status', text: '模型持续生成中' });
   };
   const relayRetry = event => {
     if (stopping) return;
@@ -562,7 +632,10 @@ async function executeTurn({
   const closed = new Promise(resolve => child.once('close', resolve));
   const capabilities = setMode ? { experimentalApi: true } : undefined;
   if (relay.failureSignal?.aborted) relayFailure();
-  else send({ id: 1, method: 'initialize', params: { clientInfo, capabilities } });
+  else {
+    if (legacyHostSocket) send([relay.token, args]);
+    send({ id: 1, method: 'initialize', params: { clientInfo, capabilities } });
+  }
   await closed;
   signal?.removeEventListener('abort', abort);
   relay.failureSignal?.removeEventListener('abort', relayFailure);

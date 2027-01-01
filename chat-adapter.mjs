@@ -180,7 +180,7 @@ function usage(info) {
   };
 }
 
-async function relay(upstream, res, model, tools, probe, onProgress, onFailure) {
+async function relay(upstream, res, model, tools, probe, onProgress, onFailure, onCompleted) {
   const response = {
     id: 'resp_' + randomUUID(), object: 'response', status: 'in_progress',
     created_at: Math.floor(Date.now() / 1000), model, output: [],
@@ -245,10 +245,11 @@ async function relay(upstream, res, model, tools, probe, onProgress, onFailure) 
   }
   response.status = 'completed';
   response.usage = usage(tokens);
+  onCompleted?.();
   emit('response.completed', { response });
 }
 
-export async function handleChat({ body, res, request, probe = false, onProgress, onFailure }) {
+export async function handleChat({ body, res, request, probe = false, onProgress, onFailure, onCompleted }) {
   const tools = probe ? new Map() : decodeTools(body);
   const upstream = await request(toChat(body, tools));
   const cancel = () => upstream.destroy();
@@ -261,7 +262,7 @@ export async function handleChat({ body, res, request, probe = false, onProgress
       res.end(JSON.stringify({ error: { message: '模型服务拒绝请求。', type: 'api_error' } }));
       return;
     }
-    await relay(upstream, res, body.model, tools, probe, onProgress, onFailure);
+    await relay(upstream, res, body.model, tools, probe, onProgress, onFailure, onCompleted);
     res.end();
   } catch (error) {
     if (error instanceof ModelStreamError) throw error;
