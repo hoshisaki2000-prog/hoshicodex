@@ -1,6 +1,6 @@
 import { createUpdates } from './update-ui.js';
 
-const names = {connection:'工作区连接', providers:'API 提供商', editor:'编写器与任务', behavior:'对话与权限', appearance:'外观与操作', security:'账户与安全', updates:'检查更新'};
+const names = {connection:'工作区连接', providers:'API 提供商', editor:'编写器与任务', behavior:'对话与权限', appearance:'外观与操作', security:'账户与安全', users:'成员管理', updates:'检查更新'};
 const effortNames = {low:'低', medium:'中', high:'高'};
 const themeNames = {light:'浅色',dark:'深色',system:'跟随系统'};
 const protocols = {responses:'Responses',chat:'Chat Completions'};
@@ -24,6 +24,9 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   const modelSummary = el('small','','正在加载模型…');
   const overviewValues = {};
   let active;
+  let account;
+  const admin = () => account?.role === 'admin';
+  const localKey = () => account ? 'codex-ui:' + account.id : 'codex-ui';
   let providers = [];
   let server = {effort:'medium',readOnly:false,instructions:''};
   let local = {...defaults};
@@ -58,10 +61,11 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   }
   function saveLocal(patch) {
     Object.assign(local,patch);
-    localStorage.setItem('codex-ui',JSON.stringify(local));
+    localStorage.setItem(localKey(),JSON.stringify(local));
     applyAppearance();
   }
   function chooseModel() {
+    if (!admin()) return toast('模型由管理员统一配置');
     open('providers');
     if (active) return pickModel(active);
     if (!providers.length) editProvider();
@@ -100,6 +104,8 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     $('#active-name').textContent = active?.name || '未配置提供商';
     $('#effort').textContent = effortNames[server.effort];
     $('.effort').title = '推理强度 · ' + effortNames[server.effort];
+    $('.model').disabled = !admin();
+    $('.effort').disabled = !admin();
     $('.permission').title = executionLabel();
     $('#permission-label').textContent = overviewValues.behavior.textContent;
     $('.permission svg').replaceWith(icon(server.readOnly ? 'readonly' : 'shield'));
@@ -117,6 +123,14 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     if (version !== current) return;
     server = preferences;
     setProviders(data);
+  }
+  function setAccount(user) {
+    account = user;
+    local = { ...defaults };
+    try { local = { ...local, ...JSON.parse(localStorage.getItem(localKey()) || '{}') }; } catch {}
+    document.querySelectorAll('[data-admin-only]').forEach(node => { node.hidden = !admin(); });
+    applyAppearance();
+    updateToolbar();
   }
   async function sync() {
     if (!pending && !saving && !panel.open && !$('#dialog').open) await load();
@@ -262,6 +276,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     }
   }
   function open(tab = compact.matches ? '' : 'providers') {
+    if (['users','updates'].includes(tab) && !admin()) tab = 'security';
     $('#dialog').close();
     $('#app').classList.remove('open');
     page = tab;
@@ -324,6 +339,11 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     notify('已启用 ' + provider.name + ' · ' + formatModel(provider.model));
   }
   function providerList() {
+    if (!admin()) {
+      group('管理员配置', row('当前模型', active?.model || '等待管理员配置', icon('lock')));
+      content.append(el('p','footnote','所有成员统一使用管理员启用的 API 和模型。如需更改，请联系管理员。'));
+      return;
+    }
     const intro = el('div','pref-intro');
     const hint = active ? '更改从下一条消息生效' : '为 Codex 和 Dot 配置模型';
     intro.append(el('p','',hint),btn('添加提供商','plus',() => editProvider(), 'blue'));
@@ -558,7 +578,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
 
   function savedConnections() {
     try {
-      const entries = JSON.parse(localStorage.getItem('codex-connections') || '[]');
+      const entries = JSON.parse(localStorage.getItem('codex-connections:' + account.id) || '[]');
       return entries.filter(item => {
         const url = new URL(item.origin);
         return url.protocol === 'https:' && url.origin === item.origin && typeof item.name === 'string';
@@ -575,7 +595,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     save.type = 'submit';
     const list = savedConnections().filter(item => item.origin !== existing?.origin);
     function store(next) {
-      localStorage.setItem('codex-connections',JSON.stringify(next));
+      localStorage.setItem('codex-connections:' + account.id,JSON.stringify(next));
       open('connection');
     }
     form.onsubmit = e => {
@@ -634,8 +654,8 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
         await navigator.clipboard.writeText(location.origin);
         notify('地址已复制');
       })),
-      row('API 提供商',active?.name || '未配置',btn('管理','cable',() => open('providers'))),
-      row('当前模型',active?.model || '未选择',btn('更换','cpu',chooseModel))
+      row('API 提供商',active?.name || '未配置',admin() ? btn('管理','cable',() => open('providers')) : icon('lock')),
+      row('当前模型',active?.model || '未选择',admin() ? btn('更换','cpu',chooseModel) : icon('lock'))
     );
     group('默认权限',row('执行环境',executionLabel(),btn('设置','shield',() => open('behavior'))));
   }
@@ -663,7 +683,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   }
   function behavior() {
     group('任务默认值',
-      row('推理强度','越高通常需要越长时间',segment(effortNames,server.effort,effort => savePreferences({effort}))),
+      row('推理强度',admin() ? '对所有成员生效' : '由管理员统一配置',admin() ? segment(effortNames,server.effort,effort => savePreferences({effort})) : el('span','',effortNames[server.effort])),
       row('执行权限',server.execution?.description || '仅限面板工作目录',
         segment({write:server.execution?.label || '可编辑',read:'只读'},server.readOnly ? 'read' : 'write',value => savePreferences({readOnly:value==='read'})))
     );
@@ -732,6 +752,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   }
   function security() {
     group('当前工作区',
+      row('当前账号',account?.username || '',el('span','',admin() ? '管理员' : '成员')),
       row('服务器',location.host,icon('monitor')),
       row('访问密码','修改后，其他设备将退出登录',btn('修改密码',null,passwordForm)),
       row('已登录设备','保留当前会话',btn('退出其他设备',null,async () => {
@@ -766,6 +787,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     content.append(form);
   }
   function modelMenu() {
+    if (!admin()) return toast('模型由管理员统一配置');
     if (!active) return chooseModel();
     openSheet('提供商与模型');
     for (const p of providers) {
@@ -778,6 +800,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     option('cable','管理 API 提供商',() => open('providers'));
   }
   function effortMenu() {
+    if (!admin()) return toast('推理强度由管理员统一配置');
     openSheet('推理强度');
     for (const [key,title] of Object.entries(effortNames)) {
       option('brain',title,async () => {
@@ -796,8 +819,38 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
       },server.readOnly === readOnly ? icon('check') : '');
     }
   }
-  const views = {connection,providers:providerList,editor,behavior,appearance,security,updates:updates.open};
-  return {open, reset, load, sync, modelMenu, effortMenu, permissionMenu, formatModel,
+  async function users() {
+    const current = generation;
+    content.append(el('p','footnote','正在加载成员…'));
+    try {
+      const data = await api('admin/users');
+      if (current !== generation || !panel.open || page !== 'users') return;
+      content.replaceChildren();
+      const registration = el('input');
+      registration.type = 'checkbox';
+      registration.checked = data.registrationEnabled;
+      registration.setAttribute('aria-label','允许成员注册');
+      registration.onchange = () => perform(registration,async () => {
+        try {
+          await api('admin/settings',{registrationOpen:registration.checked},'PATCH');
+          notify(registration.checked ? '已开放成员注册' : '已关闭成员注册');
+        } catch (error) { registration.checked = !registration.checked; throw error; }
+      });
+      group('注册设置',row('允许成员注册','需先启用 API 和模型；成员注册后可直接使用',registration));
+      for (const user of data.users) {
+        const label = user.role === 'admin' ? '管理员' : user.disabled ? '已停用' : '成员';
+        const control = user.role === 'admin' ? icon('shield') : btn(user.disabled ? '启用' : '停用',null,async () => {
+          if (!user.disabled && !confirm('停用 ' + user.username + '？该成员的设备将退出登录，运行中的任务也会停止。')) return;
+          await api('admin/users/' + user.id,{disabled:!user.disabled},'PATCH');
+          if (panel.open && page === 'users') open('users');
+        });
+        group(user.username,row('账号状态',label,control));
+      }
+      content.append(el('p','footnote','每个成员拥有独立的对话、Dot 记忆、附件和工作区；停用账号不会删除其数据。'));
+    } catch (error) { if (current === generation) notify(error.message,true); }
+  }
+  const views = {connection,providers:providerList,editor,behavior,appearance,security,users,updates:updates.open};
+  return {open, reset, load, sync, setAccount, modelMenu, effortMenu, permissionMenu, formatModel,
     get workspace() { return server.workspace; },
     get readOnly() { return server.readOnly; },
     get local() { return local; }, get active() { return active; }};

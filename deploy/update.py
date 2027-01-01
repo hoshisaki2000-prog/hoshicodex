@@ -118,7 +118,7 @@ def extract(archive, app, target, current):
     manifest = json.loads((app / "package.json").read_bytes())
     if manifest["name"] != "hoshicodex" or manifest["version"] != target:
         raise UpdateError("发布包与所选版本不匹配。")
-    if (manifest.get("hoshicodexUpdate") != 1
+    if (manifest.get("hoshicodexUpdate") != 2
             or manifest["dependencies"]["@openai/codex"] != current["dependencies"]["@openai/codex"]):
         raise UpdateError("此版本需要更新运行环境，请按 GitHub 发布说明手动升级。")
 

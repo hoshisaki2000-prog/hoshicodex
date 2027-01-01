@@ -433,7 +433,7 @@ export function createProviders(db, ApiError) {
       const cwd = join(temp, 'project');
       mkdirSync(cwd, { mode:0o700 });
       await runTurn({
-        cwd, codexHome: temp,
+        cwd, home: temp, codexHome: temp,
         provider: runtime(profile,key,true),
         ephemeral: true, readOnly: true, prompt: 'Reply only OK. Do not use any tools, files or commands.',
         onEvent: event => { if (event.type === 'delta' && event.text?.trim()) answered = true; },

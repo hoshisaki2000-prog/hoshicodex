@@ -23,14 +23,27 @@
       <img class="login-mark" src="/icon.svg" alt="">
       <h1>HoshiCodex</h1>
       <p data-host></p>
+      <p id="auth-hint"></p>
       <form id="login">
-        <input autocomplete="username" value="codex" type="hidden">
+        <label class="password">
+          <i data-i="users"></i>
+          <input id="username" autocomplete="username" placeholder="用户名" aria-label="用户名" minlength="3" maxlength="32" pattern="[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}" required>
+        </label>
+        <label class="password" id="setup-token-field" hidden>
+          <i data-i="shield"></i>
+          <input type="password" id="setup-token" autocomplete="off" placeholder="服务器安装凭据" aria-label="服务器安装凭据">
+        </label>
         <label class="password">
           <i data-i="lock"></i>
-          <input type="password" id="pass" autocomplete="current-password" placeholder="输入访问密码" aria-label="访问密码" required>
+          <input type="password" id="pass" autocomplete="current-password" placeholder="输入密码" aria-label="密码" maxlength="128" required>
           <button type="button" class="icon" id="reveal" aria-label="显示密码"><i data-i="eye"></i></button>
         </label>
+        <label class="password" id="confirm-password-field" hidden>
+          <i data-i="lock"></i>
+          <input type="password" id="confirm-password" autocomplete="new-password" placeholder="再次输入密码" aria-label="确认密码" maxlength="128">
+        </label>
         <button class="primary" id="enter">登录 <i data-i="arrowRight"></i></button>
+        <button type="button" id="auth-switch" class="text-button" hidden>注册成员账号</button>
         <div id="login-error" role="alert"></div>
       </form>
     </div>
@@ -198,7 +211,8 @@
       <button data-tab="behavior"><i data-i="brain"></i>对话与权限</button>
       <button data-tab="appearance"><i data-i="palette"></i>外观与操作</button>
       <button data-tab="security"><i data-i="shield"></i>账户与安全</button>
-      <button data-tab="updates"><i data-i="refresh"></i>检查更新</button>
+      <button data-tab="users" data-admin-only><i data-i="users"></i>成员管理</button>
+      <button data-tab="updates" data-admin-only><i data-i="refresh"></i>检查更新</button>
       <button id="leave"><i data-i="logout"></i>退出登录</button>
     </div>
     <div class="prefs-right">
