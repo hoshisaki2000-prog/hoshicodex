@@ -6,7 +6,6 @@ import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { runTurn } from './codex-bridge.mjs';
@@ -317,23 +316,42 @@ async function* redact(stream, secret) {
 
 // A probe accepts text and reasoning only, even if the remote endpoint
 // attempts to call a tool.
-async function* probeEvents(stream) {
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
-  let length = 0;
-  for await (const line of lines) {
-    length += line.length;
-    if (length > 2 * 1024 * 1024) throw new ProviderError('连接测试响应过大。');
-    if (line.startsWith('data:')) {
-      const payload = line.slice(5).trim();
-      if (payload && payload !== '[DONE]') {
-        const event = JSON.parse(payload);
-        const items = [event.item, ...(event.response?.output || [])].filter(Boolean);
-        if (items.some(item => !['message', 'reasoning'].includes(item.type))) {
-          throw new ProviderError('测试请求只接受文本回复。');
-        }
-      }
+export async function* probeEvents(stream, { idleMs = 60_000, maxBytes = 2 * 1024 * 1024 } = {}) {
+  let frame = [], data = [];
+  function validate() {
+    if (!data.length) return false;
+    const payload = data.join('\n');
+    if (!payload) return false;
+    if (payload === '[DONE]') return true;
+    let event;
+    try { event = JSON.parse(payload); }
+    catch { throw new ProviderError('模型服务返回了无效的流式数据，请检查接口协议。'); }
+    if (!event || typeof event !== 'object' ||
+        (event.response?.output && !Array.isArray(event.response.output))) {
+      throw new ProviderError('模型服务返回了无效的流式数据，请检查接口协议。');
     }
-    yield line + '\n';
+    const items = [event.item, ...(event.response?.output || [])].filter(Boolean);
+    if (items.some(item => !['message', 'reasoning'].includes(item.type)) ||
+        /function_call|tool_call|computer_call|file_search_call|web_search_call|code_interpreter_call|image_generation_call/.test(event.type || '')) {
+      throw new ProviderError('测试请求只接受文本回复。');
+    }
+    return ['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event.type);
+  }
+  // Read the source directly: readline leaves its input error forwarder alive
+  // after iterator cancellation, so a late reset can crash the whole service.
+  // Keep each SSE frame private until it has passed the text-only check.
+  for await (const line of modelLines(stream, { idleMs, maxBytes })) {
+    frame.push(line);
+    if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+    if (line) continue;
+    const terminal = validate();
+    yield frame.join('\n') + '\n';
+    frame = []; data = [];
+    if (terminal) return;
+  }
+  if (frame.length) {
+    validate();
+    yield frame.join('\n') + '\n\n';
   }
 }
 
@@ -450,6 +468,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
     if (signal) signals.push(signal);
     const stop = AbortSignal.any(signals);
     let compactionRequest = req.url === '/v1/responses/compact';
+    let sourceFailure;
     async function relay() {
       const body = await parseBody(req, 48 * 1024 * 1024);
       const mainRequest = isMainRequest(req);
@@ -580,18 +599,26 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       const source = !compact && resultHeaders['content-type'].includes('text/event-stream')
         ? Readable.from(responseStream(upstream, streamOptions), { objectMode: false }) : upstream;
       const text = Readable.from(redact(source, secret), { objectMode: false });
+      text.on('error', error => {
+        // pipeline closes the response before rejecting. Remember an upstream
+        // failure that arrived first, while ignoring errors caused by a cancel.
+        if (!stop.aborted) sourceFailure = error;
+      });
       await pipeline(probe ? probeEvents(text) : text, res);
     }
     relay().catch(error => {
       // pipeline destroys its destination before rejecting on a source error.
       // Preserve that error even if the resulting close already fired.
-      if (res.writableEnded || (disconnect.signal.aborted && !(error instanceof ModelStreamError))) return;
+      const knownFailure = error instanceof ProviderError || error instanceof ModelStreamError || error.upstreamRetryExhausted;
+      if (signal?.aborted || (lifetime.signal.aborted && !failure.signal.aborted) || res.writableEnded ||
+          (disconnect.signal.aborted && !sourceFailure && !knownFailure)) return;
       handle.error = error instanceof ProviderError || error instanceof ModelStreamError || error.upstreamRetryExhausted
         ? error : new ProviderError('接收模型回复失败，请稍后重试。');
       if (compactionRequest) compactionError(handle.error);
-      if (error instanceof ModelStreamError || error.upstreamRetryExhausted) {
+      if (probe || error instanceof ModelStreamError || error.upstreamRetryExhausted) {
         // A semantic timeout is terminal for this task. Interrupt the CLI so
-        // its stream retry cannot silently repeat the same wait.
+        // its stream retry cannot silently repeat the same wait. Text-only
+        // protocol failures are terminal too; never replay a rejected tool call.
         failure.abort();
         lifetime.abort();
       }
