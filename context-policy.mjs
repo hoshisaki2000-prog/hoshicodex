@@ -1,6 +1,15 @@
 export const contextModes = ['adaptive', 'early', 'standard'];
 export const defaultSessionLimit = 100;
 
+export function hasFailedCompaction(message) {
+  if (message?.status !== 'error') return false;
+  if (message.details?.compactionFailed === true) return true;
+  // Older releases saved the started compaction but discarded its error type.
+  // Recognize that persisted state so upgrading can recover an existing chat.
+  const latest = message.details?.compactions?.at(-1);
+  return Boolean(latest && Number.isFinite(latest.at) && typeof latest.reason === 'string' && !latest.endedAt);
+}
+
 export function compactAt(usage, mode) {
   return Math.max(1, Math.floor(usage.limit * (mode === 'early' ? 0.65 : 0.85)));
 }

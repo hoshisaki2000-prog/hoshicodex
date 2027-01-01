@@ -231,6 +231,47 @@ test('a provider refusing a compacted session permits one confirmed handoff with
   resumed.complete();
 });
 
+test('a failed compression permits a confirmed scoped handoff without retrying the broken thread', async t => {
+  const f = fixture(t);
+  const alice = f.open('alice'), bob = f.open('bob');
+  const { id } = await send(alice, 'keep the completed work');
+  const first = await f.call(0);
+  first.turn.onEvent({ type: 'thread', threadId: 'failed-compact-thread' });
+  first.turn.onEvent({ type: 'compaction', reason: '正在按要求整理上下文' });
+  first.fail(Object.assign(new Error('上下文压缩失败。'), { compactionFailure: true }));
+  await new Promise(setImmediate);
+  const previous = (await alice.request('chats/' + id)).messages.at(-1);
+  assert.equal(previous.details.compactionFailed, true);
+  assert.equal(previous.details.sessionLimitReached, undefined);
+  assert.equal(previous.details.compactions.at(-1).error, '上下文压缩失败。');
+  assert.ok(previous.details.compactions.at(-1).failedAt);
+  const next = { chatId: id, newSession: true, resumeFrom: previous.id };
+  await assert.rejects(send(bob, 'resume', next), { status: 409 });
+  await assert.rejects(send(alice, 'resume', { ...next, compactFirst: true }), { status: 400 });
+  await send(alice, 'resume', next);
+  const resumed = await f.call(1);
+  assert.equal(resumed.turn.threadId, null);
+  assert.equal(resumed.turn.compactFirst, false);
+  assert.equal(resumed.turn.contextUsage, undefined);
+  assert.equal(resumed.turn.provider.model, 'administrator-model-one');
+  assert.deepEqual(resumed.turn.messages, [{ role: 'user', text: 'keep the completed work' }]);
+  await assert.rejects(send(alice, 'resume', next), { status: 409 });
+  resumed.complete();
+});
+
+test('an ordinary failure cannot enable a handoff using request body flags', async t => {
+  const f = fixture(t);
+  const alice = f.open('alice');
+  const { id } = await send(alice, 'original request');
+  const first = await f.call(0);
+  first.turn.onEvent({ type: 'thread', threadId: 'ordinary-thread' });
+  first.fail(new Error('普通错误。'));
+  await new Promise(setImmediate);
+  const previous = (await alice.request('chats/' + id)).messages.at(-1);
+  await assert.rejects(send(alice, 'resume', { chatId: id, newSession: true,
+    resumeFrom: previous.id, compactionFailed: true }), { status: 409 });
+});
+
 test('members can override effort per turn but cannot inject models or invalid preferences', { timeout: 3000 }, async t => {
   const f = fixture(t);
   const alice = f.open('alice');

@@ -47,7 +47,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       type: request.params.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite', networkAccess: false } } });
   }
   if (request.method === 'turn/start') void turn(request, false);
-  if (request.method === 'thread/compact/start') void turn(request, true);
+  if (request.method === 'thread/compact/start') {
+    if (scenario === 'compact-rpc-unsupported') {
+      send({ id: request.id, error: { code: -32601, message: 'private native diagnostics' } });
+    } else void turn(request, true);
+  }
   if (request.method === 'turn/interrupt') {
     lifetime.abort();
     send({ method: 'turn/completed', params: { threadId, turn: { id: activeTurn, status: 'interrupted' } } });
