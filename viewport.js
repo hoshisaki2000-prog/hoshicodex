@@ -1,0 +1,105 @@
+const positive = value => Number.isFinite(value) && value > 0;
+
+// Browser chrome, a soft keyboard and pinch zoom change different viewport
+// metrics. Keep the full window at rest; only a focused editor can request the
+// smaller keyboard viewport. Never subtract safe-area insets from either size.
+export function measureViewport({ height, visualHeight = height, visualTop = 0,
+  scale = 1, focused = false, touch = false, baselineHeight = height } = {}) {
+  if (!positive(height)) return null;
+  const baseline = positive(baselineHeight) ? Math.max(height, baselineHeight) : height;
+  const zoomed = Number.isFinite(scale) && Math.abs(scale - 1) > .02;
+  const visible = positive(visualHeight) ? Math.min(height, visualHeight) : height;
+  const threshold = Math.max(120, baseline * .18);
+  const keyboard = Boolean(touch && focused && !zoomed &&
+    (height - visible > threshold || baseline - height > threshold));
+  const viewHeight = keyboard ? visible : height;
+  const top = keyboard && Number.isFinite(visualTop)
+    ? Math.max(0, Math.min(visualTop, height - viewHeight)) : 0;
+  return { layoutHeight: height, height: viewHeight, top, keyboard, zoomed };
+}
+
+function editable(element) {
+  if (!element || element.disabled || element.readOnly) return false;
+  if (element.isContentEditable) return true;
+  if (element.tagName === 'TEXTAREA') return true;
+  return element.tagName === 'INPUT' &&
+    ['text', 'search', 'email', 'tel', 'url', 'password', 'number'].includes(element.type || 'text');
+}
+
+export function watchViewport({ win = window, doc = win.document,
+  beforeChange = () => {}, onChange = () => {} } = {}) {
+  const root = doc.documentElement;
+  const visual = win.visualViewport;
+  const coarse = win.matchMedia?.('(pointer: coarse)');
+  const standalone = win.matchMedia?.('(display-mode: standalone)');
+  const listeners = [];
+  const timers = new Set();
+  let baseline = 0;
+  let width = 0;
+  let previous;
+  let frame;
+  let disposed = false;
+
+  function update() {
+    if (disposed) return;
+    const height = [win.innerHeight, root.clientHeight, visual?.height].find(positive);
+    if (!height) return;
+    const nextWidth = win.innerWidth;
+    if (positive(nextWidth) && width && Math.abs(nextWidth - width) > 40) baseline = 0;
+    if (positive(nextWidth)) width = nextWidth;
+    baseline = Math.max(baseline, height);
+    const next = measureViewport({ height, baselineHeight: baseline,
+      visualHeight: visual?.height, visualTop: visual?.offsetTop, scale: visual?.scale,
+      focused: editable(doc.activeElement), touch: win.navigator?.maxTouchPoints > 0 || coarse?.matches,
+    });
+    if (previous && Object.keys(next).every(key => next[key] === previous[key])) return next;
+    const follow = beforeChange();
+    root.style.setProperty('--layout-height', next.layoutHeight + 'px');
+    root.style.setProperty('--view-height', next.height + 'px');
+    root.style.setProperty('--view-top', next.top + 'px');
+    root.classList.toggle('keyboard', next.keyboard);
+    previous = next;
+    onChange(next, follow);
+    return next;
+  }
+
+  function schedule() {
+    if (disposed || frame !== undefined) return;
+    frame = win.requestAnimationFrame(() => { frame = undefined; update(); });
+  }
+  function settle() {
+    if (disposed) return;
+    schedule();
+    for (const timer of timers) win.clearTimeout(timer);
+    timers.clear();
+    // iOS can publish its final size after focus, rotation or a BFCache restore.
+    for (const delay of [50, 250, 600]) {
+      const timer = win.setTimeout(() => { timers.delete(timer); schedule(); }, delay);
+      timers.add(timer);
+    }
+  }
+  function listen(target, type, callback) {
+    if (!target?.addEventListener) return;
+    target.addEventListener(type, callback);
+    listeners.push(() => target.removeEventListener(type, callback));
+  }
+  listen(win, 'resize', settle);
+  listen(win, 'orientationchange', () => { baseline = 0; width = 0; settle(); });
+  listen(win, 'pageshow', settle);
+  listen(win, 'focus', settle);
+  listen(visual, 'resize', schedule);
+  listen(visual, 'scroll', schedule);
+  listen(doc, 'focusin', settle);
+  listen(doc, 'focusout', settle);
+  listen(doc, 'visibilitychange', () => { if (!doc.hidden) settle(); });
+  listen(standalone, 'change', settle);
+  listen(coarse, 'change', settle);
+  update();
+  return { update, dispose() {
+    disposed = true;
+    for (const remove of listeners) remove();
+    for (const timer of timers) win.clearTimeout(timer);
+    timers.clear();
+    if (frame !== undefined) win.cancelAnimationFrame(frame);
+  } };
+}

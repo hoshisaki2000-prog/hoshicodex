@@ -1,0 +1,65 @@
+// A gateway can keep sending SSE comments after generation has stopped. Socket
+// timeouts alone cannot detect that case. This limit applies to one model HTTP
+// request, never to a tool or a whole workspace task.
+export class ModelStreamError extends Error {}
+
+export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 1024 * 1024 } = {}) {
+  let timer;
+  let size = 0;
+  let pending = '';
+  let data = [];
+  function progress() {
+    clearTimeout(timer);
+    timer = setTimeout(() => stream.destroy(new ModelStreamError('模型长时间未返回有效进度，请稍后重试。')), idleMs);
+    timer.unref?.();
+  }
+  function line(value) {
+    // Transport keepalives are not evidence of model progress. Reasoning events
+    // count as progress here, but their content is never published by this code.
+    if (value.startsWith('data:')) data.push(value.slice(5).replace(/^ /, ''));
+    if (value || !data.length) return value;
+    const payload = data.join('\n');
+    data = [];
+    if (payload && payload !== '[DONE]') {
+      try {
+        const event = JSON.parse(payload);
+        if (event && !['ping', 'heartbeat', 'keepalive'].includes(event.type) &&
+            (event.type || event.choices || event.error)) progress();
+      } catch { /* The protocol reader reports invalid payloads. */ }
+    }
+    return value;
+  }
+  stream.setEncoding('utf8');
+  progress();
+  try {
+    for await (const chunk of stream) {
+      size += Buffer.byteLength(chunk);
+      if (size > maxBytes) throw new ModelStreamError('模型回复过长，请缩短请求。');
+      const pieces = (pending + chunk).split('\n');
+      pending = pieces.pop();
+      for (const piece of pieces) yield line(piece.replace(/\r$/, ''));
+    }
+    if (pending) yield line(pending.replace(/\r$/, ''));
+  } finally {
+    clearTimeout(timer);
+    stream.destroy();
+  }
+}
+
+// End at the protocol's terminal event. Several compatible gateways leave the
+// HTTP connection open after response.completed, so waiting for EOF can hang.
+export async function* responseStream(stream, options) {
+  let data = [];
+  for await (const line of modelLines(stream, options)) {
+    if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+    yield line + '\n';
+    if (line || !data.length) continue;
+    const value = data.join('\n');
+    data = [];
+    if (value === '[DONE]') return;
+    let event;
+    try { event = JSON.parse(value); }
+    catch { throw new ModelStreamError('模型服务返回了无效的流式数据，请检查接口协议。'); }
+    if (['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event?.type)) return;
+  }
+}

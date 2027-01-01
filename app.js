@@ -21,6 +21,8 @@ import { createTools, modes } from './compose-tools.js';
 import { createDetails } from './details.js';
 import { openSearch, revealMessage } from './task-search.js';
 import { createDot } from './dot-ui.js';
+import { watchViewport } from './viewport.js';
+import { fetchJSON } from './fetch-json.js';
 
 const $ = selector => document.querySelector(selector);
 const elements = {
@@ -159,15 +161,15 @@ async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
     options.headers = {'Content-Type':'application/json'};
     options.body = JSON.stringify(body);
   }
-  let response;
+  let response, data;
   try {
-    response = await fetch('/api/' + path, options);
-  } catch {
+    ({ response, data } = await fetchJSON('/api/' + path, options, path === 'providers/test' ? 70_000 : 20_000));
+  } catch (error) {
     app.classList.add('offline');
+    if (error.name === 'TimeoutError') throw error;
     throw new Error('连接中断，请检查网络后重试');
   }
   app.classList.toggle('offline',response.status >= 500 && path.split('?')[0] === 'chats');
-  const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     if (response.status === 401 && signedIn) showLogin();
     const error = new Error(data.error || '服务暂时无法访问，请稍后重试');
@@ -363,23 +365,14 @@ new ResizeObserver(() => {
   $('#toast').style.setProperty('--dock-height',dock.offsetHeight + 'px');
   if (follow) toEnd();
 }).observe(dock);
-// Safari changes its visual viewport, not the layout viewport, when the keyboard appears.
-function fitViewport() {
-  const view = window.visualViewport;
-  if (!view) return;
-  const follow = chat && nearEnd();
-  const keyboard = mobile.matches && Math.abs(view.scale - 1) < .02 && innerHeight - view.height > 100;
-  const root = document.documentElement;
-  root.classList.toggle('keyboard',keyboard);
-  root.style.setProperty('--view-height',keyboard ? view.height + 'px' : '100dvh');
-  root.style.setProperty('--view-top',keyboard ? view.offsetTop + 'px' : '0px');
-  app.style.height = keyboard ? view.height + 'px' : '';
-  app.style.transform = keyboard ? 'translateY(' + view.offsetTop + 'px)' : '';
-  if (follow) toEnd();
-  if (app.classList.contains('with-dot')) dot.fit();
-}
-window.visualViewport?.addEventListener('resize', fitViewport);
-window.visualViewport?.addEventListener('scroll', fitViewport);
+const viewport = watchViewport({
+  beforeChange: () => chat && nearEnd(),
+  onChange(view, follow) {
+    if (follow) toEnd();
+    if (app.classList.contains('with-dot')) dot.fit();
+  },
+});
+function fitViewport() { viewport.update(); }
 mobile.onchange = () => {
   app.classList.remove('open','writing');
   fitViewport();
@@ -502,8 +495,10 @@ function watch(id) {
   let closed = false;
   let polling = false;
   let lastSignal = performance.now();
+  let lastSnapshot = lastSignal;
   const fallback = setInterval(() => {
-    if (performance.now() - lastSignal > 5500) sync();
+    const now = performance.now();
+    if (now - lastSignal > 5500 || now - lastSnapshot > 15000) sync();
   },2000);
   function close() {
     closed = true;
@@ -522,6 +517,7 @@ function watch(id) {
     }
     // A buffered SSE frame may arrive after a newer fallback snapshot.
     if (message.status === 'running' && message.details.elapsedMs < previous.details.elapsedMs) return;
+    lastSnapshot = performance.now();
     const follow = prefs.local.autoScroll && nearEnd();
     messages[messages.length - 1] = message;
     if (message.details.usage && message.details.usage.used !== chat.usage?.used) {
@@ -562,8 +558,8 @@ function watch(id) {
     }
   }
 
-  // Mobile networks sometimes leave a suspended stream open. After a missed
-  // heartbeat, fetch only the current turn until live delivery resumes.
+  // Reconcile periodically even with heartbeats: a proxy or backpressure can
+  // deliver keepalives while the last meaningful snapshot was lost.
   async function sync() {
     if (closed || polling || document.hidden || !navigator.onLine) return;
     polling = true;
@@ -585,6 +581,7 @@ function watch(id) {
     const label = $('#messages .live-label');
     if (label) label.textContent = '正在重新连接';
     lastSignal = -Infinity;
+    sync();
   };
 }
 
@@ -1532,7 +1529,17 @@ document.addEventListener('visibilitychange',() => {
     refresh(true).catch(report);
   }
 });
-window.addEventListener('online',() => refresh(true).catch(report));
+window.addEventListener('online',() => {
+  if (!signedIn) return;
+  currentStream?.sync();
+  refresh(true).catch(report);
+});
+window.addEventListener('pageshow',event => {
+  if (event.persisted && signedIn) {
+    currentStream?.sync();
+    refresh(true).catch(report);
+  }
+});
 window.addEventListener('offline',() => {
   app.classList.add('offline');
   toast('网络已断开，恢复后将自动重连');

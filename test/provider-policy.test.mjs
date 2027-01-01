@@ -7,13 +7,14 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { Readable, Writable } from 'node:stream';
+import { PassThrough, Readable, Writable } from 'node:stream';
+import { setImmediate } from 'node:timers/promises';
 import { createProviders } from '../providers.mjs';
 import { ApiError } from '../http.mjs';
 
 // Keep the panel's authenticated relay and the chat conversion real. Intercept
 // the provider request so that the test cannot send messages to the network.
-async function fixture(t, protocol, reject = () => null) {
+async function fixture(t, protocol, reject = () => null, respond) {
   const requests = [];
   t.mock.method(https, 'request', (options, callback) => {
     const req = new Writable({
@@ -24,7 +25,7 @@ async function fixture(t, protocol, reject = () => null) {
         const result = protocol === 'chat'
           ? JSON.stringify({choices:[{ message:{ content:'ok' }, finish_reason:'stop' }]})
           : 'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n';
-        const response = Readable.from([Buffer.from(failure ? JSON.stringify(failure) : result)]);
+        const response = respond?.(body) || Readable.from([Buffer.from(failure ? JSON.stringify(failure) : result)]);
         response.statusCode = failure?.status || 200;
         response.headers = { 'content-type':'text/event-stream' };
         callback(response);
@@ -66,6 +67,32 @@ async function fixture(t, protocol, reject = () => null) {
   }
   return { providers, requests, send };
 }
+
+test('a relay preserves semantic timeouts after pipeline closes the client stream', { timeout: 5000 }, async t => {
+  let upstream;
+  const { providers } = await fixture(t, 'responses', () => null, () => {
+    upstream = new PassThrough();
+    upstream.write(': gateway connected\n\n');
+    return upstream;
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const relay = await providers.current().openRelay(t.signal, 'test');
+  t.after(() => relay.close());
+  const response = await fetch(relay.url + '/responses', {
+    method: 'POST', headers: { authorization: 'Bearer ' + relay.token },
+    body: JSON.stringify({ input: 'hello', stream: true }),
+  });
+  const done = response.text().catch(() => {});
+  t.mock.timers.tick(299_000);
+  upstream.write(': gateway heartbeat\n\n');
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  for (let i = 0; i < 10 && !relay.failureSignal.aborted; i++) await setImmediate();
+  assert.equal(relay.failureSignal.aborted, true);
+  assert.match(relay.error.message, /长时间未返回有效进度/);
+  assert.equal(upstream.destroyed, true);
+  await done;
+});
 
 for (const protocol of ['responses','chat']) {
   const effortOf = body => protocol === 'chat' ? body.reasoning_effort : body.reasoning?.effort;

@@ -20,7 +20,8 @@
 }
 #gate {
   position: relative;
-  height: 100%;
+  top: var(--view-top);
+  height: var(--view-height);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -210,7 +211,7 @@ main>.silk, .inbox-title, #phone-bar, #write-task, #expand-prompt, .editor-title
   #tasks .empty button svg { width: 18px; }
   .retry-list { color: var(--accent); margin: 60px auto; height: 44px; }
   #toast { bottom: calc(8px + var(--dock-height,145px)); }
-  .keyboard #toast, body:has(#app.writing) #toast { bottom: calc(100dvh - var(--view-height,100dvh) - var(--view-top,0px) + 70px); }
+  .keyboard #toast, body:has(#app.writing) #toast { bottom: calc(var(--layout-height) - var(--view-height) - var(--view-top) + 70px); }
   kbd { display: none; }
 }
 
@@ -284,11 +285,11 @@ main>.silk, .inbox-title, #phone-bar, #write-task, #expand-prompt, .editor-title
   .keyboard #dock.browsing #phone-bar { display: none; }
   .keyboard #dialog {
     max-height: calc(var(--view-height) - 16px); top: var(--view-top);
-    bottom: calc(100dvh - var(--view-height) - var(--view-top));
+    bottom: calc(var(--layout-height) - var(--view-height) - var(--view-top));
   }
   .keyboard #sheet { padding-bottom: 12px; }
   .keyboard #dialog #sheet:has(.search-bar) { min-height: 0; }
-  .keyboard #gate { height: var(--view-height); transform: translateY(var(--view-top)); padding-block: 18px; }
+  .keyboard #gate { padding-block: 18px; }
   .keyboard .login-box { padding: 0; }
   .keyboard .login-mark { width: 45px; }
   .keyboard #login { margin-top: 20px; }

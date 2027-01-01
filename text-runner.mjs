@@ -143,11 +143,15 @@ export async function runTextTurn({
         while ((end = buffer.indexOf('\n')) >= 0) {
           line(buffer.slice(0, end).replace(/\r$/, ''));
           buffer = buffer.slice(end + 1);
+          if (terminal) break;
         }
+        if (terminal) break;
       }
-      buffer += decoder.decode();
-      if (buffer) line(buffer.replace(/\r$/, ''));
-      line('');
+      if (!terminal) {
+        buffer += decoder.decode();
+        if (buffer) line(buffer.replace(/\r$/, ''));
+        line('');
+      }
     } finally {
       await reader.cancel().catch(() => {});
       reader.releaseLock();

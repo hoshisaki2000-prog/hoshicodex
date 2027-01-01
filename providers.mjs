@@ -11,6 +11,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { runTurn } from './codex-bridge.mjs';
 import { handleChat } from './chat-adapter.mjs';
+import { responseStream, ModelStreamError } from './model-stream.mjs';
 
 const blocked = new BlockList();
 for (const [prefix, bits] of [
@@ -280,6 +281,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
   const target = await resolveTarget(profile.baseUrl);
   const token = randomBytes(32).toString('hex');
   const lifetime = new AbortController();
+  const failure = new AbortController();
   const server = createServer((req, res) => {
     if (req.method !== 'POST' || req.headers.authorization !== 'Bearer ' + token ||
         !['/v1/responses','/v1/responses/compact'].includes(req.url)) {
@@ -344,19 +346,31 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
         }
       }
       res.writeHead(upstream.statusCode, resultHeaders);
-      const text = Readable.from(redact(upstream, secret), { objectMode: false });
+      const source = !compact && resultHeaders['content-type'].includes('text/event-stream')
+        ? Readable.from(responseStream(upstream), { objectMode: false }) : upstream;
+      const text = Readable.from(redact(source, secret), { objectMode: false });
       await pipeline(probe ? probeEvents(text) : text, res);
     }
     relay().catch(error => {
-      if (disconnect.signal.aborted || res.writableEnded) return;
-      handle.error = error instanceof ProviderError ? error : new ProviderError('接收模型回复失败，请稍后重试。');
+      // pipeline destroys its destination before rejecting on a source error.
+      // Preserve that error even if the resulting close already fired.
+      if (res.writableEnded || (disconnect.signal.aborted && !(error instanceof ModelStreamError))) return;
+      handle.error = error instanceof ProviderError || error instanceof ModelStreamError
+        ? error : new ProviderError('接收模型回复失败，请稍后重试。');
+      if (error instanceof ModelStreamError) {
+        // A semantic timeout is terminal for this task. Interrupt the CLI so
+        // its stream retry cannot silently repeat the same five-minute wait.
+        failure.abort();
+        lifetime.abort();
+      }
+      if (res.destroyed) return;
       if (res.headersSent) return res.destroy();
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({error:{message:handle.error.message,type:'api_error'}}));
     });
   });
   const handle = {
-    token,
+    token, failureSignal: failure.signal,
     close() {
       lifetime.abort();
       server.close();

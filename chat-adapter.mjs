@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { modelLines, ModelStreamError } from './model-stream.mjs';
 
 const invalid = () => new Error('模型服务返回了无法识别的对话内容。');
 const outputPart = text => ({ type: 'output_text', annotations: [], text });
@@ -118,35 +119,21 @@ export function toChat(body, tools = decodeTools(body)) {
   return payload;
 }
 
-async function* lines(upstream) {
-  // Bound memory before splitting on newline, including for non-SSE responses.
-  let size = 0;
-  let pending = '';
-  upstream.setEncoding('utf8');
-  for await (const chunk of upstream) {
-    size += chunk.length;
-    if (size > 16 * 1024 * 1024) throw invalid();
-    const pieces = (pending + chunk).split('\n');
-    pending = pieces.pop();
-    yield* pieces;
-  }
-  if (pending) yield pending;
-}
-
 async function* chunks(upstream) {
   // Some compatible gateways return a single JSON completion despite stream=true.
   let raw = '';
   let streaming = false;
   let finished = false;
-  for await (const line of lines(upstream)) {
+  for await (const line of modelLines(upstream)) {
     if (line.startsWith('data:')) {
       streaming = true;
       const data = line.slice(5).trim();
-      if (data === '[DONE]') return;
+      if (data === '[DONE]') { if (!finished) throw invalid(); return; }
       if (!data) continue;
       const chunk = JSON.parse(data);
       if (chunk.choices?.[0]?.finish_reason) finished = true;
       yield chunk;
+      if (finished) return;
     } else if (!streaming && (raw || line.trimStart().startsWith('{'))) {
       raw += line;
     }
@@ -276,7 +263,8 @@ export async function handleChat({ body, res, request, probe = false }) {
     }
     await relay(upstream, res, body.model, tools, probe);
     res.end();
-  } catch {
+  } catch (error) {
+    if (error instanceof ModelStreamError) throw error;
     // Upstream errors can echo request headers or input. Never forward raw messages.
     if (!res.destroyed && !res.writableEnded) {
       const error = { code: 'server_error', message: '模型服务响应异常。' };
