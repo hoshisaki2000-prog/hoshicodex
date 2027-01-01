@@ -180,7 +180,7 @@ function usage(info) {
   };
 }
 
-async function relay(upstream, res, model, tools, probe, onProgress) {
+async function relay(upstream, res, model, tools, probe, onProgress, onFailure) {
   const response = {
     id: 'resp_' + randomUUID(), object: 'response', status: 'in_progress',
     created_at: Math.floor(Date.now() / 1000), model, output: [],
@@ -200,7 +200,7 @@ async function relay(upstream, res, model, tools, probe, onProgress) {
   let finish;
   let tokens;
   for await (const chunk of chunks(upstream, onProgress)) {
-    if (chunk.error) throw invalid();
+    if (chunk.error) { onFailure?.(chunk); throw invalid(); }
     if (chunk.usage) tokens = chunk.usage;
     const choice = chunk.choices?.[0];
     if (!choice) continue;
@@ -248,7 +248,7 @@ async function relay(upstream, res, model, tools, probe, onProgress) {
   emit('response.completed', { response });
 }
 
-export async function handleChat({ body, res, request, probe = false, onProgress }) {
+export async function handleChat({ body, res, request, probe = false, onProgress, onFailure }) {
   const tools = probe ? new Map() : decodeTools(body);
   const upstream = await request(toChat(body, tools));
   const cancel = () => upstream.destroy();
@@ -261,7 +261,7 @@ export async function handleChat({ body, res, request, probe = false, onProgress
       res.end(JSON.stringify({ error: { message: '模型服务拒绝请求。', type: 'api_error' } }));
       return;
     }
-    await relay(upstream, res, body.model, tools, probe, onProgress);
+    await relay(upstream, res, body.model, tools, probe, onProgress, onFailure);
     res.end();
   } catch (error) {
     if (error instanceof ModelStreamError) throw error;

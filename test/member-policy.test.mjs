@@ -14,11 +14,12 @@ function fixture(t) {
   const calls = [];
   const waiters = [];
   let model = 'administrator-model-one';
+  let providerId = 'managed-provider';
   const providers = {
     configured: () => false, // Keep the independent Dot scheduler offline.
     current(policy) {
       const selected = model;
-      return { id: 'managed-provider', name: 'Shared provider', model: selected,
+      return { id: providerId, name: 'Shared provider', model: selected,
         baseUrl: 'https://provider.example/v1', protocol: 'responses', policy,
         isCurrent: () => model === selected };
     },
@@ -67,7 +68,7 @@ function fixture(t) {
     await Promise.all([...accounts].map(space => space.close()));
     rmSync(base, { recursive: true, force: true });
   });
-  return { open, calls, setModel(value) { model = value; },
+  return { open, calls, setModel(value) { model = value; }, setProviderId(value) { providerId = value; },
     async call(index) {
       while (!calls[index]) await new Promise(resolve => waiters.push(resolve));
       return calls[index];
@@ -221,4 +222,38 @@ test('changing between administrator root and sandbox retires the CLI thread but
   const history = await admin.request('chats/' + first.id);
   assert.equal(history.messages.filter(message => message.role === 'assistant').length, 4);
   assert.doesNotMatch(JSON.stringify(history), /account-session/);
+});
+
+test('queued work receives only the latest usage from the same account, model and CLI context', async t => {
+  const f = fixture(t);
+  const alice = f.open('alice'), bob = f.open('bob');
+  const chat = await send(alice, 'first');
+  const first = await f.call(0);
+  assert.equal(first.turn.contextUsage, undefined);
+  first.turn.onEvent({ type: 'thread', threadId: 'alice-thread' });
+  await send(alice, 'queued', { chatId: chat.id, followUp: 'queue' });
+  first.turn.onEvent({ type: 'details', details: { usage: { used: 90_000, limit: 100_000 } } });
+  first.complete();
+  const queued = await f.call(1);
+  assert.equal(queued.turn.threadId, 'alice-thread');
+  assert.deepEqual(queued.turn.contextUsage, { used: 90_000, limit: 100_000 });
+  queued.turn.onEvent({ type: 'details', details: { usage: { used: 12_000, limit: 100_000 } } });
+  queued.complete();
+  await new Promise(setImmediate);
+  await send(bob, 'independent');
+  const independent = await f.call(2);
+  assert.equal(independent.turn.contextUsage, undefined);
+  independent.complete();
+  await new Promise(setImmediate);
+  f.setProviderId('different-provider-with-the-same-name');
+  await send(alice, 'different provider', { chatId: chat.id });
+  const replaced = await f.call(3);
+  assert.equal(replaced.turn.contextUsage, undefined);
+  replaced.complete();
+  await new Promise(setImmediate);
+  f.setModel('new-administrator-model');
+  await send(alice, 'different model', { chatId: chat.id });
+  const changed = await f.call(4);
+  assert.equal(changed.turn.contextUsage, undefined);
+  changed.complete();
 });

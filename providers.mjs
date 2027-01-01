@@ -12,6 +12,8 @@ import { pipeline } from 'node:stream/promises';
 import { runTurn } from './codex-bridge.mjs';
 import { handleChat } from './chat-adapter.mjs';
 import { responseStream, ModelStreamError } from './model-stream.mjs';
+import { retryAfter, withUpstreamRetry } from './upstream-retry.mjs';
+import { primeModelStream } from './upstream-preflight.mjs';
 
 const blocked = new BlockList();
 for (const [prefix, bits] of [
@@ -96,18 +98,42 @@ export function upstreamError(status, detail) {
     error.sessionTurnLimitExceeded = true;
     return error;
   }
+  const code = detail?.error?.code;
+  const message = typeof detail?.error?.message === 'string' ? detail.error.message.slice(0, 4096) : '';
+  if ([400, 413, 422].includes(status) && (
+    ['context_length_exceeded', 'context_window_exceeded', 'context_window_exhausted', 'max_context_length_exceeded', 'prompt_too_long', 'input_too_long'].includes(code) ||
+    /maximum context length|context window.*(?:exceed|full)|exceed.*context.*(?:length|window)|prompt (?:is )?too long/i.test(message))) {
+    const error = new ProviderError('对话上下文已满，正在准备压缩后继续。');
+    error.contextWindowExceeded = true;
+    return error;
+  }
   if (status >= 300 && status < 400) return new ProviderError('接口返回跳转，请填写最终地址。');
   if (status === 401) return new ProviderError('认证失败，请检查密钥。');
   if (status === 403) return new ProviderError('提供商拒绝访问，请检查模型和接口权限。');
   if (status === 402) return new ProviderError('账户余额不足，请检查提供商的计费设置。');
   if (status === 404) return new ProviderError('接口或模型不存在，请核对地址、协议与模型。');
-  if (status === 429) return new ProviderError('提供商请求受限，请稍后重试或检查额度。');
+  if (status === 429) {
+    const error = new ProviderError('提供商请求受限，请稍后重试或检查额度。');
+    error.retryable = ![detail?.error?.code, detail?.error?.type].some(value =>
+      ['insufficient_quota', 'quota_exceeded', 'billing_hard_limit_reached', 'usage_limit_reached'].includes(value));
+    return error;
+  }
   if (status === 400 || status === 422) {
     const error = new ProviderError('请求格式不受支持，请检查模型和接口协议。');
     error.rejectedOption = rejectedOption(detail?.error);
     return error;
   }
-  return new ProviderError('提供商暂时不可用，请稍后重试。');
+  const error = new ProviderError('提供商暂时不可用，请稍后重试。');
+  error.retryable = [408, 425, 500, 502, 503, 504].includes(status);
+  return error;
+}
+
+function streamError(event) {
+  const detail = event?.error || event?.response?.error || {};
+  const code = detail.code || detail.type;
+  const status = Number(detail.status || event?.status) ||
+    (/rate_limit|too_many_requests/.test(code) ? 429 : /server_error|overloaded|temporarily_unavailable/.test(code) ? 503 : 400);
+  return upstreamError(status, { error: detail });
 }
 
 function requestProvider(target, key, path, body, signal, headers = {}) {
@@ -132,23 +158,28 @@ function requestProvider(target, key, path, body, signal, headers = {}) {
       clearTimeout(connectTimer);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         let detail;
-        if ([400,422].includes(response.statusCode)) {
+        if ([400,413,422,429,500,502,503,504].includes(response.statusCode)) {
+          const errorTimer = setTimeout(() => response.destroy(new Error('timeout')), 5000);
           try {
             detail = await parseBody(response, 65536);
           } catch { /* Treat unrecognized errors as terminal. */ }
+          finally { clearTimeout(errorTimer); }
         }
         const error = upstreamError(response.statusCode, detail);
+        error.retryAfterMs = retryAfter(response.headers?.['retry-after']);
         response.destroy();
         reject(error);
       } else {
         resolve(response);
       }
     });
-    const connectTimer = setTimeout(() => req.destroy(new Error('timeout')), data ? 90_000 : 15_000);
+    const connectTimer = setTimeout(() => req.destroy(new Error('timeout')), data ? 45_000 : 15_000);
     req.setTimeout(120_000, () => req.destroy(new Error('timeout')));
     req.on('error', () => {
       clearTimeout(connectTimer);
-      reject(new ProviderError('无法连接提供商，请检查接口地址或稍后重试。'));
+      const error = new ProviderError('无法连接提供商，请检查接口地址或稍后重试。');
+      error.retryable = true;
+      reject(signal?.aborted ? signal.reason : error);
     });
     req.end(data);
   });
@@ -283,7 +314,18 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
   const lifetime = new AbortController();
   const failure = new AbortController();
   const progressEvents = new EventTarget();
+  const retryEvents = new EventTarget();
   const onProgress = () => progressEvents.dispatchEvent(new Event('progress'));
+  function onFailure(event) {
+    handle.error = streamError(event);
+    // Once generated output has been exposed, retrying could repeat tool work.
+    // Context errors are handled by the bridge's compaction recovery instead.
+    if (handle.error.retryable) {
+      handle.error.upstreamRetryExhausted = true;
+      failure.abort();
+      lifetime.abort();
+    }
+  }
   const server = createServer((req, res) => {
     if (req.method !== 'POST' || req.headers.authorization !== 'Bearer ' + token ||
         !['/v1/responses','/v1/responses/compact'].includes(req.url)) {
@@ -322,10 +364,19 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
         });
       }
       const headers = forwardedHeaders(req.headers);
-      const post = (path, value) => requestProvider(target, secret, path, value, stop, headers);
+      // Option negotiation and temporary failures share one wall-clock budget.
+      const requestDeadline = Date.now() + 60_000;
+      const retryState = { retries: 0 };
+      const post = (path, value) => withUpstreamRetry(
+        async attemptSignal => {
+          const upstream = await requestProvider(target, secret, path, value, attemptSignal, headers);
+          return path.endsWith('/compact') ? upstream : primeModelStream(upstream, streamError);
+        },
+        { signal: stop, state: retryState, budgetMs: Math.max(0, requestDeadline - Date.now()),
+          onRetry: detail => retryEvents.dispatchEvent(new CustomEvent('retry', { detail })) });
       if (profile.protocol === 'chat') {
         if (req.url !== '/v1/responses') throw new ProviderError('此模型暂不支持压缩上下文，请新建对话。');
-        return send(body, stop, () => handleChat({ body, res, probe, request: chatRequest, onProgress }));
+        return send(body, stop, () => handleChat({ body, res, probe, request: chatRequest, onProgress, onFailure }));
       }
       async function chatRequest(payload) {
         const upstream = await post('/chat/completions', payload);
@@ -349,7 +400,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
       }
       res.writeHead(upstream.statusCode, resultHeaders);
       const source = !compact && resultHeaders['content-type'].includes('text/event-stream')
-        ? Readable.from(responseStream(upstream, { onProgress }), { objectMode: false }) : upstream;
+        ? Readable.from(responseStream(upstream, { onProgress, onFailure }), { objectMode: false }) : upstream;
       const text = Readable.from(redact(source, secret), { objectMode: false });
       await pipeline(probe ? probeEvents(text) : text, res);
     }
@@ -357,9 +408,9 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
       // pipeline destroys its destination before rejecting on a source error.
       // Preserve that error even if the resulting close already fired.
       if (res.writableEnded || (disconnect.signal.aborted && !(error instanceof ModelStreamError))) return;
-      handle.error = error instanceof ProviderError || error instanceof ModelStreamError
+      handle.error = error instanceof ProviderError || error instanceof ModelStreamError || error.upstreamRetryExhausted
         ? error : new ProviderError('接收模型回复失败，请稍后重试。');
-      if (error instanceof ModelStreamError) {
+      if (error instanceof ModelStreamError || error.upstreamRetryExhausted) {
         // A semantic timeout is terminal for this task. Interrupt the CLI so
         // its stream retry cannot silently repeat the same five-minute wait.
         failure.abort();
@@ -372,7 +423,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
     });
   });
   const handle = {
-    token, failureSignal: failure.signal, progressEvents,
+    token, failureSignal: failure.signal, progressEvents, retryEvents,
     close() {
       lifetime.abort();
       server.close();

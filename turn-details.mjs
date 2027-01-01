@@ -250,7 +250,7 @@ export function createTurnDetails(cwd, onEvent) {
 
   function reportStatus() {
     const current = Array.from(activity.values()).findLast(event => event.status === 'running');
-    let text = '正在处理结果';
+    let text = '正在等待模型继续';
     if (current) text = current.kind === 'commentary' ? '正在更新进度' : '正在' + current.text;
     onEvent({ type: 'status', text });
   }
@@ -393,7 +393,10 @@ export function createTurnDetails(cwd, onEvent) {
   }
 
   function turnEvent(method, params) {
-    if (method === 'item/started' || method === 'item/completed') return trackItem(method, params);
+    if (method === 'item/started' || method === 'item/completed') {
+      if (method === 'item/completed' && params.item?.type === 'contextCompaction') usage = undefined;
+      return trackItem(method, params);
+    }
     if (method === 'turn/diff/updated') {
       trackFiles(method, params);
     } else if (method === 'turn/plan/updated') {
@@ -401,6 +404,8 @@ export function createTurnDetails(cwd, onEvent) {
       return record('plan:' + (sequence + 1), { kind: 'plan', text: '更新计划' }, 'completed');
     } else if (method === 'turn/completed') {
       if (!closeActivity(agentStatus(params.turn.status))) return;
+    } else if (method === 'thread/compacted') {
+      usage = undefined;
     } else if (method === 'thread/tokenUsage/updated') {
       const used = params.tokenUsage?.last?.totalTokens;
       const limit = params.tokenUsage?.modelContextWindow;

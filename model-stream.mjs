@@ -3,6 +3,13 @@
 // request, never to a tool or a whole workspace task.
 export class ModelStreamError extends Error {}
 
+export function isModelProgress(event) {
+  return /^response\.(?:output_|content_part\.|function_call_arguments\.|custom_tool_call_input\.|reasoning|refusal\.|completed$)/.test(event?.type) ||
+    (Array.isArray(event?.choices) && event.choices.some(choice =>
+      choice.finish_reason || choice.delta?.content || choice.delta?.reasoning_content ||
+      choice.delta?.reasoning || choice.delta?.tool_calls?.length));
+}
+
 export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 1024 * 1024, onProgress } = {}) {
   let timer;
   let size = 0;
@@ -23,15 +30,10 @@ export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 10
     if (payload && payload !== '[DONE]') {
       try {
         const event = JSON.parse(payload);
-        if (event && !['ping', 'heartbeat', 'keepalive'].includes(event.type) &&
-            (event.type || event.choices || event.error)) progress();
+        if (isModelProgress(event)) progress();
         // Report only a content-free signal. Hidden reasoning is meaningful
         // progress even when the CLI has no public notification to forward.
-        const responseProgress = /^response\.(?:output_|content_part\.|function_call_arguments\.|custom_tool_call_input\.|reasoning|refusal\.|completed$)/.test(event?.type);
-        const chatProgress = Array.isArray(event?.choices) && event.choices.some(choice =>
-          choice.finish_reason || choice.delta?.content || choice.delta?.reasoning_content ||
-          choice.delta?.reasoning || choice.delta?.tool_calls?.length);
-        if (responseProgress || chatProgress) onProgress?.();
+        if (isModelProgress(event)) onProgress?.();
       } catch { /* The protocol reader reports invalid payloads. */ }
     }
     return value;
@@ -59,14 +61,15 @@ export async function* responseStream(stream, options) {
   let data = [];
   for await (const line of modelLines(stream, options)) {
     if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
-    yield line + '\n';
-    if (line || !data.length) continue;
+    if (line || !data.length) { yield line + '\n'; continue; }
     const value = data.join('\n');
     data = [];
-    if (value === '[DONE]') return;
+    if (value === '[DONE]') { yield line + '\n'; return; }
     let event;
     try { event = JSON.parse(value); }
     catch { throw new ModelStreamError('模型服务返回了无效的流式数据，请检查接口协议。'); }
+    if (['response.failed', 'response.incomplete', 'error'].includes(event?.type)) options?.onFailure?.(event);
+    yield line + '\n';
     if (['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event?.type)) return;
   }
 }

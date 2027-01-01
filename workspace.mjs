@@ -328,8 +328,8 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       } else if (event.type === 'status') {
         message.activity = event.text;
       } else if (event.type === 'details') {
-        const { policy, persistence } = message.details;
-        message.details = { ...event.details, policy, persistence };
+        const { policy, persistence, providerId } = message.details;
+        message.details = { ...event.details, policy, persistence, providerId };
       } else if (event.type === 'persistence') {
         message.details.persistence = event.value;
       } else if (event.type === 'notice') {
@@ -462,10 +462,17 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     if (textOnly || (chat?.execution || 'sandbox') !== context) {
       chat = chat ? { ...chat, threadId: null } : chat;
     }
+    // This account's last model usage belongs to the resumed CLI context only.
+    // Resolve it when a queued task actually starts, after any prior task ends.
+    const prior = chat?.threadId && db.prepare(`SELECT model, provider, details FROM messages
+      WHERE chatId = ? AND role = 'assistant' ORDER BY rowid DESC LIMIT 1`).get(id);
+    const priorDetails = prior && JSON.parse(prior.details || '{}');
+    options.contextUsage = prior && prior.model === options.provider.model && priorDetails.providerId === options.provider.id
+      ? priorDetails.usage : undefined;
     const createdAt = Date.now();
     const message = {
       id: randomUUID(), role: 'assistant', text: '', images: [], files: [], status: 'running',
-      mode: options.mode, details: { policy },
+      mode: options.mode, details: { policy, providerId: options.provider.id },
       activity: textOnly ? '纯对话模式：正在连接模型' : context === 'admin-root' ? '正在连接管理员执行服务' : '正在连接 Codex',
       createdAt, model: options.provider.model, provider: options.provider.name,
     };
