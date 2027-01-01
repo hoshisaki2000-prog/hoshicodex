@@ -11,7 +11,7 @@ import { json } from './http.mjs';
 
 // Each account owns this closure, its SQLite connection, jobs, Dot and CLI home.
 export function createWorkspace({ home, providers, ApiError, authenticated, updates, origin,
-  runTask, execution, modelPolicy, isAdmin }) {
+  runTask, execution, modelPolicy, isAdmin, runtime }) {
   const state = join(home, 'state');
   const workspace = join(home, 'workspace');
   const uploads = join(state, 'images');
@@ -73,7 +73,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   let closing = false;
   let active = true;
 
-  const publicPreferences = values => ({ ...values, workspace, execution, modelManaged: !isAdmin });
+  const publicPreferences = values => ({ ...values, workspace, execution, runtime: runtime?.(), modelManaged: !isAdmin });
   const defaults = { readOnly: false, instructions: '' };
   const readValue = name => db.prepare('SELECT value FROM preferences WHERE name=?').get(name)?.value;
   const saveValue = (name, value) => db.prepare('INSERT OR REPLACE INTO preferences VALUES (?,?)').run(name,value);
@@ -280,7 +280,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     }
   }
 
-  async function generate(job, { id, threadId }, prompt, images, options) {
+  async function generate(job, { id, threadId }, prompt, images, options, history) {
     const { message, controller } = job;
     let timer;
     function onEvent(event) {
@@ -311,7 +311,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       const progress = '需要使用工具时，请在首次操作前通过 commentary 用一句话向用户说明正在做什么。多步骤任务每完成一个关键阶段，简短说明实际发现和下一步。只描述公开的操作和结果，避免泄露凭据、原始日志或内部推理。最终答复使用 final_answer。简单问答直接回答。';
       options.instructions = [progress, options.instructions].filter(Boolean).join('\n\n');
       await runTask({
-        cwd: workspace, home, codexHome: join(home, '.codex'), threadId, prompt, images, ...options,
+        cwd: workspace, home, codexHome: join(home, '.codex'), threadId, prompt, images, messages: history, ...options,
         signal: controller.signal, onEvent,
       });
       if (!controller.signal.aborted && !message.text.trim()) throw new Error('模型未返回正文，请检查接口和模型。');
@@ -369,6 +369,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     }
     options.mode = mode;
     if (mode === 'plan') options.readOnly = true;
+    if (runtime?.().mode === 'text-only') {
+      if (Array.isArray(images) && images.length) throw new ApiError(400, '纯对话兼容模式暂不支持图片，请发送文字或文本附件。');
+      if (['goal','team'].includes(mode)) throw new ApiError(400, '纯对话兼容模式不支持执行或多智能体任务。');
+    }
     const turn = { requestId, prompt, images: decodeImages(images), files: textFiles(files), options };
     if (!prompt.trim() && !turn.images.length && !turn.files.length) throw new ApiError(400, '请输入消息或添加附件。');
     if (job) {
@@ -387,11 +391,24 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     options.provider = providers.current();
     options.effort = modelPolicy().effort;
     const id = chat?.id || randomUUID();
+    // Read only this account's current chat, before inserting the new prompt.
+    // Always retire the CLI thread after a text turn so returning to a capable
+    // host cannot silently resume a stale CLI conversation.
+    const textOnly = runtime?.().mode === 'text-only';
+    const history = chat ? db.prepare(`SELECT role, text, files FROM messages
+      WHERE chatId = ? AND status = 'done' AND role IN ('user','assistant')
+      ORDER BY rowid DESC LIMIT 24`).all(id).reverse().map(row => ({
+        role: row.role, text: promptWithFiles(row.text, JSON.parse(row.files || '[]')),
+      })) : [];
+    if (textOnly) {
+      db.prepare('UPDATE chats SET threadId = NULL WHERE id = ?').run(id);
+      chat = chat ? { ...chat, threadId: null } : chat;
+    }
     const createdAt = Date.now();
     const message = {
       id: randomUUID(), role: 'assistant', text: '', images: [], files: [], status: 'running',
       mode: options.mode, details: {},
-      activity: '正在连接 Codex', createdAt, model: options.provider.model, provider: options.provider.name,
+      activity: textOnly ? '纯对话模式：正在连接模型' : '正在连接 Codex', createdAt, model: options.provider.model, provider: options.provider.name,
     };
     const paths = [];
     db.exec('BEGIN IMMEDIATE');
@@ -425,7 +442,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     }
     const job = { message, queue, controller: new AbortController(), listeners: new Map() };
     jobs.set(id, job);
-    job.finished = generate(job, chat || { id }, promptWithFiles(prompt, files), paths, options).catch(() => {
+    job.finished = generate(job, chat || { id }, promptWithFiles(prompt, files), paths, options, history).catch(() => {
       if (jobs.get(id) === job) jobs.delete(id);
       for (const res of job.listeners.keys()) res.end();
       console.error('保存对话失败。');

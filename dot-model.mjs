@@ -15,7 +15,7 @@ export async function streamDot({provider,instructions,messages,signal,onText,ho
     const prompt = '以下是你和用户的对话记录，按顺序排列。请直接回复最后一条用户消息。\n' +
       JSON.stringify(messages);
     await runTurn({
-      provider:{ model:provider.model, openRelay:provider.openTextRelay },
+      provider:{ model:provider.model, openRelay:provider.openTextRelay, openTextRelay:provider.openTextRelay },
       cwd, home:temp, codexHome:temp, ephemeral:true, readOnly:true, prompt,
       instructions, effort:'low', signal:AbortSignal.any([signal,AbortSignal.timeout(90000)]),
       onEvent(event) {

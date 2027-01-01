@@ -20,7 +20,7 @@ async function unusedPort() {
   await new Promise(resolve => server.close(resolve));
   return port;
 }
-async function fixture(t, { legacy = false, production = false } = {}) {
+async function fixture(t, { legacy = false, production = false, blockedSandbox = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'hoshicodex-test-'));
   const conf = join(home, 'credentials');
   mkdirSync(conf);
@@ -45,7 +45,7 @@ async function fixture(t, { legacy = false, production = false } = {}) {
   let port;
   const start = async () => {
     port = await unusedPort();
-    processChild = spawn(process.execPath, ['server.mjs'], { cwd: root, env: {
+    processChild = spawn(process.execPath, [...(blockedSandbox ? ['--import', join(root, 'test/fixtures/deny-sandbox.mjs')] : []), 'server.mjs'], { cwd: root, env: {
       ...process.env, NODE_ENV: production ? 'production' : 'test', HOME: home, CREDENTIALS_DIRECTORY: conf,
       PANEL_ORIGIN: 'https://127.0.0.1:' + port, PANEL_PORT: String(port), CODEX_BIN: bin,
       PANEL_RUNNER_MODULE: '', PANEL_MASTER_FILE: '', PANEL_HASH_FILE: '', PANEL_SETUP_TOKEN_FILE: '',
@@ -279,4 +279,83 @@ test('production starts with legacy service credentials and no new service confi
   await site.restart();
   assert.equal((await admin.request('me')).data.user.role, 'admin');
   assert.equal((await member.request('me')).data.user.role, 'member');
+});
+
+test('a restricted container serves isolated text conversations without spawning a CLI', async t => {
+  const site = await fixture(t, { legacy: true, production: true, blockedSandbox: true });
+  const admin = site.client();
+  assert.equal((await admin.request('login', { username: 'admin', password })).status, 200);
+  const prefs = await admin.request('preferences');
+  assert.equal(prefs.data.runtime.available, false);
+  assert.equal(prefs.data.runtime.mode, 'text-only');
+  assert.doesNotMatch(JSON.stringify(prefs.data.runtime), /private-container-policy/);
+  assert.equal((await admin.request('chats')).status, 200);
+  assert.equal((await admin.request('updates')).status, 200);
+  // Invalid requests retain validation and authorization, not a blanket 503.
+  assert.equal((await admin.request('send', {})).status, 400);
+  const providerId = site.provision();
+  assert.equal((await admin.request('providers/test', { id: providerId })).status, 200);
+  const alice = site.client(), bob = site.client();
+  for (const [client, username] of [[alice,'alice'],[bob,'bob']]) {
+    assert.equal((await client.request('register', { username, password })).status, 201);
+  }
+  assert.equal((await alice.request('providers/test', {})).status, 403);
+  assert.equal((await alice.request('updates')).status, 403);
+  assert.equal((await alice.request('send', { requestId: randomUUID(), prompt: 'hi', model: 'other' })).status, 403);
+  for (const extra of [{ images: ['not-even-a-valid-image'] }, { mode: 'team' }, { mode: 'goal' }]) {
+    assert.equal((await alice.request('send', { requestId: randomUUID(), prompt: 'hi', ...extra })).status, 400);
+  }
+  const send = async (client, prompt, extra = {}) => {
+    const result = await client.request('send', { requestId: randomUUID(), prompt, ...extra });
+    assert.equal(result.status, 200);
+    return { id: result.data.id, chat: await done(client, result.data.id) };
+  };
+  const first = await send(alice, 'alice-private-first', { files: [{ name: 'note.txt', text: 'alice-private-attachment' }] });
+  let answer = JSON.parse(first.chat.messages.at(-1).text);
+  assert.equal(answer.model, 'managed-model');
+  assert.deepEqual(answer.tools, []);
+  assert.equal(answer.tool_choice, 'none');
+  assert.match(JSON.stringify(answer.input), /alice-private-attachment/);
+  const second = await send(alice, 'alice-second', { chatId: first.id });
+  answer = JSON.parse(second.chat.messages.at(-1).text);
+  const input = JSON.stringify(answer.input);
+  assert.match(input, /alice-private-first/);
+  assert.match(input, /alice-private-attachment/);
+  assert.match(input, /alice-second/);
+  assert.equal(answer.input.filter(item => JSON.stringify(item).includes('alice-second')).length, 1);
+  const other = await send(bob, 'bob-private-first');
+  assert.doesNotMatch(other.chat.messages.at(-1).text, /alice-private/);
+  assert.equal((await bob.request('chats/' + first.id)).status, 404);
+  assert.equal((await admin.request('chats/' + first.id)).status, 404);
+  const separate = await send(alice, 'separate-chat');
+  assert.doesNotMatch(separate.chat.messages.at(-1).text, /alice-private/);
+  const aliceHome = (await alice.request('preferences')).data.workspace.replace(/\/workspace$/, '');
+  const accountDb = new DatabaseSync(join(aliceHome, 'state', 'panel.sqlite'));
+  accountDb.prepare('UPDATE chats SET threadId = ? WHERE id = ?').run('stale-cli-thread', first.id);
+  accountDb.close();
+  const dotSettings = { daily: false, time: '09:00', follow: false, idleMinutes: 0,
+    memory: 'alice-private-dot-memory', pause: false };
+  assert.equal((await alice.request('dot/settings', dotSettings, 'PATCH')).status, 200);
+  assert.equal((await alice.request('dot/send', { requestId: randomUUID(), prompt: 'alice-dot-question' })).status, 200);
+  let dotState;
+  for (let i = 0; i < 150; i++) {
+    dotState = (await alice.request('dot')).data;
+    if (!dotState.busy) break;
+    await pause(20);
+  }
+  assert.equal(Boolean(dotState.busy), false);
+  const dotReply = dotState.messages.findLast(message => message.role === 'assistant');
+  assert.equal(dotReply.status, 'done');
+  assert.match(dotReply.text, /alice-private-dot-memory/);
+  assert.match(dotReply.text, /alice-dot-question/);
+  const bobDot = (await bob.request('dot')).data;
+  assert.equal(bobDot.settings.memory, '');
+  assert.doesNotMatch(JSON.stringify(bobDot.messages), /alice-dot/);
+  await site.restart();
+  const resumed = await send(alice, 'after-restart', { chatId: first.id });
+  assert.match(resumed.chat.messages.at(-1).text, /alice-private-first/);
+  const after = new DatabaseSync(join(aliceHome, 'state', 'panel.sqlite'));
+  assert.equal(after.prepare('SELECT threadId FROM chats WHERE id = ?').get(first.id).threadId, null);
+  after.close();
+  assert.equal((await bob.request('chats/' + first.id)).status, 404);
 });

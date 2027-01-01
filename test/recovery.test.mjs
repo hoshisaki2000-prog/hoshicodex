@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runTurn } from '../codex-bridge.mjs';
+import { detectSandbox } from '../codex-sandbox.mjs';
 import { upstreamError } from '../providers.mjs';
 
 // These protocol tests run the CLI against a local fixture, outside production.
@@ -132,11 +132,11 @@ test('a stalled compaction times out without starting another turn', async t => 
   assert.equal(f.requests.length, 2);
 });
 
-for (const production of [false, true]) {
-test('the installed CLI compacts and resumes (' + (production ? 'production sandbox with legacy service' : 'offline protocol') + ')', { timeout: 30000 }, async t => {
+for (const mode of ['offline', 'standard']) {
+const production = mode !== 'offline';
+test('the installed CLI compacts and resumes (' + mode + ')', { timeout: 30000 }, async t => {
   if (production) {
-    const probe = spawnSync('/usr/bin/bwrap', ['--unshare-user', '--ro-bind', '/', '/', '--', '/bin/true']);
-    if (probe.status !== 0) return t.skip('host blocks the production bubblewrap sandbox');
+    if (!detectSandbox().available) return t.skip('host blocks the production bubblewrap sandbox');
   }
   const home = mkdtempSync(join(tmpdir(), 'codex-real-recovery-'));
   mkdirSync(join(home, '.codex'));
@@ -202,3 +202,28 @@ test('the installed CLI compacts and resumes (' + (production ? 'production sand
   assert.equal(events.filter(event => event.type === 'delta').map(event => event.text).join(''), 'Offline recovered reply');
 });
 }
+
+test('a fresh CLI thread receives scoped panel history while a resumed thread does not duplicate it', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'codex-history-handoff-'));
+  const previousBin = process.env.CODEX_BIN;
+  process.env.CODEX_BIN = join(home, 'offline-codex');
+  cpSync(join(import.meta.dirname, 'fixtures/codex.mjs'), process.env.CODEX_BIN);
+  chmodSync(process.env.CODEX_BIN, 0o700);
+  t.after(() => {
+    if (previousBin === undefined) delete process.env.CODEX_BIN;
+    else process.env.CODEX_BIN = previousBin;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const relay = { url: 'http://127.0.0.1:1/v1', token: 'offline-token', close() {} };
+  for (const threadId of [undefined, 'existing-thread']) {
+    await runTurn({ provider: { model: 'managed-model', openRelay: async () => relay },
+      home, cwd: home, threadId, prompt: 'current prompt',
+      messages: [{ role: 'user', text: 'prior private text' }, { role: 'assistant', text: 'previous answer' }],
+      onEvent() {}, signal: t.signal,
+    });
+    const input = JSON.stringify(JSON.parse(readFileSync(join(home, '.codex', 'last-turn.json'))).input);
+    assert.match(input, /current prompt/);
+    if (threadId) assert.doesNotMatch(input, /prior private text/);
+    else { assert.match(input, /prior private text/); assert.match(input, /previous answer/); }
+  }
+});
