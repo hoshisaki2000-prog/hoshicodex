@@ -185,6 +185,9 @@ async function executeTurn({
   let turnId;
   let failure;
   let stopping = false;
+  let compacting = false;
+  let recovered = false;
+  let compactTimer;
   let interruptTimer;
   let terminateTimer;
   let killTimer;
@@ -207,6 +210,7 @@ async function executeTurn({
     if (stopping) return;
     stopping = true;
     failure = error;
+    clearTimeout(compactTimer);
     if (interrupt && turnId && child.stdin.writable) {
       send({ id: 4, method: 'turn/interrupt', params: { threadId: activeThread, turnId } });
       interruptTimer = setTimeout(() => child.stdin.end(), 1500);
@@ -218,9 +222,24 @@ async function executeTurn({
     killTimer = setTimeout(() => killGroup('SIGKILL'), 4000);
   }
 
+  function startTurn(id, turnInput) {
+    send({
+      id, method: 'turn/start',
+      params: {
+        ...options, threadId: activeThread, input: turnInput, effort: effort || undefined,
+        collaborationMode: setMode ? {
+          mode: planning ? 'plan' : 'default',
+          settings: { model, reasoning_effort: effort || null, developer_instructions: null },
+        } : undefined,
+        sandboxPolicy: policy,
+      },
+    });
+  }
+
   function response({ id, result, error }) {
     if (error) {
       if (id === 2 && threadId) return finish(new Error('无法恢复这段 Codex 对话，请检查会话是否可用。'));
+      if (id === 5) return finish(new Error('上下文压缩失败，请稍后重试或新建对话。'));
       return finish(turnError(error.data));
     }
     if (id === 1) {
@@ -252,19 +271,8 @@ async function executeTurn({
       }
       onEvent({ type: 'thread', threadId: activeThread });
       if (stopping) return;
-      send({
-        id: 3,
-        method: 'turn/start',
-        params: {
-          ...options, threadId: activeThread, input, effort: effort || undefined,
-          collaborationMode: setMode ? {
-            mode: planning ? 'plan' : 'default',
-            settings: { model, reasoning_effort: effort || null, developer_instructions: null },
-          } : undefined,
-          sandboxPolicy: policy,
-        },
-      });
-    } else if (id === 3) {
+      startTurn(3, input);
+    } else if (id === 3 || id === 6) {
       turnId = result.turn.id;
       clearTimeout(startTimer);
     }
@@ -295,7 +303,30 @@ async function executeTurn({
         break;
       case 'turn/completed':
         if (params.turn.status === 'interrupted') return finish(aborted());
-        if (params.turn.status !== 'completed') return finish(failure || turnError(params.turn.error));
+        if (params.turn.status !== 'completed') {
+          if (!recovered && relay.error?.sessionTurnLimitExceeded) {
+            recovered = true;
+            compacting = true;
+            failure = undefined;
+            relay.error = undefined;
+            turnId = undefined;
+            onEvent({ type: 'status', text: '会话已达回复上限，正在压缩上下文' });
+            compactTimer = setTimeout(() => finish(new Error('上下文压缩超时，请稍后重试或新建对话。'), true), 120_000);
+            send({ id: 5, method: 'thread/compact/start', params: { threadId: activeThread } });
+            return;
+          }
+          return finish(failure || turnError(params.turn.error));
+        }
+        if (compacting) {
+          clearTimeout(compactTimer);
+          compacting = false;
+          failure = undefined;
+          relay.error = undefined;
+          turnId = undefined;
+          onEvent({ type: 'status', text: '上下文已压缩，正在继续' });
+          startTurn(6, [{ type: 'text', text: '上下文已压缩。请从中断处继续完成用户上一条请求，保留已经完成的操作。', text_elements: [] }]);
+          return;
+        }
         for (const item of params.turn.items || []) answer.itemText(item, true);
         finish();
     }
@@ -332,7 +363,7 @@ async function executeTurn({
   send({ id: 1, method: 'initialize', params: { clientInfo, capabilities } });
   await closed;
   signal?.removeEventListener('abort', abort);
-  for (const timer of [startTimer, turnTimer, interruptTimer, terminateTimer, killTimer]) clearTimeout(timer);
+  for (const timer of [startTimer, turnTimer, compactTimer, interruptTimer, terminateTimer, killTimer]) clearTimeout(timer);
   lines.close();
   details.finish(!!failure || !stopping);
   if (failure) throw failure;
