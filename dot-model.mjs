@@ -9,6 +9,7 @@ export async function streamDot({provider,instructions,messages,tasks=[],signal,
   mkdirSync(checks,{recursive:true,mode:0o700});
   const temp = mkdtempSync(join(checks,'dot-'));
   let answer = '';
+  const timeout = AbortSignal.timeout(90000);
   try {
     const cwd = join(temp,'project');
     mkdirSync(cwd,{mode:0o700});
@@ -20,7 +21,7 @@ export async function streamDot({provider,instructions,messages,tasks=[],signal,
     await runTurn({
       provider:{ model:provider.model, openRelay:provider.openTextRelay, openTextRelay:provider.openTextRelay },
       cwd, home:temp, codexHome:temp, ephemeral:true, readOnly:true, prompt, messages:messages.slice(0,-1),
-      instructions, effort:'low', signal:AbortSignal.any([signal,AbortSignal.timeout(90000)]),
+      instructions, effort:'low', signal:AbortSignal.any([timeout,...(signal ? [signal] : [])]),
       onEvent(event) {
         if (event.type !== 'delta') return;
         answer = event.replace ? event.text : answer + event.text;
@@ -29,5 +30,12 @@ export async function streamDot({provider,instructions,messages,tasks=[],signal,
     });
     if (!answer.trim()) throw new Error('暂时没有收到 Dot 的回复。');
     return answer.trim();
+  } catch (error) {
+    // The CLI bridge reports any canceled signal as AbortError. Preserve the
+    // distinction between Dot's deadline and an explicit stop by the user.
+    if (timeout.aborted && !signal?.aborted) {
+      throw new DOMException('模型回复超时，请稍后重试。','TimeoutError');
+    }
+    throw error;
   } finally { rmSync(temp,{recursive:true,force:true}); }
 }

@@ -16,6 +16,8 @@ function fixture(t, { streamReply } = {}) {
   db.exec('PRAGMA foreign_keys=ON; CREATE TABLE chats (id TEXT PRIMARY KEY, title TEXT, archived INTEGER DEFAULT 0);');
   const preferences = new Map([['dot.preferences',JSON.stringify({memory:'legacy'})]]);
   const tasks = [];
+  const warnings = [];
+  t.mock.method(console,'warn',(...args) => warnings.push(args));
   const state = { enabled:true, updating:false, configured:false, calls:0 };
   const args = {
     db, ApiError, uuid:/^[a-f0-9-]{36}$/, streamReply,
@@ -42,7 +44,7 @@ function fixture(t, { streamReply } = {}) {
   const page = () => invoke('',{},'GET');
   t.after(async () => { await dot.close(); db.close(); });
   return {
-    invoke, page, tasks, state, db,
+    invoke, page, tasks, warnings, state, db,
     async restart() { await dot.close(); dot = createDot(args); },
     onTask(chat,message) { dot.onTask(chat,message); },
     subscribe(response,key = 'current') { dot.subscribe(response,key); },
@@ -129,6 +131,90 @@ test('Dot preserves partial text after an upstream disconnect without exposing d
   assert.match(reply.text,/^任务的第一步已经整理好了。\n\n暂时没能连上模型。/);
   assert.equal(f.page().busy,null);
   assert.doesNotMatch(JSON.stringify(f.page()),/private-upstream-disconnect/);
+});
+
+for (const [source, category, expected] of [
+  ['测试请求只接受文本回复。', 'tool_output', /模型尝试调用工具.*未完成.*请重试/],
+  ['认证失败，请检查密钥。', 'authentication', /认证失败.*API 密钥/],
+  ['提供商仅允许指定客户端，当前请求的客户端类型未被接受，请检查渠道的客户端限制。',
+    'client_restricted', /客户端.*限制/],
+  ['提供商拒绝访问，请检查模型和接口权限。', 'permission', /模型和接口权限/],
+  ['账户余额不足，请检查提供商的计费设置。', 'balance', /余额不足/],
+  ['提供商请求受限，请稍后重试或检查额度。', 'rate_limited', /请求受限/],
+  ['模型服务返回了无效的流式数据，请检查接口协议。', 'protocol', /数据格式不兼容/],
+  ['模型长时间未返回有效进度，请稍后重试。', 'timeout', /回复超时.*已结束/],
+]) {
+  test('Dot explains ' + category + ' failures and records only safe diagnostic metadata', async t => {
+    const f = fixture(t, { streamReply: async ({onText}) => {
+      onText('已收到的部分回复。');
+      const error = new Error(source);
+      error.code = 'private-api-key';
+      error.cause = new Error('private-conversation https://private-provider.example');
+      throw error;
+    } });
+    f.state.configured = true;
+    f.invoke('/send',{requestId:randomUUID(),prompt:'private-user-prompt'});
+    await settle();
+    const reply = f.page().messages.at(-1);
+    assert.equal(reply.status,'error');
+    assert.match(reply.text,/^已收到的部分回复。\n\n/);
+    assert.match(reply.text,expected);
+    assert.equal(f.page().busy,null);
+    assert.equal(f.warnings.length,1);
+    const [label, detail] = f.warnings[0];
+    assert.equal(label,'Dot 回复失败');
+    assert.deepEqual(Object.keys(detail).sort(),['category','durationMs','seq']);
+    assert.equal(detail.category,category);
+    assert.equal(detail.seq,reply.seq);
+    assert.ok(Number.isFinite(detail.durationMs) && detail.durationMs >= 0);
+    assert.doesNotMatch(JSON.stringify([reply,f.warnings]),/private-/);
+  });
+}
+
+test('Dot does not expose unknown diagnostics or treat appended text as a trusted error', async t => {
+  const f = fixture(t, { streamReply: async () => {
+    const error = new Error('认证失败，请检查密钥。 private-api-key private-user-prompt');
+    error.category = 'authentication';
+    throw error;
+  } });
+  f.state.configured = true;
+  f.invoke('/send',{requestId:randomUUID(),prompt:'private-user-prompt'});
+  await settle();
+  const reply = f.page().messages.at(-1);
+  assert.equal(reply.status,'error');
+  assert.match(reply.text,/^暂时没能连上模型。/);
+  assert.equal(f.warnings[0][1].category,'unknown');
+  assert.doesNotMatch(JSON.stringify([reply,f.warnings]),/private-/);
+});
+
+test('Dot names a typed timeout without exposing its arbitrary message', async t => {
+  const f = fixture(t, { streamReply: async () => {
+    throw new DOMException('private-provider-timeout-detail','TimeoutError');
+  } });
+  f.state.configured = true;
+  f.invoke('/send',{requestId:randomUUID(),prompt:'test'});
+  await settle();
+  const reply = f.page().messages.at(-1);
+  assert.equal(reply.status,'error');
+  assert.match(reply.text,/回复超时.*已结束/);
+  assert.equal(f.warnings[0][1].category,'timeout');
+  assert.doesNotMatch(JSON.stringify([reply,f.warnings]),/private-/);
+});
+
+test('stopping Dot keeps the reply stopped without recording a provider failure', async t => {
+  const f = fixture(t, { streamReply: async ({signal}) => {
+    await new Promise((resolve,reject) => signal.addEventListener('abort',() =>
+      reject(new DOMException('private-stop-detail','AbortError')),{once:true}));
+  } });
+  f.state.configured = true;
+  f.invoke('/send',{requestId:randomUUID(),prompt:'test'});
+  const seq = f.page().busy;
+  f.invoke('/stop',{seq});
+  await settle();
+  const reply = f.page().messages.at(-1);
+  assert.equal(reply.status,'stopped');
+  assert.equal(reply.text,'');
+  assert.deepEqual(f.warnings,[]);
 });
 
 test('Dot explains service restart interruptions while preserving partial replies outside its model context', async t => {

@@ -504,9 +504,17 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
         }
       }
       body.model = profile.model;
-      if (probe && instructions) {
+      if (probe) {
+        // The CLI also advertises tools in input, separate from body.tools.
+        // Clearing only tools leaves those definitions active and can make a
+        // text-only Dot reply attempt a command that the response guard rejects.
         body.tools = [];
-        body.instructions = instructions;
+        body.tool_choice = 'none';
+        delete body.parallel_tool_calls;
+        if (Array.isArray(body.input)) {
+          body.input = body.input.filter(item => item.type !== 'additional_tools');
+        }
+        if (instructions) body.instructions = instructions;
       }
       if (nativeSummary) {
         // The CLI's local compaction uses an ordinary Responses request, which
