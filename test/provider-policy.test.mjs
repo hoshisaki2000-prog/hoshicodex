@@ -390,6 +390,22 @@ test('HTTP 200 with an SSE rate-limit failure retries its empty prelude before p
   assert.equal(requests.length, 2);
 });
 
+for (const [code, expected] of [
+  ['client_not_allowed', /客户端类型未被接受/],
+  ['permission_denied', /模型和接口权限/],
+]) {
+  test('HTTP 403 ' + code + ' has a safe, specific message without retrying', async t => {
+    const { providers, requests, send } = await fixture(t, 'responses', () => ({
+      status: 403, error: { code, type: 'permission_error', message: 'private-upstream offline-test-key' },
+    }));
+    const result = await send(providers.current());
+    assert.equal(result.status, 400);
+    assert.match(result.error.message, expected);
+    assert.doesNotMatch(result.error.message, /private-upstream|offline-test-key/);
+    assert.equal(requests.length, 1);
+  });
+}
+
 test('a connection reset before generation is retried without exposing or repeating output', async t => {
   let attempts = 0;
   const { providers, requests, send } = await fixture(t, 'responses', () => null, () => {
