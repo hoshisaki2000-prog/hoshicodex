@@ -8,30 +8,45 @@ const seconds = 30 * 24 * 3600;
 const cookie = '__Host-codex_session';
 
 export function createAccounts({ db, setupToken, legacyHash, configured }) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-      passwordHash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','member')),
-      disabled INTEGER NOT NULL DEFAULT 0, home TEXT NOT NULL, createdAt INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS sessions (
-      digest TEXT PRIMARY KEY, expires INTEGER NOT NULL,
-      userId TEXT REFERENCES users(id) ON DELETE CASCADE
-    );
-  `);
-  if (!db.prepare('PRAGMA table_info(sessions)').all().some(column => column.name === 'userId')) {
-    db.exec('ALTER TABLE sessions ADD COLUMN userId TEXT REFERENCES users(id); DELETE FROM sessions;');
-  }
-  db.exec('CREATE INDEX IF NOT EXISTS user_sessions ON sessions(userId)');
   const initialized = () => Boolean(db.prepare('SELECT 1 FROM users LIMIT 1').get());
-  if (!initialized() && legacyHash) {
-    const saved = db.prepare("SELECT value FROM preferences WHERE name='password-hash'").get()?.value;
-    db.prepare('INSERT INTO users VALUES (?,?,?,?,?,?,?)')
-      .run(randomUUID(), 'admin', saved || legacyHash, 'admin', 0, '', Date.now());
-    db.prepare("DELETE FROM preferences WHERE name='password-hash'").run();
-    db.exec('DELETE FROM sessions');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        passwordHash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','member')),
+        disabled INTEGER NOT NULL DEFAULT 0, home TEXT NOT NULL, createdAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sessions (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS account_sessions (
+        digest TEXT PRIMARY KEY, expires INTEGER NOT NULL,
+        userId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS account_user_sessions ON account_sessions(userId);
+    `);
+    // Keep the single-user schema and saved password intact: the updater may
+    // roll back the application after a failed health check without restoring DBs.
+    if (!initialized() && legacyHash) {
+      const saved = db.prepare("SELECT value FROM preferences WHERE name='password-hash'").get()?.value;
+      db.prepare('INSERT INTO users VALUES (?,?,?,?,?,?,?)')
+        .run(randomUUID(), 'admin', saved || legacyHash, 'admin', 0, '', Date.now());
+    }
+    if (!initialized() && !setupToken) throw new Error('缺少首次安装凭据，请运行 deploy/init.mjs。');
+    if (!db.prepare("SELECT 1 FROM preferences WHERE name='account-sessions-imported'").get()) {
+      if (db.prepare('PRAGMA table_info(sessions)').all().some(column => column.name === 'userId')) {
+        // v0.4.0 used a three-column table. Move its sessions once and remove
+        // the old copies so rolling back cannot restore subsequently revoked tokens.
+        db.exec(`INSERT INTO account_sessions(digest,expires,userId)
+          SELECT digest,expires,userId FROM sessions WHERE userId IS NOT NULL;
+          DELETE FROM sessions;`);
+      }
+      db.prepare("INSERT INTO preferences VALUES ('account-sessions-imported','true')").run();
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
   }
-  if (!initialized() && !setupToken) throw new Error('缺少首次安装凭据，请运行 deploy/init.mjs。');
   const byId = id => db.prepare('SELECT * FROM users WHERE id=?').get(id);
   const byName = name => typeof name === 'string'
     ? db.prepare('SELECT * FROM users WHERE username=? COLLATE NOCASE').get(name) : undefined;
@@ -81,13 +96,13 @@ export function createAccounts({ db, setupToken, legacyHash, configured }) {
     return timingSafeEqual(actual, Buffer.from(expected, 'hex')) && Boolean(stored);
   }
   function authenticate(key) {
-    return db.prepare(`SELECT u.* FROM users u JOIN sessions s ON s.userId=u.id
+    return db.prepare(`SELECT u.* FROM users u JOIN account_sessions s ON s.userId=u.id
       WHERE s.digest=? AND s.expires>? AND u.disabled=0`).get(key, Date.now());
   }
   function session(res, key, user) {
     const token = randomBytes(32).toString('hex');
-    db.prepare('DELETE FROM sessions WHERE digest=? OR expires<=?').run(key, Date.now());
-    db.prepare('INSERT INTO sessions(digest,expires,userId) VALUES (?,?,?)')
+    db.prepare('DELETE FROM account_sessions WHERE digest=? OR expires<=?').run(key, Date.now());
+    db.prepare('INSERT INTO account_sessions(digest,expires,userId) VALUES (?,?,?)')
       .run(digest(token), Date.now() + seconds * 1000, user.id);
     res.setHeader('Set-Cookie', `${cookie}=${token}; Max-Age=${seconds}; Path=/; HttpOnly; Secure; SameSite=Strict`);
     return { authenticated: true, user: publicUser(user), ...status() };
@@ -133,10 +148,10 @@ export function createAccounts({ db, setupToken, legacyHash, configured }) {
     logoutOthers(user, key);
   }
   function logoutOthers(user, key) {
-    db.prepare('DELETE FROM sessions WHERE userId=? AND digest<>?').run(user.id, key);
+    db.prepare('DELETE FROM account_sessions WHERE userId=? AND digest<>?').run(user.id, key);
   }
   function logout(res, key) {
-    db.prepare('DELETE FROM sessions WHERE digest=?').run(key);
+    db.prepare('DELETE FROM account_sessions WHERE digest=?').run(key);
     res.setHeader('Set-Cookie', `${cookie}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Strict`);
   }
   function requireAdmin(user) {
@@ -149,7 +164,7 @@ export function createAccounts({ db, setupToken, legacyHash, configured }) {
     if (target.role === 'admin') throw new ApiError(400, '不能停用管理员账号。');
     if (typeof body.disabled !== 'boolean') throw new ApiError(400, '账号状态无效。');
     db.prepare('UPDATE users SET disabled=? WHERE id=?').run(Number(body.disabled), id);
-    if (body.disabled) db.prepare('DELETE FROM sessions WHERE userId=?').run(id);
+    if (body.disabled) db.prepare('DELETE FROM account_sessions WHERE userId=?').run(id);
     return publicUser(byId(id));
   }
   function setRegistration(user, body) {

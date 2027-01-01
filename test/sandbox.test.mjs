@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { sandboxArgs } from '../codex-sandbox.mjs';
 
 for (const legacy of [false, true]) {
   test('installed sandbox hides other accounts and panel credentials (' + (legacy ? 'migrated administrator' : 'member') + ')', t => {
@@ -20,11 +21,9 @@ for (const legacy of [false, true]) {
     writeFileSync(join(neighbor, 'workspace', 'private.txt'), 'neighbor-file');
     writeFileSync(join(home, '.codex', 'own-session'), 'own-session');
     writeFileSync(join(home, 'state', 'images', 'own.png'), 'own-image');
-    const wrapper = join(base, 'codex-run');
-    // Replace only the installed CLI executable with a shell that probes its view.
-    writeFileSync(wrapper, readFileSync(new URL('../deploy/codex-run', import.meta.url), 'utf8')
-      .replace('/opt/hoshicodex/current/node_modules/.bin/codex', '/bin/sh'));
-    const result = spawnSync('/bin/sh', [wrapper, '-c', `
+    const workspace = join(home, 'workspace');
+    const codexHome = join(home, '.codex');
+    const result = spawnSync('/usr/bin/bwrap', [...sandboxArgs({ home, cwd: workspace, codexHome, dataHome: data }), '/bin/sh', '-c', `
       set -eu
       test ! -e "$PANEL_DATA_HOME/state/panel.sqlite"
       test ! -e "$PANEL_DATA_HOME/users/bob/state/panel.sqlite"

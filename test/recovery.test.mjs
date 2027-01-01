@@ -1,11 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runTurn } from '../codex-bridge.mjs';
 import { upstreamError } from '../providers.mjs';
+
+// These protocol tests run the CLI against a local fixture, outside production.
+process.env.NODE_ENV = 'test';
 
 test('recognizes the provider session limit without exposing upstream error text', () => {
   for (const status of [400, 422]) {
@@ -128,7 +132,12 @@ test('a stalled compaction times out without starting another turn', async t => 
   assert.equal(f.requests.length, 2);
 });
 
-test('the installed Codex CLI compacts and resumes against an offline provider', { timeout: 30000 }, async t => {
+for (const production of [false, true]) {
+test('the installed CLI compacts and resumes (' + (production ? 'production sandbox with legacy service' : 'offline protocol') + ')', { timeout: 30000 }, async t => {
+  if (production) {
+    const probe = spawnSync('/usr/bin/bwrap', ['--unshare-user', '--ro-bind', '/', '/', '--', '/bin/true']);
+    if (probe.status !== 0) return t.skip('host blocks the production bubblewrap sandbox');
+  }
   const home = mkdtempSync(join(tmpdir(), 'codex-real-recovery-'));
   mkdirSync(join(home, '.codex'));
   const relay = { token: 'offline-test-token', close() {} };
@@ -160,11 +169,18 @@ test('the installed Codex CLI compacts and resumes against an offline provider',
     ]) res.write('event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n');
     res.end();
   });
-  const previousBin = process.env.CODEX_BIN;
-  process.env.CODEX_BIN = join(import.meta.dirname, '../node_modules/@openai/codex/bin/codex.js');
+  const previousEnv = Object.fromEntries(['NODE_ENV', 'HOME', 'CODEX_BIN'].map(key => [key, process.env[key]]));
+  process.env.CODEX_BIN = production ? '/nonexistent/legacy-codex-run'
+    : join(import.meta.dirname, '../node_modules/@openai/codex/bin/codex.js');
+  if (production) {
+    process.env.NODE_ENV = 'production';
+    process.env.HOME = home;
+  }
   t.after(() => {
-    if (previousBin === undefined) delete process.env.CODEX_BIN;
-    else process.env.CODEX_BIN = previousBin;
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     server.close();
     server.closeAllConnections();
     rmSync(home, { recursive: true, force: true });
@@ -185,3 +201,4 @@ test('the installed Codex CLI compacts and resumes against an offline provider',
   assert.ok(requests.every(req => req.model === 'offline-test-model'));
   assert.equal(events.filter(event => event.type === 'delta').map(event => event.text).join(''), 'Offline recovered reply');
 });
+}

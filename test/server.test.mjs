@@ -20,13 +20,14 @@ async function unusedPort() {
   await new Promise(resolve => server.close(resolve));
   return port;
 }
-async function fixture(t, { legacy = false } = {}) {
+async function fixture(t, { legacy = false, production = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'hoshicodex-test-'));
   const conf = join(home, 'credentials');
   mkdirSync(conf);
   const init = spawnSync(process.execPath, ['deploy/init.mjs', conf], { cwd: root });
   assert.equal(init.status, 0, 'credentials initialized');
   if (legacy) {
+    rmSync(join(conf, 'setup-token'));
     const salt = randomBytes(24);
     writeFileSync(join(conf, 'password-hash'), salt.toString('hex') + ':' + scryptSync(password, salt, 32).toString('hex'));
     mkdirSync(join(home, 'state'));
@@ -45,9 +46,10 @@ async function fixture(t, { legacy = false } = {}) {
   const start = async () => {
     port = await unusedPort();
     processChild = spawn(process.execPath, ['server.mjs'], { cwd: root, env: {
-      ...process.env, NODE_ENV: 'test', HOME: home, CREDENTIALS_DIRECTORY: conf,
+      ...process.env, NODE_ENV: production ? 'production' : 'test', HOME: home, CREDENTIALS_DIRECTORY: conf,
       PANEL_ORIGIN: 'https://127.0.0.1:' + port, PANEL_PORT: String(port), CODEX_BIN: bin,
       PANEL_RUNNER_MODULE: '', PANEL_MASTER_FILE: '', PANEL_HASH_FILE: '', PANEL_SETUP_TOKEN_FILE: '',
+      PANEL_MULTI_USER_SANDBOX: '',
     }, stdio: ['ignore', 'ignore', 'pipe'] });
     // Consume stderr without printing application logs or test credentials.
     processChild.stderr.resume();
@@ -265,11 +267,16 @@ test('concurrent first-run requests create exactly one administrator', async t =
   state.close();
 });
 
-test('production startup refuses an installation without the multi-user sandbox', async () => {
-  const result = spawnSync(process.execPath, ['server.mjs'], { cwd: root, env: {
-    ...process.env, NODE_ENV: 'production', PANEL_ORIGIN: 'https://panel.example.com',
-    CODEX_BIN: '/usr/bin/codex', PANEL_MULTI_USER_SANDBOX: '',
-  }, encoding: 'utf8' });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /多用户版本需要更新沙箱/);
+test('production starts with legacy service credentials and no new service configuration', async t => {
+  const site = await fixture(t, { legacy: true, production: true });
+  const admin = site.client();
+  assert.equal((await admin.request('me')).data.setupRequired, false);
+  assert.equal((await admin.request('login', { username: 'admin', password })).status, 200);
+  site.provision();
+  const member = site.client();
+  assert.equal((await member.request('register', { username: 'new-member', password })).status, 201);
+  assert.equal((await member.request('admin/users')).status, 403);
+  await site.restart();
+  assert.equal((await admin.request('me')).data.user.role, 'admin');
+  assert.equal((await member.request('me')).data.user.role, 'member');
 });
