@@ -98,7 +98,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   }
   function updateToolbar() {
     modelSummary.textContent = active ? active.name + ' · ' + formatModel(active.model) : '添加 API 提供商';
-    profile.title = active ? '更换模型' : '管理 API 提供商';
+    profile.title = admin() ? (active ? '更换模型' : '管理 API 提供商') : '模型由管理员统一配置';
     const textOnly = server.runtime?.mode === 'text-only';
     overviewValues.behavior.textContent = textOnly ? '纯对话' : server.readOnly ? '只读' : server.execution?.label || '可编辑';
     for (const node of document.querySelectorAll('[data-mode-pick=team],[data-mode-pick=goal]')) node.hidden = textOnly;
@@ -718,7 +718,6 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     for (const [index,level] of levels.entries()) {
       const button = control.children[index];
       button.dataset.effort = level;
-      button.disabled = !admin();
       const meter = el('i','effort-meter');
       meter.setAttribute('aria-hidden','true');
       for (let i = 0; i < levels.length; i++) {
@@ -734,13 +733,12 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     const box = switchRow('快速模式','向支持的模型请求优先处理，可能额外计费',!!server.fastMode,
       fastMode => savePreferences({fastMode}));
     box.classList.add('fast-mode');
-    box.querySelector('.switch').disabled = !admin();
     return box;
   }
   function policyScope() {
     const ultra = server.runtime?.mode === 'text-only' ? '纯对话下，Ultra 使用极高推理强度。' :
       'Ultra 采用极高推理强度，支持时可委派子任务。';
-    return ultra + (admin() ? '推理强度和快速模式对所有成员生效。' : '推理强度和快速模式由管理员统一配置。');
+    return ultra + '推理强度和快速模式仅对当前账号生效，模型由管理员统一配置。';
   }
   function behavior() {
     if (server.runtime && server.runtime.mode !== 'standard') {
