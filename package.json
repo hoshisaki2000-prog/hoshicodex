@@ -1,7 +1,7 @@
 {
   "name": "hoshicodex",
-  "version": "0.4.0",
-  "hoshicodexUpdate": 2,
+  "version": "0.4.1",
+  "hoshicodexUpdate": 1,
   "private": true,
   "type": "module",
   "engines": {

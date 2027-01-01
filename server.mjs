@@ -8,6 +8,7 @@ import { createProviders } from './providers.mjs';
 import { createWorkspace } from './workspace.mjs';
 import { runTurn } from './codex-bridge.mjs';
 import { createUpdates, version } from './updates.mjs';
+import { requireSandbox } from './codex-sandbox.mjs';
 
 process.umask(0o077);
 function panelOrigin(value) {
@@ -23,10 +24,7 @@ const panelOrigins = new Set([origin]);
 if (process.env.PANEL_ALTERNATE_ORIGIN) panelOrigins.add(panelOrigin(process.env.PANEL_ALTERNATE_ORIGIN));
 const port = Number(process.env.PANEL_PORT || 18151);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PANEL_PORT 端口无效');
-if (process.env.NODE_ENV !== 'test' &&
-    (process.env.PANEL_MULTI_USER_SANDBOX !== '1' || !process.env.CODEX_BIN?.endsWith('/codex-run'))) {
-  throw new Error('多用户版本需要更新沙箱和服务配置，请重新运行 sudo bash deploy/install.sh 域名。');
-}
+if (process.env.NODE_ENV !== 'test') requireSandbox();
 const dataHome = process.env.HOME;
 mkdirSync(join(dataHome, 'state'), { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(join(dataHome, 'state', 'panel.sqlite'));

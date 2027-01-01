@@ -4,6 +4,7 @@ import { mkdirSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { createTurnDetails, isToolItem } from './turn-details.mjs';
 import { version } from './updates.mjs';
+import { codexCommand } from './codex-sandbox.mjs';
 
 const clientInfo = { name: 'hoshicodex', title: 'HoshiCodex', version };
 const modeInstructions = new Map([
@@ -168,7 +169,12 @@ async function executeTurn({
     '-c', 'model_providers.panel={name="Codex Web",wire_api="responses",base_url="' +
       relay.url + '",env_key="CODEX_PANEL_SESSION",request_max_retries=1,stream_max_retries=1}',
   ];
-  const child = spawn(process.env.CODEX_BIN || 'codex', args, {
+  // A legacy service may still point CODEX_BIN at the old single-user wrapper.
+  // Production tasks always use the sandbox shipped in this application.
+  const command = process.env.NODE_ENV === 'test' && process.env.CODEX_BIN
+    ? { command: process.env.CODEX_BIN, args }
+    : codexCommand(args, { home, codexHome, cwd, dataHome: process.env.HOME });
+  const child = spawn(command.command, command.args, {
     cwd,
     env: {
       ...childEnv(home, codexHome), CODEX_PANEL_SESSION: relay.token,
