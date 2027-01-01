@@ -12,8 +12,10 @@ import { runTurn } from '../codex-bridge.mjs';
 import { createProviders } from '../providers.mjs';
 import { ApiError } from '../http.mjs';
 
-test('the installed CLI compacts within its first long task before another model request and never repeats its tool',
-  { timeout: 30000 }, async t => {
+for (const boundary of ['tokens','requests']) {
+  test('the installed CLI compacts within the first long task without repeating tools at the limit for ' + boundary,
+  { timeout: 60000 }, async t => {
+    const toolCount = boundary === 'requests' ? 75 : 1;
     const home = mkdtempSync(join(tmpdir(), 'hoshi-live-compact-'));
     mkdirSync(join(home, '.codex'));
     // Deliberately leave the CLI's own threshold above the panel's 85% threshold
@@ -33,14 +35,15 @@ test('the installed CLI compacts within its first long task before another model
         const identities = Object.fromEntries(Object.entries(options.headers).filter(([key]) =>
           ['session_id', 'session-id', 'thread-id', 'conversation-id', 'conversation_id', 'thread_id'].includes(key)));
         requests.push({ phase, body, primaryHeader: Object.values(identities).includes(primaryThread), identities });
-        const first = requests.length === 1;
+        const first = requests.length <= toolCount;
+        const highUsage = first && boundary === 'tokens';
         const item = first
-          ? { id: 'offline-call', type: 'function_call', call_id: 'offline-call', name: 'exec_command',
+          ? { id: 'offline-call-'+requests.length, type: 'function_call', call_id: 'offline-call-'+requests.length, name: 'exec_command',
               arguments: JSON.stringify({ cmd: 'pwd', max_output_tokens: 100 }) }
           : { id: 'result-' + requests.length, type: 'message', role: 'assistant', status: 'completed',
               content: [{ type: 'output_text', text: phase === 'compacting' ? 'The offline step is already complete.' : 'Offline task complete.', annotations: [] }] };
         const response = { id: 'response-' + requests.length, status: 'completed', output: [item],
-          usage: { input_tokens: first ? 230000 : 1000, output_tokens: 10, total_tokens: first ? 230010 : 1010,
+          usage: { input_tokens: highUsage ? 230000 : 1000, output_tokens: 10, total_tokens: highUsage ? 230010 : 1010,
             input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } };
         const chunks = [
           { type: 'response.created', response: { id: response.id, status: 'in_progress', output: [] } },
@@ -74,18 +77,18 @@ test('the installed CLI compacts within its first long task before another model
       readOnly: true, signal: t.signal, onEvent(event) {
         events.push(event);
         if (event.type === 'thread') primaryThread = event.threadId;
-        if (event.type === 'status' && /压缩/.test(event.text)) {
-          phase = /已压缩/.test(event.text) ? 'continued' : 'compacting';
-        }
+        if (event.type === 'compaction') phase = 'compacting';
+        if (event.type === 'compacted') phase = 'continued';
       } });
-    t.diagnostic(JSON.stringify({ phases: requests.map(request => request.phase),
-      identityHeaders: requests.map(request => Object.keys(request.identities)),
-      usages: events.filter(event => event.type === 'details' && event.details.usage).map(event => event.details.usage) }));
-    assert.deepEqual(requests.map(request => request.phase), ['initial', 'compacting', 'continued']);
+    assert.deepEqual(requests.map(request => request.phase), [...Array(toolCount).fill('initial'), 'compacting', 'continued']);
+    assert.deepEqual(events.filter(event => event.type === 'calls').slice(-3).map(event => event.calls.count), [toolCount,0,1]);
     assert.ok(requests.every(request => request.primaryHeader), 'the CLI identifies its primary thread in request headers');
-    assert.equal(events.filter(event => event.type === 'details' && event.details.usage?.used === 230010).length > 0, true);
+    assert.equal(events.some(event => event.details?.usage?.used === 230010), boundary === 'tokens');
+    assert.match(events.find(event => event.type === 'compaction').reason, boundary === 'tokens' ? /用满/ : /调用上限/);
     const latest = events.findLast(event => event.type === 'details').details;
-    assert.equal(latest.activity.filter(event => event.kind === 'command').length, 1, 'the accepted tool is not repeated');
-    assert.equal(latest.activity.find(event => event.kind === 'command').exitCode, 0);
+    const commands = latest.activity.filter(event => event.kind === 'command');
+    assert.equal(commands.length, toolCount, 'the accepted tool is not repeated');
+    assert.ok(commands.every(event => event.exitCode === 0));
     assert.match(events.filter(event => event.type === 'delta').map(event => event.text).join(''), /Offline task complete/);
   });
+}

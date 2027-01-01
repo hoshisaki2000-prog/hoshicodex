@@ -119,12 +119,12 @@ export function toChat(body, tools = decodeTools(body)) {
   return payload;
 }
 
-async function* chunks(upstream, onProgress) {
+async function* chunks(upstream, options) {
   // Some compatible gateways return a single JSON completion despite stream=true.
   let raw = '';
   let streaming = false;
   let finished = false;
-  for await (const line of modelLines(upstream, { onProgress })) {
+  for await (const line of modelLines(upstream, options)) {
     if (line.startsWith('data:')) {
       streaming = true;
       const data = line.slice(5).trim();
@@ -180,7 +180,7 @@ function usage(info) {
   };
 }
 
-async function relay(upstream, res, model, tools, probe, onProgress, onFailure, onCompleted) {
+async function relay(upstream, res, model, tools, probe, options) {
   const response = {
     id: 'resp_' + randomUUID(), object: 'response', status: 'in_progress',
     created_at: Math.floor(Date.now() / 1000), model, output: [],
@@ -199,8 +199,8 @@ async function relay(upstream, res, model, tools, probe, onProgress, onFailure, 
   let text = '';
   let finish;
   let tokens;
-  for await (const chunk of chunks(upstream, onProgress)) {
-    if (chunk.error) { onFailure?.(chunk); throw invalid(); }
+  for await (const chunk of chunks(upstream, options)) {
+    if (chunk.error) { options.onFailure?.(chunk); throw invalid(); }
     if (chunk.usage) tokens = chunk.usage;
     const choice = chunk.choices?.[0];
     if (!choice) continue;
@@ -245,11 +245,11 @@ async function relay(upstream, res, model, tools, probe, onProgress, onFailure, 
   }
   response.status = 'completed';
   response.usage = usage(tokens);
-  onCompleted?.();
+  options.onCompleted?.();
   emit('response.completed', { response });
 }
 
-export async function handleChat({ body, res, request, probe = false, onProgress, onFailure, onCompleted }) {
+export async function handleChat({ body, res, request, probe = false, onProgress, onFailure, onCompleted, idleMs }) {
   const tools = probe ? new Map() : decodeTools(body);
   const upstream = await request(toChat(body, tools));
   const cancel = () => upstream.destroy();
@@ -262,7 +262,7 @@ export async function handleChat({ body, res, request, probe = false, onProgress
       res.end(JSON.stringify({ error: { message: '模型服务拒绝请求。', type: 'api_error' } }));
       return;
     }
-    await relay(upstream, res, body.model, tools, probe, onProgress, onFailure, onCompleted);
+    await relay(upstream, res, body.model, tools, probe, { onProgress, onFailure, onCompleted, idleMs });
     res.end();
   } catch (error) {
     if (error instanceof ModelStreamError) throw error;

@@ -125,10 +125,10 @@
           </div>
           <div id="center-slot"></div>
           <div id="starters">
-            <button data-mode-pick="plan"><i data-i="plan"></i><span>方案模式</span><i data-i="diagonal"></i></button>
-            <button data-mode-pick="goal"><i data-i="goal"></i><span>追求目标</span><i data-i="diagonal"></i></button>
-            <button data-mode-pick="persistent"><i data-i="persistent"></i><span>持久模式</span><i data-i="diagonal"></i></button>
-            <button data-mode-pick="team"><i data-i="team"></i><span>多智能体</span><i data-i="diagonal"></i></button>
+            <button data-mode-pick="plan"><i data-i="plan"></i><span>方案模式<small>只读分析与规划</small></span></button>
+            <button data-mode-pick="goal"><i data-i="goal"></i><span>追求目标<small>执行并验证结果</small></span></button>
+            <button data-mode-pick="persistent"><i data-i="persistent"></i><span>持久模式<small>多轮自动接续</small></span></button>
+            <button data-mode-pick="team"><i data-i="team"></i><span>多智能体<small>分工协作</small></span></button>
           </div>
         </section>
         <div id="mobile-home">
@@ -190,10 +190,10 @@
           </div>
         </form>
         <div id="phone-bar" role="navigation" aria-label="工作区导航">
-          <button data-action="back" aria-label="任务首页"><i data-i="home"></i></button>
-          <button data-action="dot" aria-label="Dot"><i class="orb" aria-hidden="true"></i><span class="dot-count" hidden></span></button>
-          <button data-action="files" aria-label="工作区文件"><i data-i="folder"></i></button>
-          <button data-action="settings" aria-label="设置"><i data-i="settings"></i></button>
+          <button data-action="back" aria-label="任务首页"><i data-i="home"></i>任务</button>
+          <button data-action="dot" aria-label="Dot"><i class="orb" aria-hidden="true"></i><span class="dot-count" hidden></span>Dot</button>
+          <button data-action="files" aria-label="工作区文件"><i data-i="folder"></i>文件</button>
+          <button data-action="settings" aria-label="设置"><i data-i="settings"></i>设置</button>
         </div>
       </section>
     </main>
@@ -206,14 +206,26 @@
   <dialog id="settings" aria-label="设置">
     <div class="prefs-nav">
       <div class="nav-title"><h2>设置</h2><button class="icon" id="nav-close" aria-label="关闭设置"><i data-i="x"></i></button></div>
-      <button data-tab="connection"><i data-i="monitor"></i>工作区连接</button>
-      <button data-tab="providers"><i data-i="cable"></i>API 提供商</button>
-      <button data-tab="editor"><i data-i="sliders"></i>编写器与任务</button>
-      <button data-tab="behavior"><i data-i="brain"></i>对话与权限</button>
-      <button data-tab="appearance"><i data-i="palette"></i>外观与操作</button>
-      <button data-tab="security"><i data-i="shield"></i>账户与安全</button>
-      <button data-tab="users" data-admin-only><i data-i="users"></i>成员管理</button>
-      <button data-tab="updates" data-admin-only><i data-i="refresh"></i>检查更新</button>
+      <label class="prefs-search">
+        <i data-i="search"></i>
+        <input id="prefs-query" type="search" aria-label="搜索设置" placeholder="搜索设置" autocomplete="off" enterkeyhint="search">
+      </label>
+      <div class="prefs-results" hidden></div>
+      <div class="prefs-group">
+        <button data-tab="connection"><i data-i="monitor"></i>工作区连接</button>
+        <button data-tab="providers"><i data-i="cable"></i>API 提供商</button>
+      </div>
+      <div class="prefs-group">
+        <button data-tab="editor"><i data-i="sliders"></i>编写器与任务</button>
+        <button data-tab="behavior"><i data-i="brain"></i>对话与权限</button>
+        <button data-tab="appearance"><i data-i="palette"></i>外观与操作</button>
+        <button id="prefs-dot"><i data-i="spark"></i>Dot 偏好</button>
+      </div>
+      <div class="prefs-group">
+        <button data-tab="security"><i data-i="shield"></i>账户与安全</button>
+        <button data-tab="users" data-admin-only><i data-i="users"></i>成员管理</button>
+        <button data-tab="updates" data-admin-only><i data-i="refresh"></i>检查更新</button>
+      </div>
       <button id="leave"><i data-i="logout"></i>退出登录</button>
     </div>
     <div class="prefs-right">
@@ -223,8 +235,8 @@
         <button class="icon" id="prefs-close" aria-label="关闭设置"><i data-i="x"></i></button>
       </div>
       <div id="prefs-content"></div>
-      <div id="prefs-status" role="status" hidden></div>
     </div>
+    <div id="prefs-status" role="status" hidden></div>
   </dialog>
   <div id="toast" role="status" hidden></div>
 </body>

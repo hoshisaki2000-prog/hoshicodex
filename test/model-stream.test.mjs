@@ -72,7 +72,8 @@ test('repeated response status metadata cannot keep a stalled stream alive', asy
 
 test('recovery signals include hidden reasoning but exclude transport and response metadata', async () => {
   const metadata = [': heartbeat\n\n', frame({ type: 'heartbeat' }), frame({ type: 'response.created' }),
-    frame({ type: 'response.in_progress' }), frame({ choices: [{ delta: { role: 'assistant' } }] })];
+    frame({ type: 'response.in_progress' }), frame({ type: 'response.output_text.delta', delta: '' }),
+    frame({ type: 'response.reasoning.delta' }), frame({ choices: [{ delta: { role: 'assistant' } }] })];
   const semantic = [frame({ type: 'response.reasoning.delta', delta: 'private-reasoning' }),
     frame({ choices: [{ delta: { reasoning_content: 'private-reasoning' } }] }),
     frame({ type: 'response.function_call_arguments.delta', delta: '{' })];

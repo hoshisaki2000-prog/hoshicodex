@@ -79,6 +79,10 @@ async function fixture(t, { legacy = false, production = false, blockedSandbox =
             'x-real-ip': ip, cookie, ...extra },
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         });
+        if (response.headers.get('content-type')?.startsWith('text/event-stream')) {
+          await response.body.cancel();
+          return { status: response.status };
+        }
         const value = await response.json();
         if (response.headers.has('set-cookie')) cookie = response.headers.get('set-cookie').split(';')[0];
         return { status: response.status, data: value };
@@ -151,6 +155,19 @@ test('fresh server setup, shared model policy and member isolation', async t => 
     assert.equal(JSON.stringify(models.data).includes('baseUrl'), false);
     assert.equal(JSON.stringify(models.data).includes('ciphertext'), false);
   });
+  await t.test('stale tabs cannot read, write or subscribe after a session switches accounts', async () => {
+    const stale = { 'X-Hoshi-Account': bobId };
+    const current = { 'X-Hoshi-Account': aliceId };
+    assert.equal((await alice.request('me', undefined, 'GET', stale)).status, 401);
+    assert.equal((await alice.request('preferences', undefined, 'GET', stale)).status, 401);
+    assert.equal((await alice.request('preferences', { instructions: 'wrong account' }, 'PATCH', stale)).status, 401);
+    const prefs = await alice.request('preferences', undefined, 'GET', current);
+    assert.equal(prefs.status, 200);
+    assert.equal(prefs.data.instructions, '');
+    assert.equal((await alice.request('dot/events?account=' + bobId)).status, 401);
+    assert.equal((await alice.request('dot/events?account=' + aliceId)).status, 200);
+    assert.equal((await alice.request('dot/events')).status, 200);
+  });
   await t.test('members control personal task settings while providers, models, accounts and updates stay protected', async () => {
     for (const [path, body, method] of [
       ['providers', {}, 'POST'], ['providers/activate', {}, 'POST'], ['providers/models', {}, 'POST'],
@@ -163,13 +180,23 @@ test('fresh server setup, shared model policy and member isolation', async t => 
       const initial = (await client.request('preferences')).data;
       assert.equal(initial.effort, 'medium');
       assert.equal(initial.fastMode, false);
+      assert.equal(initial.autoCompact, 'adaptive');
       for (const patch of [{ effort: 'xhigh', fastMode: 'yes' }, { effort: 'bogus', fastMode: true },
+        { effort: 'low', autoCompact: 'never' }, { autoCompact: true }, { autoCompact: null },
         { effort: 'ultra', fastMode: true, readOnly: null }, { effort: 'high', model: 'other' }]) {
         assert.equal((await client.request('preferences', patch, 'PATCH')).status, 400);
         const unchanged = (await client.request('preferences')).data;
         assert.equal(unchanged.effort, initial.effort);
         assert.equal(unchanged.fastMode, initial.fastMode);
+        assert.equal(unchanged.autoCompact, initial.autoCompact);
       }
+    }
+    for (const autoCompact of ['standard', 'adaptive', 'early']) {
+      const saved = await alice.request('preferences', { autoCompact }, 'PATCH');
+      assert.equal(saved.status, 200);
+      assert.equal(saved.data.autoCompact, autoCompact);
+      assert.equal((await bob.request('preferences')).data.autoCompact, 'adaptive');
+      assert.equal((await admin.request('preferences')).data.autoCompact, 'adaptive');
     }
     assert.equal((await admin.request('preferences', { effort: 'high', fastMode: true }, 'PATCH')).status, 200);
     assert.equal((await bob.request('preferences')).data.effort, 'medium');
@@ -268,8 +295,10 @@ test('fresh server setup, shared model policy and member isolation', async t => 
     assert.equal((await alice.request('me')).data.authenticated, true);
     assert.equal((await alice.request('preferences')).data.effort, 'high');
     assert.equal((await alice.request('preferences')).data.fastMode, true);
+    assert.equal((await alice.request('preferences')).data.autoCompact, 'early');
     assert.equal((await bob.request('preferences')).data.effort, 'low');
     assert.equal((await bob.request('preferences')).data.fastMode, false);
+    assert.equal((await bob.request('preferences')).data.autoCompact, 'adaptive');
     assert.equal((await alice.request('dot')).data.settings.memory, 'alice-private-memory');
     assert.equal((await alice.request('chats')).data.chats[0].id, chatId);
     const otherAlice = site.client();
@@ -378,6 +407,11 @@ test('a restricted container serves isolated text conversations without spawning
     return { id: result.data.id, chat: await done(client, result.data.id) };
   };
   const first = await send(alice, 'alice-private-first', { files: [{ name: 'note.txt', text: 'alice-private-attachment' }] });
+  const aliceId = (await alice.request('me')).data.user.id;
+  const bobId = (await bob.request('me')).data.user.id;
+  const stream = 'chats/' + first.id + '/stream?account=';
+  assert.equal((await alice.request(stream + bobId)).status, 401);
+  assert.equal((await alice.request(stream + aliceId)).status, 200);
   let answer = JSON.parse(first.chat.messages.at(-1).text);
   assert.equal(answer.model, 'managed-model');
   assert.deepEqual(answer.tools, []);

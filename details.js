@@ -134,6 +134,7 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
   const sheet = $('#sheet');
   const dialog = $('#dialog');
   const expanded = new Map();
+  let activityMode = 'open';
   const received = new WeakMap();
   let ticker;
   let view;
@@ -242,6 +243,23 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
     }
   }
 
+  function showActivity(running) {
+    return activityMode === 'open' || (activityMode === 'live' && running);
+  }
+
+  function setActivityMode(mode) {
+    if (activityMode === mode) return;
+    activityMode = mode;
+    // Keep individual choices stable across streamed snapshots. A new
+    // default applies immediately to the steps the reader hasn't toggled.
+    for (const toggle of document.querySelectorAll('#messages .turn-elapsed')) {
+      if (expanded.has(toggle.dataset.key)) continue;
+      const open = showActivity(toggle.dataset.running === 'true');
+      toggle.setAttribute('aria-expanded',String(open));
+      toggle.nextElementSibling.hidden = !open;
+    }
+  }
+
   function progress(row, message) {
     const activity = message.details?.activity;
     if (!activity?.length) return;
@@ -251,7 +269,10 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
     const header = el('span');
     if (running || message.details.endedAt) header.append(running ? '已用时 ' : '用时 ',clock(message));
     else header.append(activity.length + ' 项活动');
-    const toggle = toggleButton('turn-elapsed','work:' + message.id,body,true,header);
+    const key = 'work:' + message.id;
+    const toggle = toggleButton('turn-elapsed',key,body,showActivity(running),header);
+    toggle.dataset.key = key;
+    toggle.dataset.running = String(running);
     if (running || message.details.endedAt) {
       header.append(el('span','turn-total',' · ' + activity.length + ' 项活动'));
     }
@@ -662,5 +683,5 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
     render();
   }
 
-  return { append, open, progress, clock, sync };
+  return { append, open, progress, clock, sync, setActivityMode };
 }

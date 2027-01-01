@@ -1,12 +1,15 @@
 import { createUpdates } from './update-ui.js';
 import { modes } from './compose-tools.js';
+import { defaultSessionLimit, compactAfterCalls } from './context-policy.mjs';
 
 const names = {connection:'工作区连接', providers:'API 提供商', editor:'编写器与任务', behavior:'对话与权限', appearance:'外观与操作', security:'账户与安全', users:'成员管理', updates:'检查更新'};
 const effortNames = {low:'低', medium:'中', high:'高', xhigh:'极高', ultra:'Ultra'};
 const themeNames = {light:'浅色',dark:'深色',system:'跟随系统'};
 const protocols = {responses:'Responses',chat:'Chat Completions'};
+const compactNames = {adaptive:'自动',early:'提前',standard:'标准'};
 const defaults = {
   theme:'system', accent:'blue', font:'medium', wrap:false, time:true, model:true, motion:true,
+  leading:'normal', codeSize:'medium', activityMode:'open', alertMode:'off',
   autoScroll:true, sendKey:'auto', dismissKeyboard:true, showUsage:true, followUp:'queue',
   threadFilter:'all', showPreview:true, showChanges:true, wrapDiff:true, liveTasks:true, compactInput:true,
 };
@@ -14,12 +17,34 @@ const formatModel = value => value.replace(/^gpt-(\d+(?:\.\d+)?)$/i, 'GPT-$1');
 const compact = matchMedia('(max-width:760px)');
 const osDark = matchMedia('(prefers-color-scheme: dark)');
 
+// Restrict search to known UI labels; never index account content or keys.
+const searchLabels = {
+  connection: ['检查连接','添加连接','面板地址','当前模型'],
+  providers: ['添加提供商 接口地址 密钥 key Responses Chat 模型','单会话调用上限 轮数 请求次数'],
+  editor: [
+    '发送后收起键盘','手机紧凑输入框','上下文用量 窗口 tokens','后续消息处理方式 排队 打断',
+    '发送快捷键 Enter 回车','任务结果提醒 完成 提示 通知','执行步骤 展开 折叠 活动',
+    '侧边栏中的对话 置顶','任务摘要','显示变更标记','代码差异行自动换行 diff','实时活动','自动跟随回复 滚动',
+  ],
+  behavior: ['推理强度 模型 思考 极高 Ultra','快速模式 fast','长任务压缩 上下文 自动压缩','执行权限 只读 可编辑','自定义指令 提示词'],
+  appearance: [
+    '主题 深色 浅色 跟随系统 夜间','强调色 颜色','过场动画','正文字号 字体 大小','行距 间距 排版',
+    '代码字号 文字大小','代码自动换行','显示模型名称','显示消息时间','恢复外观默认值 重置',
+  ],
+  security: ['修改密码 访问 登录','退出其他设备 会话','导出对话 下载 数据 历史 记录 备份 JSON Markdown'],
+  users: ['允许成员注册 开放 注册 停用 启用'],
+  updates: ['检查更新 版本 升级 安装'],
+  dot: ['Dot 主动 提醒 记忆 问候'],
+};
+
 export function createSettings({ $, el, icon, api, openSheet, option, toast, report, tools, logout, onTheme }) {
   const panel = $('#settings');
   const content = $('#prefs-content');
   const notice = $('#prefs-status');
   const back = $('#prefs-back');
   const nav = panel.querySelector('.prefs-nav');
+  const query = $('#prefs-query');
+  const results = nav.querySelector('.prefs-results');
   const updates = createUpdates({api, btn, el, icon, content, nav});
   const profile = el('button','prefs-profile');
   const modelSummary = el('small','','正在加载模型…');
@@ -39,6 +64,9 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   let feedback;
   let pending = 0;
   let saving;
+  const runningTasks = new Set();
+  let taskNotification;
+  let pendingAlert;
   try {
     local = {...defaults,...JSON.parse(localStorage.getItem('codex-ui') || '{}')};
   } catch { /* Reset invalid browser preferences. */ }
@@ -49,6 +77,8 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     root.dataset.theme = dark ? 'dark' : 'light';
     root.dataset.font = local.font;
     root.dataset.accent = local.accent;
+    root.dataset.leading = local.leading;
+    root.dataset.codeSize = local.codeSize;
     root.classList.toggle('no-motion',!local.motion);
     root.classList.toggle('wrap-code', local.wrap);
     root.classList.toggle('wrap-diff',local.wrapDiff);
@@ -61,8 +91,9 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     onTheme(local);
   }
   function saveLocal(patch) {
-    Object.assign(local,patch);
-    localStorage.setItem(localKey(),JSON.stringify(local));
+    const updated = {...local,...patch};
+    localStorage.setItem(localKey(),JSON.stringify(updated));
+    local = updated;
     applyAppearance();
   }
   function chooseModel() {
@@ -79,7 +110,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     const name = el('span','','HoshiCodex');
     name.append(modelSummary);
     profile.append(brand,name,icon('right'));
-    profile.onclick = chooseModel;
+    profile.onclick = () => admin() ? chooseModel() : open('providers');
     nav.querySelector('.nav-title').after(profile);
     for (const key of ['connection','behavior','appearance']) {
       const value = el('span','prefs-value');
@@ -138,6 +169,10 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     setProviders(data);
   }
   function setAccount(user) {
+    runningTasks.clear();
+    taskNotification?.close();
+    taskNotification = null;
+    pendingAlert = null;
     account = user;
     local = { ...defaults };
     try { local = { ...local, ...JSON.parse(localStorage.getItem(localKey()) || '{}') }; } catch {}
@@ -148,6 +183,43 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   async function sync() {
     if (!pending && !saving && !panel.open && !$('#dialog').open) await load();
   }
+  function observeTasks(chats) {
+    if (!account) return;
+    const finished = chats.filter(chat => runningTasks.has(chat.id) && !chat.running &&
+      ['done','error'].includes(chat.status));
+    runningTasks.clear();
+    for (const chat of chats) if (chat.running) runningTasks.add(chat.id);
+    if (local.alertMode === 'off' || !finished.length) return;
+    const target = finished[0];
+    const status = finished.length > 1 ? finished.length + ' 个任务已有结果' :
+      target.status === 'error' ? '任务遇到问题' : '任务已有结果';
+    const owner = account;
+    if (document.hidden && local.alertMode === 'system' && window.Notification?.permission === 'granted') {
+      try {
+        taskNotification?.close();
+        const notice = new Notification('HoshiCodex', { body:status, icon:'/codex-192.png' });
+        taskNotification = notice;
+        notice.onclick = () => {
+          notice.close();
+          if (account !== owner) return;
+          window.focus();
+          location.hash = '#/' + target.id;
+        };
+        return;
+      } catch {
+        // Some mobile browsers expose permission APIs but only support push.
+        local.alertMode = 'page';
+      }
+    }
+    const text = finished.length === 1 ? status + ' · ' + target.title.slice(0,48) : status;
+    if (document.hidden) pendingAlert = text;
+    else notify(text);
+  }
+  document.addEventListener('visibilitychange',() => {
+    if (document.hidden || !pendingAlert) return;
+    if (local.alertMode !== 'off' && account) notify(pendingAlert);
+    pendingAlert = null;
+  });
   function reset() {
     version++;
     panel.close();
@@ -204,6 +276,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   }
   function row(title, sub, control) {
     const box=el('div','setting-row');
+    box.dataset.setting = title;
     box.append(label(title,sub));
     if (control) box.append(control);
     return box;
@@ -281,6 +354,58 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   }
   const savePreferences = patch => mutate('preferences',patch,'PATCH');
 
+  function searchSettings() {
+    const term = query.value.trim().toLowerCase();
+    results.replaceChildren();
+    results.hidden = !term;
+    nav.classList.toggle('searching',!!term);
+    if (!term) return;
+    const matches = text => text.toLowerCase().includes(term);
+    for (const [tab,labels] of Object.entries(searchLabels)) {
+      const source = tab === 'dot' ? $('#prefs-dot') : nav.querySelector('[data-tab="' + tab + '"]');
+      if (source.hidden) continue;
+      const name = names[tab] || 'Dot 偏好';
+      if (tab === 'providers' && !admin() && !matches(name)) continue;
+      const hits = labels.filter(matches).map(text => tab === 'dot' ? name : text.split(' ')[0]);
+      if (matches(name) && !hits.includes(name)) hits.unshift(name);
+      for (const hit of hits) {
+        if (hit === '长任务压缩' && server.runtime?.mode === 'text-only') continue;
+        const result = el('button','prefs-hit');
+        result.append(source.querySelector('svg').cloneNode(true),label(hit,hit === name ? '' : name),icon('right'));
+        result.onclick = () => {
+          query.blur();
+          clearSearch();
+          source.click();
+          const target = Array.from(content.querySelectorAll('[data-setting],.group-title,button'))
+            .find(node => (node.dataset.setting || node.textContent) === hit);
+          if (!target) return;
+          target.scrollIntoView({block:'center'});
+          target.classList.add('prefs-found');
+          setTimeout(() => target.classList.remove('prefs-found'),1700);
+        };
+        results.append(result);
+      }
+    }
+    if (!results.childElementCount) results.append(el('p','footnote','没有找到相关设置'));
+  }
+  function clearSearch() {
+    query.value = '';
+    searchSettings();
+  }
+  query.oninput = searchSettings;
+  query.onkeydown = event => {
+    if (event.isComposing) return;
+    if (event.key === 'Enter') results.querySelector('button')?.click();
+    if (event.key === 'Escape' && query.value) {
+      event.preventDefault();
+      clearSearch();
+    }
+  };
+  $('#prefs-dot').onclick = () => {
+    panel.close();
+    document.dispatchEvent(new Event('dot:settings'));
+  };
+
   function header(title, subpage = false) {
     updates.close();
     const returning = !page || (editing && !subpage);
@@ -310,6 +435,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     page = tab;
     header(names[page] || '设置');
     if (!panel.open) {
+      clearSearch();
       panel.showModal();
       nav.scrollTop = 0;
     }
@@ -339,6 +465,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   panel.onclose = () => {
     if (panel.open) return;
     updates.close();
+    clearSearch();
     generation++;
     content.replaceChildren();
     notice.hidden = true;
@@ -517,10 +644,17 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     result.hidden = true;
     const models = el('div','model-results');
     models.hidden = true;
+    form.append(models);
+    const limit = textField(form,'session-limit','单会话调用上限',item.sessionLimit ?? defaultSessionLimit,'100','number');
+    limit.min = '10';
+    limit.max = '10000';
+    limit.inputMode = 'numeric';
+    limit.parentElement.append(el('small','footnote','按提供商的限制填写。默认按 100 次预估，自动模式用到 75% 时提前整理。'));
     const note = el('p','footnote','填写公网 HTTPS 接口根地址。密钥在你的服务器上加密保存。' +
       (item.keyHint ? '同地址留空沿用原密钥。' : '测试连接会向所选模型发送一条简短请求。'));
     function data() {
-      const body = {name:name.value.trim(),baseUrl:url.value.trim(),model:model.value.trim(),protocol:protocol.value};
+      const body = {name:name.value.trim(),baseUrl:url.value.trim(),model:model.value.trim(),protocol:protocol.value,
+        sessionLimit:limit.valueAsNumber};
       if (exists) body.id = item.id;
       if (secret.value.trim()) body.apiKey = secret.value.trim();
       return body;
@@ -563,7 +697,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
         secret.required = !item.keyHint || url.value.trim() !== item.baseUrl;
       }
     };
-    form.append(models,note,result);
+    form.append(note,result);
     const actions = el('div','form-buttons');
     const test = btn('测试连接','wifi',async () => {
       if (form.reportValidity()) await probe(data(),result);
@@ -687,27 +821,74 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     );
     group('默认权限',row('执行环境',executionLabel(),btn('设置','shield',() => open('behavior'))));
   }
+  function choice(title,sub,key,options) {
+    const menu = select(options,local[key],title);
+    menu.onchange = () => saveLocal({[key]:menu.value});
+    return row(title,sub,menu);
+  }
+  function alertSettings() {
+    const supported = typeof window.Notification === 'function' && typeof Notification.requestPermission === 'function';
+    const selected = () => local.alertMode === 'system' && (!supported || Notification.permission !== 'granted')
+      ? 'page' : local.alertMode;
+    const mode = select({off:'关闭',page:'站内',...(supported ? {system:'站内和系统'} : {})},
+      selected(),'任务结果提醒');
+    mode.onchange = () => perform(mode,async () => {
+      const owner = account;
+      try {
+        if (mode.value === 'system' && Notification.permission !== 'granted') {
+          const permission = await Notification.requestPermission();
+          if (permission !== 'granted') throw new Error('浏览器未授权通知，可在网站权限中开启。');
+        }
+        if (account !== owner || !mode.isConnected) return;
+        saveLocal({alertMode:mode.value});
+        if (mode.value === 'off') pendingAlert = null;
+        if (mode.value !== 'system') taskNotification?.close();
+      } catch (error) {
+        mode.value = selected();
+        throw error;
+      }
+    });
+    const hint = supported ? '网页打开并收到结果时提醒。后台通知取决于浏览器支持。' :
+      '此浏览器支持站内提醒，回到网页后可查看结果。';
+    return row('任务结果提醒',hint,mode);
+  }
   function editor() {
-    function choice(title,sub,key,options) {
-      const menu = select(options,local[key],title);
-      menu.onchange = () => saveLocal({[key]:menu.value});
-      return row(title,sub,menu);
-    }
-    group('编写器',
-      toggle('发送后收起键盘','','dismissKeyboard'),
-      toggle('手机紧凑输入框','空闲时收起工具栏，点输入框展开','compactInput'),
-      toggle('显示上下文窗口使用情况','在回复下方显示模型报告的用量','showUsage'),
-      choice('后续消息处理方式','任务运行时','followUp',{queue:'排队',interrupt:'打断并发送'}),
-      choice('发送快捷键','自动时手机回车换行','sendKey',{auto:'自动',enter:'Enter 发送',ctrl:'Ctrl / ⌘ + Enter'})
+    group('任务进度',
+      alertSettings(),
+      choice('执行步骤','每轮都可以手动展开或收起','activityMode',{open:'默认展开',live:'结束后收起',compact:'默认收起'}),
+      toggle('上下文用量','显示模型报告的窗口用量','showUsage'),
+      toggle('自动跟随回复','向上滚动时暂停跟随','autoScroll')
     );
-    group('行为',
+    group('编写器',
+      choice('后续消息处理方式','任务运行时','followUp',{queue:'排队',interrupt:'打断并发送'}),
+      choice('发送快捷键','自动时手机回车换行','sendKey',{auto:'自动',enter:'Enter 发送',ctrl:'Ctrl / ⌘ + Enter'}),
+      toggle('发送后收起键盘','','dismissKeyboard'),
+      toggle('手机紧凑输入框','空闲时收起工具栏，点输入框展开','compactInput')
+    );
+    group('任务列表',
       choice('侧边栏中的对话','','threadFilter',{all:'全部对话',pinned:'已置顶',running:'进行中',week:'最近 7 天'}),
       toggle('任务摘要','在手机任务列表中显示最近一条回复','showPreview'),
       toggle('显示变更标记','显示最近一次记录的新增和删除行数','showChanges'),
       toggle('代码差异行自动换行','','wrapDiff'),
-      toggle('实时活动','在首页展示正在处理的任务','liveTasks'),
-      toggle('自动跟随回复','向上滚动时暂停跟随','autoScroll')
+      toggle('实时活动','在首页展示正在处理的任务','liveTasks')
     );
+  }
+  function compactionSetting() {
+    function hint() {
+      const mode = server.autoCompact || 'adaptive';
+      const count = compactAfterCalls(mode,active?.sessionLimit);
+      const trigger = count ? '或主会话发起 '+count+' 次模型调用' : '';
+      return '上下文用量达 '+(mode === 'early' ? '65%' : '85%')+trigger+'时整理。压缩会消耗模型用量。';
+    }
+    const control = segment(compactNames,server.autoCompact || 'adaptive',async autoCompact => {
+      await savePreferences({autoCompact});
+      block.querySelector('small').textContent = hint();
+    });
+    control.setAttribute('role','group');
+    control.setAttribute('aria-label','长任务压缩');
+    const block = row('长任务压缩',hint(),control);
+    block.classList.add('stacked-setting');
+    return block;
   }
   function effortPicker() {
     const control = segment(effortNames,server.effort,effort => savePreferences({effort}));
@@ -754,6 +935,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     group('任务默认值',
       row('推理强度',policyScope(),effortPicker()),
       fastModeRow(),
+      ...(server.runtime?.mode === 'text-only' ? [] : [compactionSetting()]),
       server.runtime?.mode === 'text-only' ? row('执行权限','仅进行文字对话，不运行命令或工具') :
       row('执行权限',server.execution?.description || '仅限面板工作目录',
         segment({write:server.execution?.label || '可编辑',read:'只读'},server.readOnly ? 'read' : 'write',value => savePreferences({readOnly:value==='read'})))
@@ -797,7 +979,10 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
       b.setAttribute('aria-pressed',String(local.theme === mode));
       swatches.append(b);
     }
-    content.append(swatches);
+    const themes = el('section','theme-picker');
+    themes.dataset.setting = '主题';
+    themes.append(swatches);
+    content.append(themes);
     const colors = el('div','accent-picker');
     for (const [value,title] of Object.entries({blue:'湖蓝',purple:'鸢尾紫',teal:'松石绿',orange:'落日橙'})) {
       const b = iconBtn(title,'check',() => {
@@ -809,14 +994,25 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
       colors.append(b);
     }
     group('界面',row('强调色','',colors),toggle('过场动画','跟随系统的减弱动态效果设置','motion'));
+    const preview = el('div','reading-preview');
+    preview.setAttribute('aria-label','阅读效果预览');
+    const author = el('div','reading-author','Codex');
+    author.prepend(icon('code'));
+    const sample = el('p','','先写一段简短的问候语，再把它显示在首页。');
+    preview.append(author,sample,el('code','','const hello = "HoshiCodex";'));
+    group('阅读预览',
+      preview,
+      row('正文字号','',segment({small:'小',medium:'中',large:'大',xlarge:'特大'},local.font,font => saveLocal({font}))),
+      row('行距','',segment({tight:'紧凑',normal:'标准',loose:'宽松'},local.leading,leading => saveLocal({leading}))),
+      row('代码字号','',segment({small:'小',medium:'中',large:'大'},local.codeSize,codeSize => saveLocal({codeSize})))
+    );
     group('消息显示',
-      row('正文字号','',segment({small:'小',medium:'中',large:'大'},local.font,font => saveLocal({font}))),
       toggle('代码自动换行','长行适应屏幕宽度','wrap'),
       toggle('显示模型名称','','model'),
       toggle('显示消息时间','','time')
     );
     content.append(btn('恢复外观默认值','retry',() => {
-      const keys = ['theme','accent','motion','font','wrap','model','time'];
+      const keys = ['theme','accent','motion','font','leading','codeSize','wrap','model','time'];
       saveLocal(Object.fromEntries(keys.map(key => [key,defaults[key]])));
       open('appearance');
     },'text-button'));
@@ -831,7 +1027,73 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
         notify('其他设备已退出登录');
       }))
     );
+    group('个人数据',row('导出对话','将本账号的 Codex 对话正文保存到设备',btn('选择范围','download',exportPage)));
     content.append(btn('退出当前设备','logout',logout,'text-button danger'));
+  }
+  function exportPage() {
+    header('导出对话',true);
+    const owner = account;
+    const currentId = location.hash.match(/^#\/([a-f0-9-]{36})$/)?.[1];
+    const scope = select({
+      ...(currentId ? {current:'当前对话'} : {}), pinned:'已置顶', archived:'已归档', all:'全部对话',
+    },currentId ? 'current' : 'all','导出范围');
+    const format = select({md:'Markdown',json:'JSON'},'md','文件格式');
+    const progress = el('p','footnote');
+    progress.setAttribute('role','status');
+    const start = btn('下载到设备','download',download,'blue');
+    group('导出选项',row('导出范围','',scope),row('文件格式','',format));
+    content.append(el('p','footnote','导出本账号的 Codex 对话标题、时间和消息正文。图片、附件、工具记录与 Dot 消息将跳过。'));
+    const actions = el('div','form-buttons');
+    actions.append(start);
+    content.append(actions,progress);
+    async function download() {
+      const valid = () => panel.open && start.isConnected && account === owner;
+      scope.disabled = format.disabled = true;
+      progress.textContent = '正在读取对话列表…';
+      try {
+        const {chats} = await api('chats');
+        if (!valid()) return;
+        const selected = chats.filter(chat => scope.value === 'all' ||
+          (scope.value === 'current' ? chat.id === currentId : chat[scope.value]));
+        if (!selected.length) {
+          progress.textContent = '所选范围内没有对话。';
+          return;
+        }
+        const json = format.value === 'json';
+        const parts = json ? ['['] : [];
+        for (const [index,chat] of selected.entries()) {
+          progress.textContent = '正在整理第 ' + (index + 1) + ' / ' + selected.length + ' 个对话…';
+          const result = await api('chats/' + chat.id);
+          if (!valid()) return;
+          const messages = result.messages.map(({role,text,createdAt}) => ({role,text,createdAt}));
+          if (json) {
+            if (index) parts.push(',');
+            parts.push(JSON.stringify({title:chat.title,messages},null,2));
+          } else {
+            parts.push('# ' + chat.title + '\n\n');
+            for (const message of messages) {
+              const time = new Date(message.createdAt).toLocaleString('zh-CN');
+              parts.push('## ' + (message.role === 'user' ? '我' : 'Codex') + ' · ' + time + '\n\n' + message.text + '\n\n');
+            }
+          }
+        }
+        if (json) parts.push(']');
+        // A second tab may have replaced our sign-in cookie during a long export.
+        const session = await api('me');
+        if (!valid()) return;
+        if (session.user?.id !== owner.id) throw new Error('账号已切换，请重新登录后导出。');
+        const link = el('a');
+        const type = json ? 'application/json' : 'text/markdown;charset=utf-8';
+        link.href = URL.createObjectURL(new Blob(parts,{type}));
+        link.download = 'HoshiCodex-' + new Date().toISOString().slice(0,10) + '.' + format.value;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href),60_000);
+        progress.textContent = '已生成 ' + selected.length + ' 个对话的文件。';
+      } finally {
+        scope.disabled = format.disabled = false;
+        if (progress.textContent.startsWith('正在')) progress.textContent = '';
+      }
+    }
   }
   function passwordForm() {
     header('修改密码',true);
@@ -931,12 +1193,13 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     } catch (error) { if (current === generation) notify(error.message,true); }
   }
   const views = {connection,providers:providerList,editor,behavior,appearance,security,users,updates:updates.open};
-  return {open, reset, load, sync, setAccount, modelMenu, effortMenu, permissionMenu, formatModel,
+  return {open, reset, load, sync, setAccount, observeTasks, modelMenu, effortMenu, permissionMenu, formatModel,
     get textOnly() { return server.runtime?.mode === 'text-only'; },
     get workspace() { return server.workspace; },
     get readOnly() { return server.readOnly; },
     get effort() { return server.effort; },
     get fastMode() { return !!server.fastMode; },
+    get autoCompact() { return server.autoCompact || 'adaptive'; },
     get saving() { return saving; },
     get local() { return local; }, get active() { return active; }};
 }

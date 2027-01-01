@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createDot } from './dot.mjs';
 import { json } from './http.mjs';
 import { runPersistent } from './persistent.mjs';
+import { contextModes } from './context-policy.mjs';
 
 export const efforts = ['low', 'medium', 'high', 'xhigh', 'ultra'];
 
@@ -92,10 +93,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   const publicPreferences = values => ({ ...values, workspace,
     execution: typeof execution === 'function' ? execution() : execution,
     runtime: turnRuntime(values), modelManaged: !isAdmin });
-  const defaults = { readOnly: false, instructions: '', effort: 'medium', fastMode: false };
+  const defaults = { readOnly: false, instructions: '', effort: 'medium', fastMode: false, autoCompact: 'adaptive' };
   const readValue = name => db.prepare('SELECT value FROM preferences WHERE name=?').get(name)?.value;
   const saveValue = (name, value) => db.prepare('INSERT OR REPLACE INTO preferences VALUES (?,?)').run(name,value);
-  const dot = createDot({ home, db, providers, ApiError, uuid, readValue, saveValue, authenticated,
+  const dot = createDot({ home, db, providers, ApiError, uuid, readValue, saveValue, authenticated, sendTask: send,
     updating: updates.locked, enabled: () => active && !closing });
   // v0.5.0 stored effort/fast mode globally. Snapshot that legacy choice into
   // each account once, preserving any existing personal settings. Patches never
@@ -121,9 +122,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       updated[field] = value;
     }
     if (!efforts.includes(updated.effort)) throw new ApiError(400, '请选择推理强度。');
+    if (!contextModes.includes(updated.autoCompact)) throw new ApiError(400, '请选择长任务压缩方式。');
     if (updated.instructions.length > 4000) throw new ApiError(400, '自定义指令限 4000 字。');
-    const { readOnly, instructions, effort, fastMode } = updated;
-    saveValue('preferences', JSON.stringify({ readOnly, instructions, effort, fastMode }));
+    const { readOnly, instructions, effort, fastMode, autoCompact } = updated;
+    saveValue('preferences', JSON.stringify({ readOnly, instructions, effort, fastMode, autoCompact }));
     return updated;
   }
 
@@ -237,9 +239,26 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
 
   function latestMessage(chatId) {
     const job = jobs.get(chatId);
-    if (job) return snapshot(job.message);
+    if (job) return liveMessage(job);
     const latest = db.prepare(`SELECT ${messageFields} FROM messages WHERE chatId = ? ORDER BY rowid DESC LIMIT 1`).get(chatId);
     return latest && publicMessage(latest);
+  }
+
+  // Keep the transport heartbeat separate from real model or tool progress.
+  // Send relative times to tolerate clocks on the phone and host disagreeing.
+  function liveState(job) {
+    const now = Date.now();
+    return {
+      id: job.message.id, elapsedMs: now - job.message.createdAt,
+      idleMs: now - job.lastProgress, phaseMs: now - job.phaseStart,
+      source: job.source, canAsk: Boolean(job.ask && !job.controller.signal.aborted && now >= job.nextAskAt),
+    };
+  }
+
+  function liveMessage(job) {
+    const message = snapshot(job.message);
+    if (message.status === 'running') message.live = liveState(job);
+    return message;
   }
 
   function stream(res, chatId, key) {
@@ -255,7 +274,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     job.listeners.set(res, key);
     const heartbeat = setInterval(() => {
       if (!authenticated(key)) return res.end();
-      if (!res.writableNeedDrain) res.write('event: heartbeat\ndata: {}\n\n');
+      if (!res.writableNeedDrain) res.write('event: heartbeat\ndata: ' + JSON.stringify(liveState(job)) + '\n\n');
     }, 4000);
     res.once('close', () => {
       clearInterval(heartbeat);
@@ -275,7 +294,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
 
   function broadcast(job, hasNext = false) {
     if (!job.listeners.size) return;
-    const snapshot = packet(job.message, hasNext);
+    const snapshot = packet(liveMessage(job), hasNext);
     for (const [res, key] of job.listeners) {
       if (!authenticated(key)) res.end();
       else if (job.message.status !== 'running') res.end(snapshot);
@@ -288,6 +307,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     message.activity = '';
     message.details.endedAt = Date.now();
     message.details.elapsedMs = message.details.endedAt - message.createdAt;
+    if (message.status === 'stopped' || message.status === 'error') {
+      message.details.lastProgress = { source: job.source, idleMs: message.details.endedAt - job.lastProgress,
+        readOnly: job.readOnly };
+    }
     const advance = !closing && (message.status === 'done' || job.interrupted);
     if (!advance && queue.length) {
       message.text += '\n\n已取消 ' + queue.length + ' 条排队消息，请重新发送。';
@@ -316,20 +339,46 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   async function generate(job, { id, threadId }, prompt, images, options, history) {
     const { message, controller } = job;
     let timer;
+    function phase(source) {
+      if (source !== job.source) job.phaseStart = Date.now();
+      job.source = source;
+    }
     function onEvent(event) {
       // The bridge finishes interrupted agents and steps after the abort signal.
       if (controller.signal.aborted && event.type !== 'details') return;
-      if (event.type === 'thread') {
+      if (event.type === 'pulse') {
+        job.lastProgress = Date.now();
+        if (job.source !== 'compact') phase(event.source);
+        return;
+      }
+      if (event.type === 'calls') {
+        message.details.calls = event.calls;
+      } else if (event.type === 'compaction') {
+        phase('compact');
+        const history = message.details.compactions || [];
+        message.details.compactions = [...history.slice(-19), { at: Date.now(), reason: event.reason }];
+      } else if (event.type === 'compacted') {
+        const latest = message.details.compactions?.at(-1);
+        if (latest) latest.endedAt = Date.now();
+        phase('waiting');
+        job.lastProgress = Date.now();
+      } else if (event.type === 'thread') {
         db.prepare('UPDATE chats SET threadId = ? WHERE id = ?').run(event.threadId, id);
+        message.canCompact = true;
         message.activity = '正在等待模型响应';
+        phase('waiting');
       } else if (event.type === 'delta') {
+        job.lastProgress = Date.now();
+        phase('reply');
         message.text = event.replace ? event.text : message.text + event.text;
         message.activity = '';
       } else if (event.type === 'status') {
         message.activity = event.text;
+        if (/重新连接 Codex|上游暂时不可用/.test(event.text)) phase('retry');
+        else if (event.text === '正在等待模型继续' || event.text === '准备接续任务') phase('waiting');
       } else if (event.type === 'details') {
-        const { policy, persistence, providerId } = message.details;
-        message.details = { ...event.details, policy, persistence, providerId };
+        const { policy, persistence, providerId, compactions, calls } = message.details;
+        message.details = { ...event.details, policy, persistence, providerId, compactions, calls };
       } else if (event.type === 'persistence') {
         message.details.persistence = event.value;
       } else if (event.type === 'notice') {
@@ -352,6 +401,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       const turn = {
         cwd: workspace, home, codexHome: join(home, '.codex'), threadId, prompt, images, messages: history, ...options,
         signal: controller.signal, onEvent,
+        setProgressRequest(request) { job.ask = request; },
       };
       if (options.mode === 'persistent') {
         await runPersistent(runTask, turn, () => {
@@ -367,6 +417,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         message.status = 'stopped';
       } else {
         message.status = 'error';
+        if (error.sessionTurnLimitExceeded) message.details.sessionLimitReached = true;
         const safe = /^(?:Codex|[\u4e00-\u9fff，。 ])+$/.test(error.message);
         const reason = safe ? error.message : '生成回复失败，请重试。';
         message.text += (message.text ? '\n\n' : '') + reason;
@@ -399,11 +450,26 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     if (typeof prompt !== 'string' || prompt.length > 100_000) throw new ApiError(400, '消息格式有误或过长。');
     if (!efforts.includes(effort)) throw new ApiError(400, '推理强度无效。');
     if (typeof fastMode !== 'boolean') throw new ApiError(400, '快速模式设置无效。');
+    if (body.compactFirst !== undefined && typeof body.compactFirst !== 'boolean') throw new ApiError(400, '压缩选项无效。');
+    if (body.newSession !== undefined && (body.newSession !== true || !body.resumeFrom || body.compactFirst)) {
+      throw new ApiError(400, '请确认续做方式。');
+    }
     if (!['default', 'plan', 'goal', 'team', 'persistent'].includes(mode)) throw new ApiError(400, '任务模式无效。');
     if (followUp !== undefined && !['queue', 'interrupt'].includes(followUp)) {
       throw new ApiError(400, '后续消息处理方式无效。');
     }
     const job = jobs.get(chatId);
+    if (body.resumeFrom !== undefined) {
+      const previous = chatId && latestMessage(chatId);
+      if (!previous || previous.id !== body.resumeFrom || !['stopped','error'].includes(previous.status) ||
+          previous.mode !== mode || (previous.details.lastProgress?.readOnly && !options.readOnly && mode !== 'plan')) {
+        throw new ApiError(409, '任务或权限已变化，请重新确认后继续。');
+      }
+      if (body.newSession) {
+        if (!previous.details.sessionLimitReached) throw new ApiError(409, '当前任务未达到会话上限。');
+        options.newSession = true;
+      }
+    }
     if (job) {
       if (!followUp) throw new ApiError(409, '当前对话正在生成回复。');
       if (job.controller.signal.aborted) throw new ApiError(409, '当前任务正在停止，请稍后重试。');
@@ -422,6 +488,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       throw new ApiError(409, '工作区权限已更改，请确认后重新发送。');
     }
     Object.assign(options, { effort, fastMode, mode });
+    options.compactFirst = body.compactFirst === true;
     if (mode === 'plan') options.readOnly = true;
     if (isAdmin) options.sessionKey = key;
     if (turnRuntime(options)?.mode === 'text-only') {
@@ -443,8 +510,8 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   }
 
   function startTurn(chat, { requestId, prompt, files, images, options }, queue) {
-    const policy = { effort: options.effort, fastMode: options.fastMode };
     options.readOnly ||= preferences().readOnly;
+    const policy = { effort: options.effort, fastMode: options.fastMode };
     options.provider = providers.current({ ...policy, onPolicyNotice: text => job.onEvent({ type: 'notice', text }) });
     const id = chat?.id || randomUUID();
     // Read only this account's current chat, before inserting the new prompt.
@@ -454,12 +521,15 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     const context = currentRuntime?.mode === 'text-only' ? 'text-only'
       : isAdmin && !options.readOnly && currentRuntime?.mode === 'admin-root' ? 'admin-root' : 'sandbox';
     const textOnly = context === 'text-only';
+    if (options.compactFirst && (textOnly || !chat?.threadId || (chat.execution || 'sandbox') !== context)) {
+      throw new ApiError(409, '当前环境无法整理这段上下文，请直接继续对话。');
+    }
     const history = chat ? db.prepare(`SELECT role, text, files FROM messages
       WHERE chatId = ? AND status = 'done' AND role IN ('user','assistant')
       ORDER BY rowid DESC LIMIT 24`).all(id).reverse().map(row => ({
         role: row.role, text: promptWithFiles(row.text, JSON.parse(row.files || '[]')),
       })) : [];
-    if (textOnly || (chat?.execution || 'sandbox') !== context) {
+    if (textOnly || options.newSession || (chat?.execution || 'sandbox') !== context) {
       chat = chat ? { ...chat, threadId: null } : chat;
     }
     // This account's last model usage belongs to the resumed CLI context only.
@@ -467,8 +537,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     const prior = chat?.threadId && db.prepare(`SELECT model, provider, details FROM messages
       WHERE chatId = ? AND role = 'assistant' ORDER BY rowid DESC LIMIT 1`).get(id);
     const priorDetails = prior && JSON.parse(prior.details || '{}');
-    options.contextUsage = prior && prior.model === options.provider.model && priorDetails.providerId === options.provider.id
-      ? priorDetails.usage : undefined;
+    if (prior && prior.model === options.provider.model && priorDetails.providerId === options.provider.id) {
+      options.contextUsage = priorDetails.usage;
+      options.contextCalls = priorDetails.calls;
+    } else if (prior) options.contextCalls = { count: 0 };
     const createdAt = Date.now();
     const message = {
       id: randomUUID(), role: 'assistant', text: '', images: [], files: [], status: 'running',
@@ -477,6 +549,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       createdAt, model: options.provider.model, provider: options.provider.name,
     };
     if (options.mode === 'persistent') message.details.persistence = { round: 1, state: 'running' };
+    if (options.contextCalls) message.details.calls = options.contextCalls;
     const paths = [];
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -508,7 +581,8 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       for (const path of paths) rmSync(path, { force: true });
       throw error;
     }
-    const job = { message, queue, controller: new AbortController(), listeners: new Map() };
+    const job = { message, queue, controller: new AbortController(), listeners: new Map(),
+      source: 'starting', lastProgress: createdAt, phaseStart: createdAt, nextAskAt: 0, readOnly: options.readOnly };
     jobs.set(id, job);
     job.finished = generate(job, chat || { id }, promptWithFiles(prompt, files), paths, options, history).catch(() => {
       if (jobs.get(id) === job) jobs.delete(id);
@@ -627,7 +701,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   async function handle(req, res, { path, method, key, body }) {
     if (path === '/api/dot/events' && method === 'GET') return dot.subscribe(res,key);
     if (path === '/api/dot' || path.startsWith('/api/dot/')) {
-      return json(res, dot.handle(method,path,body,new URL(req.url, origin).searchParams));
+      return json(res, dot.handle(method,path,body,new URL(req.url, origin).searchParams,key));
     }
     if (path === '/api/preferences' && method === 'GET') return json(res, publicPreferences(preferences()));
     if (path === '/api/preferences' && method === 'PATCH') return json(res, publicPreferences(patchPreferences(body)));
@@ -663,7 +737,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       res.setHeader('Content-Type', file.mime);
       return res.end(bytes);
     }
-    const match = /^\/api\/chats\/([a-f0-9-]{36})(?:\/(stream|progress|stop|queue\/([a-f0-9-]{36})))?$/i.exec(path);
+    const match = /^\/api\/chats\/([a-f0-9-]{36})(?:\/(stream|progress|ask|stop|queue\/([a-f0-9-]{36})))?$/i.exec(path);
     if (!match) throw new ApiError(404, '接口不存在。');
     const [, id, action, requestId] = match;
     const chat = getChat(id);
@@ -676,6 +750,16 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     }
     if (method === 'GET' && action === 'stream') return stream(res, id, key);
     if (method === 'GET' && action === 'progress') return json(res, { message: latestMessage(id) });
+    if (method === 'POST' && action === 'ask') {
+      const job = jobs.get(id);
+      if (!job?.ask || job.message.id !== body.messageId || job.controller.signal.aborted) {
+        throw new ApiError(409, '任务状态已变化，请刷新进度。');
+      }
+      if (Date.now() < job.nextAskAt) throw new ApiError(429, '已询问进展，请稍候。');
+      job.nextAskAt = Date.now() + 60_000;
+      if (!await job.ask()) throw new ApiError(409, '本轮暂时无法确认进度请求，请稍后查看。');
+      return json(res, { ok: true });
+    }
     if (method === 'POST' && action === 'stop') {
       const job = jobs.get(id);
       if (job) {
@@ -689,10 +773,13 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     if (method === 'GET') {
       const rows = db.prepare(`SELECT ${messageFields} FROM messages WHERE chatId = ? ORDER BY rowid`).all(id);
       const messages = rows.map(publicMessage);
+      const job = jobs.get(id);
+      if (job && messages.at(-1)?.id === job.message.id) messages[messages.length - 1] = liveMessage(job);
       // Missing usage in the latest assistant snapshot can mean compaction
       // cleared it. Older snapshots belong to the retired context window.
-      const usage = messages.findLast(message => message.role === 'assistant')?.details.usage || null;
-      return json(res, { chat: { ...publicChat(chat), usage }, messages });
+      const last = messages.findLast(message => message.role === 'assistant')?.details;
+      return json(res, { chat: { ...publicChat(chat), usage: last?.usage || null, calls: last?.calls,
+        canCompact: Boolean(chat.threadId) }, messages });
     }
     if (method === 'PATCH') return json(res, patchChat(chat, body));
     if (method === 'DELETE') {

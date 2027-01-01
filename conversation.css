@@ -1,16 +1,16 @@
 /* Thread transcript */
-#messages .message-info { gap: 7px; margin: 0 0 10px; height: 24px; user-select: none; }
+#messages .message-info { gap: 8px; margin: 0 0 12px; height: 24px; user-select: none; }
 #messages .message-info img { width: 24px; height: 24px; }
 [data-theme=dark] #messages .message-info img { filter: invert(1); }
 #messages .message-info strong { color: var(--text); font-weight: 610; font-size: 15px; letter-spacing: -.3px; }
-#messages .message-model { margin: 0; color: var(--muted); font-weight: 450; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: block; }
+#messages .message-model { margin: 0; color: var(--muted); font-weight: 430; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: block; }
 #messages .message-model::before { display: none; }
 #messages .message+.user { margin-top: 35px; }
 #messages .message-controls { margin-top: 10px; gap: 2px; margin-left: -9px; }
 #messages .message-controls .icon { width: 38px; height: 38px; }
 #messages .message-controls svg { width: 18px; height: 18px; }
 #messages .message-controls time { margin-left: 9px; color: var(--soft); }
-#messages .bubble, .dot-entry.mine .dot-body {
+.dot-entry.mine .dot-body {
   font-weight: 410;
   line-height: 1.58;
   background: #eaf1ff;
@@ -18,20 +18,37 @@
   border-radius: 22px 22px 7px 22px;
   padding: 11px 16px;
 }
-[data-theme=dark] #messages .bubble, [data-theme=dark] .dot-entry.mine .dot-body {
+[data-theme=dark] .dot-entry.mine .dot-body {
   background: #202837;
   background: color-mix(in srgb,var(--accent) 14%,#12141b);
 }
-#messages .bubble { max-width: min(88%,620px); }
-#messages .assistant > .text { line-height: 1.72; }
+#messages .bubble {
+  max-width: min(88%,620px); padding: 11px 16px;
+  line-height: var(--reading-height,1.58); font-weight: 415;
+  border-radius: 20px; background: var(--side);
+}
+[data-theme=dark] #messages .bubble { background: var(--active); }
+#messages .assistant > .text { line-height: var(--reading-height,1.72); }
+#messages .assistant .text :is(h1,h2,h3) {
+  font-weight: 610; line-height: 1.5; letter-spacing: -.02em;
+}
+#messages .assistant .text :is(h1,h2,h3):not(:first-child) { margin-top: 1.4em; }
+#messages .assistant .text :is(h1,h2,h3) + * { margin-top: .5em; }
+#messages .assistant .text strong { font-weight: 615; }
+#messages .assistant .text :not(pre) > code {
+  color: inherit; background: var(--hover); border-radius: 5px;
+  padding: .12em .3em; font-size: .88em;
+}
+#messages .assistant .text li::marker { color: var(--muted); }
+#messages .assistant .text hr { height: 1px; border: 0; background: var(--line); margin-block: 1.5em; }
 #messages .assistant .text pre,.dot-entry .text pre {
-  border-radius: 18px; border: 1px solid var(--edge);
+  border-radius: 15px; border: 1px solid var(--edge);
   overflow: hidden; background: var(--side); padding: 0 16px 16px;
 }
 .assistant .code-head,.dot-entry .code-head {
   font: 12px ui-monospace,Menlo,monospace;
   padding: 4px 11px 4px 16px; margin: 0 -16px 13px;
-  border-bottom: 1px solid var(--edge); background: var(--hover);
+  border-bottom: 1px solid var(--line); background: transparent;
 }
 .code-head button { font: 12px -apple-system,Inter,sans-serif; }
 #messages .text pre code, .dot-entry .text pre code { line-height: 1.64; }
@@ -49,6 +66,9 @@
 .persistence-status[data-state=completed] svg { color: var(--success); }
 .persistence-status[data-state=failed] svg { color: var(--danger); }
 .persistence-status small { display: block; color: var(--muted); font-size: inherit; }
+.context-history { margin-top: 12px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.context-history summary { cursor: pointer; padding: 6px 0; }
+.context-history p { line-height: 1.65; margin: 4px 0 6px 14px; }
 #app:not(.home) #jump.fresh {
   width: auto; min-width: 46px; gap: 5px;
   padding: 0 14px; border-radius: 30px; left: 50%; transform: translateX(-50%);
@@ -221,11 +241,14 @@
   #dot-suggestions { justify-content: center; }
   #app.with-dot #dock { padding-top: 2px; }
   #app.with-dot #dock:has(#dot-input:focus) #dot-suggestions { display: none; }
-  #messages .message+.assistant { margin-top: 24px; }
+  #messages .message+.assistant { margin-top: 19px; }
+  #messages .message-info { margin-bottom: 8px; }
+  #messages .turn-work + .text { margin-top: .65em; }
+  #messages .assistant > .text > * + * { margin-top: .7em; }
   #messages .message-controls { gap: 1px; }
   #messages .message-controls .icon { width: 37px; }
   #messages .message-controls time { margin-left: auto; }
-  #app:not(.home) #messages { width: calc(100% - 38px); }
+  #app:not(.home) #messages { width: calc(100% - 38px); padding-block: 14px 5px; }
 }
 @media (max-width:359px) {
   .dot-tools { gap: 4px; }

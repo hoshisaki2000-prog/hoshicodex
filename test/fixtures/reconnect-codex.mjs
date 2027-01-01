@@ -43,5 +43,6 @@ for await (const line of createInterface({ input: process.stdin })) {
     lifetime.abort();
     send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'interrupted' } } });
   }
+  if (request.method === 'turn/steer') send({ id: request.id, result: { turnId } });
 }
 lifetime.abort();

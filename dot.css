@@ -1,0 +1,137 @@
+/* Personal dot, activity and schedules. */
+[data-dot-color="blue"] { --dot-hue: 225; }
+[data-dot-color="jade"] { --dot-hue: 170; }
+[data-dot-color="coral"] { --dot-hue: 8; }
+[data-dot-color="graphite"] { --dot-hue: 228; --dot-chroma: 8%; }
+[data-dot-color] .orb {
+  --paint: var(--dot-chroma, 73%);
+  background:
+    radial-gradient(ellipse at 30% 16%, #fff8, transparent 41%),
+    radial-gradient(ellipse at 58% 110%, #fff5, transparent 50%),
+    linear-gradient(135deg, hsl(calc(var(--dot-hue) - 25) var(--paint) 65%),
+      hsl(var(--dot-hue) var(--paint) 54%) 55%, hsl(calc(var(--dot-hue) + 18) var(--paint) 39%));
+  box-shadow: inset 0 1px 3px #ffffff38, inset 0 -1px 3px #131c3221;
+}
+#app.with-dot main { background: var(--bg); }
+#dot-inbox { background: var(--side); border: 0; border-radius: 17px; }
+#dot-page .dot-header .icon {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+#dot-identity { font-size: 17px; max-width: 62%; gap: 7px; padding: 0 9px; }
+#dot-identity span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#dot-identity svg { width: 14px; height: 14px; color: var(--muted); }
+#dot-intro .orb { --size: clamp(72px,12dvh,100px); }
+#dot-intro::before { background: radial-gradient(ellipse, var(--tint), transparent 68%); }
+#dot-intro h1 { font-size: 25px; letter-spacing: -.5px; overflow-wrap: anywhere; }
+#dot-intro p { font-size: 15px; }
+.dot-reload { display: inline-flex; gap: 5px; padding: 10px 12px; color: var(--accent); font-size: 14px; }
+.dot-reload svg { width: 16px; height: 16px; }
+#dot-compose { width: min(100%,760px); margin-inline: auto; }
+#dot-compose #dot-suggestions { gap: 6px; justify-content: flex-start; }
+#dot-suggestions button {
+  background: none;
+  padding: 0 9px;
+  gap: 5px;
+  min-width: max-content;
+  font-size: 13px;
+}
+#dot-topic svg { color: var(--accent); }
+#dot-form {
+  border-color: var(--border);
+  border-radius: 26px;
+  padding: 9px;
+  gap: 8px;
+  background: var(--bg);
+  box-shadow: 0 2px 6px #00000005, 0 7px 28px #00000005;
+}
+#dot-form .icon { width: 36px; height: 36px; }
+#dot-form .icon:first-child { background: var(--side); }
+#dot-send { background: var(--text); color: var(--bg); }
+#dot-input { min-width: 0; }
+.dot-user-message { white-space: pre-wrap; text-align: left; user-select: text; overflow-wrap: anywhere; }
+.dot-tools .icon { border: 0; box-shadow: none; background: transparent; }
+.dot-card {
+  display: flex;
+  justify-content: flex-start;
+  width: 100%;
+  min-width: 0;
+  gap: 12px;
+  border-radius: 16px;
+  text-align: left;
+  background: var(--side);
+  padding: 14px;
+  font-size: 15px;
+  line-height: 1.5;
+}
+.dot-card span { min-width: 0; overflow-wrap: anywhere; }
+.dot-card svg { color: var(--muted); width: 19px; height: 19px; flex-shrink: 0; }
+.dot-card[data-kind=failure] svg:first-child { color: var(--danger); }
+.dot-card[data-kind=attention] svg:first-child { color: var(--accent); }
+.dot-card svg:last-child { width: 16px; height: 16px; margin-left: auto; }
+.dot-card small, .dot-progress small {
+  display: block;
+  margin: 3px 0;
+  font-size: 13px;
+  font-weight: normal;
+  color: var(--muted);
+}
+.dot-tabs { display: flex; padding: 4px; background: var(--side); border-radius: 15px; margin: 0 8px 10px; }
+.dot-tabs button { font-size: 14px; flex: 1; height: 35px; border-radius: 11px; color: var(--muted); }
+.dot-tabs [aria-pressed=true] { background: var(--bg); color: var(--text); font-weight: 550; box-shadow: 0 1px 4px #0001; }
+.dot-activity .dot-card { padding: 12px; background: transparent; }
+.dot-activity .dot-card span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dot-progress { margin: 0 10px 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.dot-progress strong { font-weight: 550; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+.dot-progress strong svg { width: 17px; height: 17px; color: var(--accent); }
+.dot-summary { white-space: pre-line; font-size: 14px; margin: 14px 0; }
+.dot-event {
+  display: grid;
+  grid-template-columns: 90px minmax(0,1fr);
+  border-left: 1px solid var(--border);
+  position: relative;
+  padding: 6px 0 6px 13px;
+  margin-left: 4px;
+  gap: 8px;
+  font-size: 13px;
+}
+.dot-event::before {
+  content: '';
+  position: absolute;
+  left: -4px;
+  top: 13px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--border);
+}
+.dot-event time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.dot-event span { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.dot-prefs { font-size: 15px; }
+.dot-prefs .dot-field input[type=checkbox] { flex-shrink: 0; width: 44px; height: 26px; }
+.dot-prefs .dot-field input[type=checkbox]::before { width: 20px; height: 20px; }
+.dot-prefs .dot-field input:checked { background: var(--accent); }
+.dot-prefs .dot-field select { max-width: 50%; }
+.dot-field :is(input[type=text],input[type=datetime-local]) {
+  min-width: 0;
+  width: 68%;
+  text-align: right;
+  padding: 8px 0;
+  font-size: 16px;
+}
+.dot-colors { display: flex; align-items: center; gap: 4px; }
+.dot-colors button { width: 37px; height: 37px; border-radius: 50%; border: 2px solid transparent; }
+.dot-colors button[aria-pressed=true] { border-color: var(--text); }
+.dot-colors .orb { --size: 27px; }
+.dot-prefs textarea { line-height: 1.6; }
+.dot-prefs .dot-note { overflow-wrap: anywhere; }
+@media (hover:hover) {
+  .dot-card:hover, #dot-suggestions button:hover, #dot-page .dot-header .icon:hover { background: var(--hover); }
+}
+@media (max-width:380px) {
+  #dot-suggestions button { padding: 0 6px; }
+  #dot-compose #dot-suggestions { gap: 2px; }
+  .dot-field:has(input[type=datetime-local]) { flex-wrap: wrap; padding-block: 10px; gap: 0; }
+  .dot-field input[type=datetime-local] { width: 100%; text-align: left; }
+}

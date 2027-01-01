@@ -105,6 +105,26 @@ for (const scenario of ['normal', 'standalone', 'standalone-late']) {
   });
 }
 
+for (const options of [{ compactFirst: true }, { autoCompact: 'early', contextUsage: { used: 65, limit: 100 } }]) {
+  test('prepares the context before the new prompt for ' + (options.autoCompact || 'manual'), async t => {
+    const f = await fixture(t, request => request.compact ? [compacted] : [completed()], options);
+    await f.done;
+    assert.deepEqual(f.requests.map(request => request.compact), [true, false]);
+    assert.equal(f.requests[1].params.input[0].text, 'Original unexecuted request');
+    assert.equal(f.events.filter(event => event.type === 'compacted').length, 1);
+    const reason = f.events.find(event => event.type === 'compaction').reason;
+    assert.match(reason, options.compactFirst ? /按要求/ : /提前/);
+  });
+}
+
+test('a resumed thread can reach its request threshold even without token usage', async t => {
+  const f = await fixture(t, request => request.compact ? [compacted] : [completed()], { contextCalls: { count: 75 } });
+  await f.done;
+  assert.deepEqual(f.requests.map(request => request.compact), [true, false]);
+  assert.match(f.events.find(event => event.type === 'compaction').reason, /调用上限/);
+  assert.equal(f.requests[1].params.input[0].text, 'Original unexecuted request');
+});
+
 test('unknown windows, low usage, new threads and ephemeral checks do not trigger precompaction', async t => {
   for (const options of [{ contextUsage: { used: 90_000 } }, { contextUsage: { used: 84, limit: 100 } },
     { threadId: undefined, contextUsage: { used: 90, limit: 100 } }, { ephemeral: true, contextUsage: { used: 90, limit: 100 } }]) {

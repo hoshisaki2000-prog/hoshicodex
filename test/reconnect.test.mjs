@@ -18,6 +18,7 @@ async function fixture(t) {
   const progressEvents = new EventTarget();
   const events = [];
   const checkpoints = new Map();
+  let ask;
   let pending;
   let pendingWaiter;
   let settled = false;
@@ -45,6 +46,7 @@ async function fixture(t) {
   });
   const done = runTurn({ provider: { model: 'managed-model', openRelay: async () => relay },
     home, cwd: home, prompt: 'offline reconnect fixture', readOnly: true, signal: controller.signal,
+    setProgressRequest(request) { ask = request; },
     onEvent(event) {
       events.push(event);
       const used = event.details?.usage?.used;
@@ -63,7 +65,38 @@ async function fixture(t) {
     if (!messages.some(message => message.method === 'turn/completed')) await arrived;
   }
   const requests = () => readFileSync(join(home, 'rpc.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-  return { done, advance, controller, failure, relay, events, requests, settled: () => settled };
+  return { done, advance, controller, failure, relay, events, requests, settled: () => settled, get ask() { return ask; } };
+}
+
+test('asking for progress steers only the active turn and never starts another one', async t => {
+  const f = await fixture(t);
+  await f.advance([]);
+  const ask = f.ask;
+  assert.equal(await ask(), true);
+  const request = f.requests().find(value => value.method === 'turn/steer');
+  assert.equal(request.params.expectedTurnId, 'reconnect-turn');
+  assert.equal(request.params.threadId, 'reconnect-thread');
+  assert.match(request.params.input[0].text, /汇报/);
+  await f.advance([complete]);
+  await f.done;
+  assert.equal(await ask(), false);
+  assert.equal(f.ask, null);
+  assert.equal(f.requests().filter(request => request.method === 'turn/start').length, 1);
+});
+
+for (const final of [true,false]) {
+  test('idle without a terminal notification only recovers a completed final answer: ' + final, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const f = await fixture(t);
+    const done = final ? f.done : assert.rejects(f.done, /会话已空闲/);
+    const item = { ...complete.params.turn.items[0], phase: final ? 'final_answer' : 'commentary' };
+    await f.advance([{ method: 'thread/status/changed', params: { status: { type: 'idle' } } },
+      { method: 'item/completed', params: { item } }]);
+    t.mock.timers.tick(4999);
+    assert.equal(f.settled(), false);
+    t.mock.timers.tick(1);
+    await done;
+  });
 }
 
 test('retry notices and metadata cannot extend a stalled reconnect indefinitely', async t => {

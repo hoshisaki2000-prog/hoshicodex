@@ -23,6 +23,7 @@ import { openSearch, revealMessage } from './task-search.js';
 import { createDot } from './dot-ui.js';
 import { watchViewport } from './viewport.js';
 import { fetchJSON } from './fetch-json.js';
+import { compactAt } from './context-policy.mjs';
 
 const $ = selector => document.querySelector(selector);
 const elements = {
@@ -81,6 +82,7 @@ let failedRequest;
 let destination;
 let dotDraft;
 const drafts = new Map();
+const compactNext = new Set();
 const readingPositions = new Map();
 const redraw = setupSilk();
 const decorateTask = bindTaskSwipe({
@@ -93,6 +95,7 @@ const tools = createTools({ textOnly: () => prefs.textOnly, $, el, button, icon,
 const prefs = createSettings({ $, el, icon, api, openSheet, option, toast, report, tools,
   logout: async () => { await api('logout', {}); showLogin(); },
   onTheme: local => {
+    details.setActivityMode(local.activityMode);
     redraw();
     const reload = local.showPreview !== previews;
     previews = local.showPreview;
@@ -106,7 +109,7 @@ const prefs = createSettings({ $, el, icon, api, openSheet, option, toast, repor
 });
 const dot = createDot({
   $, el, button, icon, action, api, report, toast, mobile, markdown, openSheet, option,
-  copyText, getChats: () => chats, getPreferences: () => prefs.local,
+  copyText, streamURL, getChats: () => chats, getPreferences: () => prefs.local,
   handoff(text) {
     dotDraft = text;
     home(true);
@@ -155,10 +158,16 @@ function toast(text,undo) {
   target.hidden = false;
   toastTimer = setTimeout(() => { target.hidden = true; }, undo ? 5200 : 3200);
 }
+function streamURL(path) {
+  const account = authState.user?.id;
+  return '/api/' + path + (account ? '?account=' + encodeURIComponent(account) : '');
+}
 async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
-  const options = { method, cache: 'no-store' };
+  const session = signedIn && authState;
+  const options = { method, cache: 'no-store', headers: {} };
+  if (session?.user?.id) options.headers['X-Hoshi-Account'] = session.user.id;
   if (body !== undefined) {
-    options.headers = {'Content-Type':'application/json'};
+    options.headers['Content-Type'] = 'application/json';
     options.body = JSON.stringify(body);
   }
   let response, data;
@@ -168,6 +177,9 @@ async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
     app.classList.add('offline');
     if (error.name === 'TimeoutError') throw error;
     throw new Error('连接中断，请检查网络后重试');
+  }
+  if (session && (!signedIn || session !== authState)) {
+    throw Object.assign(new Error('登录状态已更新'), { status: 401 });
   }
   app.classList.toggle('offline',response.status >= 500 && path.split('?')[0] === 'chats');
   if (!response.ok) {
@@ -200,6 +212,7 @@ function showLogin(state = authState) {
   fetchingList = false;
   messages = [];
   drafts.clear();
+  compactNext.clear();
   readingPositions.clear();
   uploads = [];
   input.value = '';
@@ -491,13 +504,16 @@ window.addEventListener('hashchange', action(navigate));
 function watch(id) {
   currentStream?.close();
   const path = 'chats/' + id;
-  const stream = new EventSource('/api/' + path + '/stream');
+  let stream;
   let closed = false;
   let polling = false;
   let lastSignal = performance.now();
   let lastSnapshot = lastSignal;
+  let openedAt = lastSignal;
   const fallback = setInterval(() => {
+    if (document.hidden || !navigator.onLine) return;
     const now = performance.now();
+    if (now - Math.max(openedAt,lastSignal) > 12000) connect();
     if (now - lastSignal > 5500 || now - lastSnapshot > 15000) sync();
   },2000);
   function close() {
@@ -517,17 +533,20 @@ function watch(id) {
     }
     // A buffered SSE frame may arrive after a newer fallback snapshot.
     if (message.status === 'running' && message.details.elapsedMs < previous.details.elapsedMs) return;
+    if (message.live && message.live.elapsedMs < previous.live?.elapsedMs) message.live = previous.live;
     lastSnapshot = performance.now();
     const follow = prefs.local.autoScroll && nearEnd();
     messages[messages.length - 1] = message;
-    if (JSON.stringify(message.details.usage ?? null) !== JSON.stringify(chat.usage ?? null)) {
+    if (JSON.stringify(message.details.usage ?? null) !== JSON.stringify(chat.usage ?? null) ||
+        message.details.calls?.count !== chat.calls?.count) {
       chat.usage = message.details.usage;
+      chat.calls = message.details.calls;
       updateInfo();
     }
     const row = $('#messages').lastElementChild;
     // Keep progress buttons in place while the final answer streams. Replacing
     // a button between touchstart and touchend can swallow the tap on phones.
-    const sameSteps = message.status === 'running' && ['activity','agents','steps','changes','policy','persistence'].every(
+    const sameSteps = message.status === 'running' && ['activity','agents','steps','changes','policy','persistence','compactions'].every(
       key => JSON.stringify(previous.details[key]) === JSON.stringify(message.details[key])
     );
     if (sameSteps) {
@@ -537,7 +556,7 @@ function watch(id) {
         const anchor = row.querySelector('.turn-work') || row.querySelector('.message-info');
         if (message.text) row.insertBefore(markdown(message.text),anchor?.nextSibling || row.firstChild);
       }
-      row.querySelector('.live-label').textContent = activityLabel(message);
+      updateLive(row,message);
     } else {
       row.replaceWith(makeMessage(message, messages.length - 1));
     }
@@ -551,6 +570,7 @@ function watch(id) {
         return;
       }
       chat.running = false;
+      chat.canCompact ||= message.canCompact;
       chat.queue = [];
       updateInfo();
       syncSend();
@@ -571,18 +591,36 @@ function watch(id) {
       polling = false;
     }
   }
-  stream.addEventListener('heartbeat',() => { lastSignal = performance.now(); });
-  stream.onmessage = event => {
-    lastSignal = performance.now();
-    receive(JSON.parse(event.data));
-  };
-  stream.onerror = () => {
-    if (closed || chat?.id !== id || !signedIn) return close();
-    const label = $('#messages .live-label');
-    if (label) label.textContent = '正在重新连接';
-    lastSignal = -Infinity;
-    sync();
-  };
+  function connect() {
+    stream?.close();
+    openedAt = performance.now();
+    const source = new EventSource(streamURL(path + '/stream'));
+    stream = source;
+    source.addEventListener('heartbeat',event => {
+      if (closed || stream !== source || chat?.id !== id) return;
+      lastSignal = performance.now();
+      const live = JSON.parse(event.data);
+      const message = messages.at(-1);
+      if (!live || message?.status !== 'running' || live.id !== message.id ||
+          live.elapsedMs < message.live?.elapsedMs) return;
+      message.live = live;
+      updateLive($('#messages').lastElementChild,message);
+    });
+    source.onmessage = event => {
+      if (closed || stream !== source) return;
+      lastSignal = performance.now();
+      receive(JSON.parse(event.data));
+    };
+    source.onerror = () => {
+      if (closed || stream !== source) return;
+      if (chat?.id !== id || !signedIn) return close();
+      const label = $('#messages .live-label');
+      if (label) label.textContent = '正在重新连接';
+      lastSignal = -Infinity;
+      sync();
+    };
+  }
+  connect();
 }
 
 function groupName(time) {
@@ -603,8 +641,10 @@ function timeLabel(time) {
 }
 function taskRow(item, showTime, inbox) {
   const row = el('div', 'task' + (item.id === chat?.id ? ' active' : ''));
+  if (item.running && prefs.local.liveTasks) row.classList.add('in-progress');
   const link = el('a');
   link.href = '#/' + item.id;
+  if (item.id === chat?.id) link.setAttribute('aria-current','page');
   link.onclick = () => { dialog.close(); app.classList.remove('open'); };
   const mark = el('i','task-mark');
   if (item.pinned) mark.classList.add('pinned');
@@ -666,7 +706,7 @@ function fillList(root, items, emptyMessage, showTime = true) {
   for (const item of items) {
     const live = inbox && filter === 'all' && item.running && prefs.local.liveTasks;
     const title = live ? '进行中' : item.pinned ? '已置顶' : groupName(item.updatedAt);
-    if (prev !== title) root.append(el('h3','',title));
+    if (prev !== title && !(inbox && (live || filter === 'pinned'))) root.append(el('h3','',title));
     prev = title;
     root.append(taskRow(item,showTime,inbox));
   }
@@ -727,34 +767,68 @@ function updateInfo() {
   const count = chat?.queue?.length || 0;
   waiting.hidden = !count;
   if (count) waiting.replaceChildren(icon('queue'),count+' 条排队',icon('chevron'));
-  status.hidden = !(prefs.local.showUsage && usage?.used);
+  const pending = compactNext.has(chat?.id);
+  status.hidden = !(pending || (prefs.local.showUsage && (usage?.used || chat?.calls?.count)));
   if (!status.hidden) {
-    const percent = usage.limit ? Math.round(100*usage.used/usage.limit) : null;
-    const text = percent === null ? usage.used.toLocaleString()+' tokens' : '上下文 '+percent+'%';
+    const percent = usage?.limit ? Math.round(100*usage.used/usage.limit) : null;
+    const calls = chat.calls;
+    const callLabel = calls ? (calls.estimated ? '约' : '')+calls.count+' 次' : '';
+    let text = percent === null ? callLabel : '上下文 '+percent+'%';
+    if (percent === null && usage?.used) text = usage.used.toLocaleString()+' tokens';
+    if (pending) text = '发送前整理';
     const ring = el('i','usage-ring');
-    ring.style.setProperty('--used',Math.min(percent ?? 0,100)+'%');
+    const callsPercent = calls?.threshold ? 100*calls.count/calls.threshold : 0;
+    ring.style.setProperty('--used',Math.min(percent ?? callsPercent,100)+'%');
+    status.dataset.percent = pending ? '待整理' : percent === null ? callLabel : percent+'%';
+    const nearCalls = calls?.threshold && calls.count >= calls.threshold;
+    status.classList.toggle('near-limit', pending || nearCalls || (percent !== null && usage.used >= compactAt(usage, prefs.autoCompact)));
     status.replaceChildren(ring,el('span','usage-label',text));
     status.setAttribute('aria-label',text + '，查看上下文用量');
   }
   $('#turn-info').hidden = status.hidden && waiting.hidden;
   app.classList.toggle('processing',!!chat?.running);
   tools.setHint(!chat ? '向 Codex 提问或描述任务' : !chat.running ? '继续对话' :
-    prefs.local.followUp === 'queue' ? '继续输入，发送后排队' : '发送新消息将打断当前任务');
+    prefs.local.followUp === 'queue' ? '发送后排队' : '发送将打断任务');
 }
 $('#usage').onclick = () => {
+  const id = chat?.id;
   const usage = chat?.usage;
-  if (!usage) return;
+  if (!id) return;
   openSheet('上下文窗口');
-  const count = usage.used.toLocaleString();
-  const limit = usage.limit?.toLocaleString();
-  sheet.append(el('p','note',limit ? '已使用 '+count+' / '+limit+' tokens' : '本轮使用 '+count+' tokens，模型未报告窗口大小。'));
+  const count = usage?.used.toLocaleString();
+  const limit = usage?.limit?.toLocaleString();
+  if (count) sheet.append(el('p','note',limit ? '已使用 '+count+' / '+limit+' tokens' : '本轮使用 '+count+' tokens，模型未报告窗口大小。'));
   if (limit) {
     const progress = el('progress','context-progress');
     progress.max = usage.limit;
     progress.value = usage.used;
     sheet.append(progress);
   }
-  option('sliders','编写器与任务',() => prefs.open('editor'),icon('right'));
+  const calls = chat.calls;
+  if (calls) {
+    const next = calls.threshold ? ' · '+calls.threshold+' 次时整理' : ' · 标准模式';
+    sheet.append(el('p','note','本段主会话调用 '+(calls.estimated ? '约 ' : '')+calls.count+' 次'+next));
+    if (calls.threshold) {
+      const bar = el('progress','context-progress');
+      bar.max = calls.threshold;
+      bar.value = calls.count;
+      bar.setAttribute('aria-label','主会话调用次数');
+      sheet.append(bar);
+    }
+    sheet.append(el('p','note','从上次整理起统计模型请求，包含重试。'+
+      (calls.estimated ? '升级前的部分按历史记录估算。' : '')+'提供商可能另有计数规则。'));
+  }
+  const pending = compactNext.has(id);
+  if (pending || (!chat.running && chat.canCompact && !prefs.textOnly)) {
+    sheet.append(el('p','note','整理时，Codex 会先总结较早的内容，再处理你的下一条消息。完整聊天记录仍可查看。'));
+    option('history',pending ? '取消发送前整理' : '下次发送前整理上下文',() => {
+      if (pending) compactNext.delete(id);
+      else compactNext.add(id);
+      dialog.close();
+      updateInfo();
+    },pending ? icon('check') : null);
+  }
+  if (!prefs.textOnly) option('sliders','长任务压缩设置',() => { dialog.close(); prefs.open('behavior'); },icon('right'));
 };
 function viewQueue() {
   if (!chat?.queue?.length) return dialog.close();
@@ -797,6 +871,7 @@ async function refresh(reconcile = false) {
   const same = listLoaded && JSON.stringify(data.chats) === JSON.stringify(chats);
   listLoaded = true;
   chats = data.chats;
+  prefs.observeTasks(chats);
   if (!same) {
     renderLists();
   } else {
@@ -1154,12 +1229,63 @@ function promptActions(message) {
   });
 }
 
+function duration(ms) {
+  const seconds = Math.floor(ms / 1000);
+  if (!seconds) return '不到 1 秒';
+  return (seconds >= 60 ? Math.floor(seconds/60)+' 分 ' : '') + seconds%60 + ' 秒';
+}
+
 function activityLabel(message) {
-  return message.activity || (message.text ? '正在回复' : '正在处理');
+  const { live, activity } = message;
+  const label = activity || (message.text ? '正在回复' : '正在处理');
+  if (!live) return label;
+  if (live.source === 'compact') return message.details.compactions?.at(-1)?.reason || '正在整理上下文';
+  if (live.source === 'retry') return label;
+  if (live.idleMs >= 15000) {
+    const state = live.source === 'tool' ? '等待工具返回' : '等待新进展';
+    return state + ' · 已有 ' + duration(live.idleMs) + ' 无更新';
+  }
+  if (live.source === 'model' && live.phaseMs >= 4000) {
+    return '模型正在生成 · ' + (live.idleMs < 5000 ? '刚收到进度' : duration(live.idleMs)+'前有进度');
+  }
+  return label;
+}
+
+function updateLive(row, message) {
+  const label = row.querySelector('.live-label');
+  if (!label) return;
+  label.textContent = activityLabel(message);
+  const ask = row.querySelector('.progress-check');
+  ask.hidden = !message.live?.canAsk || message.live.elapsedMs < 20000;
+}
+
+async function askProgress(id, messageId, ask) {
+  if (chat?.id !== id || messages.at(-1)?.id !== messageId || ask.disabled) return;
+  ask.disabled = true;
+  ask.textContent = '询问中…';
+  try {
+    await api('chats/'+id+'/ask',{messageId});
+    if (chat?.id === id && chat.running) toast('已请 Codex 在当前任务中汇报进展');
+  } finally {
+    ask.disabled = false;
+    ask.textContent = '询问进展';
+    if (chat?.id === id) currentStream?.sync();
+  }
 }
 
 function taskStatus(row, message) {
-  const { policy, persistence } = message.details;
+  const { policy, persistence, compactions } = message.details;
+  if (compactions?.length && (message.status !== 'running' || compactions.some(item => item.endedAt))) {
+    const history = el('details','context-history');
+    const items = compactions.filter(item => item.endedAt || message.status !== 'running');
+    history.append(el('summary','',items.length === 1 ? '上下文整理记录' : '上下文整理记录 · '+items.length+' 次'));
+    for (const item of items) {
+      const time = new Date(item.at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+      const result = item.endedAt ? '耗时 '+duration(item.endedAt-item.at) : '未完成';
+      history.append(el('p','',time+' · '+item.reason+' · '+result));
+    }
+    row.append(history);
+  }
   if (policy?.notice) {
     const notice = el('div','policy-notice');
     notice.append(icon('sliders'),el('span','',policy.notice));
@@ -1233,9 +1359,15 @@ function makeMessage(m, index) {
   taskStatus(row,m);
   if (m.status === 'running') {
     const activity = el('div','activity live-status');
-    activity.append(el('i','live-pulse'),el('span','live-label',activityLabel(m)));
+    activity.append(el('i','live-pulse'),el('span','live-label'));
     if (!m.details.activity?.length) activity.append(details.clock(m));
+    const id = chat.id;
+    const ask = el('button','progress-check','询问进展');
+    ask.type = 'button';
+    ask.onclick = action(() => askProgress(id,m.id,ask));
+    activity.append(ask);
     row.append(activity);
+    updateLive(row,m);
     return row;
   }
   const controls = el('div','message-controls');
@@ -1270,7 +1402,8 @@ function makeMessage(m, index) {
     run.prepend('按方案执行');
     row.append(run);
   }
-  if (index === messages.length-1 && ['blocked','stopped','failed'].includes(m.details.persistence?.state)) {
+  if (index === messages.length-1 && !m.details.sessionLimitReached &&
+      ['blocked','stopped','failed'].includes(m.details.persistence?.state)) {
     const blocked = m.details.persistence.state === 'blocked';
     const label = blocked ? '补充信息并继续' : '继续持久任务';
     const resume = button('arrowRight',label,() => {
@@ -1280,8 +1413,39 @@ function makeMessage(m, index) {
     resume.className = 'run-plan';
     resume.prepend(label);
     row.append(resume);
+  } else if (index === messages.length-1 && ['stopped','error'].includes(m.status)) {
+    const resume = button('arrowRight','从中断处继续',() => resumeOptions(m));
+    resume.className = 'run-plan';
+    resume.prepend('从中断处继续');
+    row.append(resume);
   }
   return row;
+}
+
+function resumeOptions(message) {
+  const id = chat.id;
+  const last = message.details.lastProgress;
+  openSheet('从中断处继续');
+  if (last) {
+    const names = { starting:'启动任务', waiting:'等待响应', model:'模型生成', tool:'执行工具',
+      reply:'输出回复', compact:'整理上下文', retry:'重新连接' };
+    sheet.append(el('p','note','上次停在「'+(names[last.source] || '处理中')+'」，距当时最后进展 '+duration(last.idleMs)+'。'));
+  }
+  const prompt = '请先核对已有进展，从中断处继续完成上一项任务，避免重复执行已完成的操作。';
+  sheet.append(el('p','note','将按原任务模式发送下面这条消息。'), el('p','note',prompt));
+  function resume(compactFirst, newSession = false) {
+    if (chat?.id !== id || messages.at(-1)?.id !== message.id || chat.running) return;
+    dialog.close();
+    return submit(prompt,[],false,[],message.mode || 'default',{compactFirst,resumeFrom:message.id,newSession});
+  }
+  if (message.details.sessionLimitReached && !prefs.textOnly) {
+    sheet.append(el('p','note','提供商仍拒绝当前会话。换新会话会带上最近 24 条已保存的文字历史，保留原工作区和页面记录。图片和工具记录需重新核对。'));
+    option('message','换新会话继续',() => resume(false,true));
+  }
+  option('arrowRight','直接继续',() => resume(false));
+  if ((chat.canCompact || message.canCompact) && !prefs.textOnly) {
+    option('history','整理上下文后继续',() => resume(true));
+  }
 }
 
 function replyActions(m,index) {
@@ -1444,13 +1608,19 @@ input.onkeydown = e => {
     if (!send.classList.contains('stop') && !send.disabled) composer.requestSubmit();
   }
 };
-async function submit(text, images, clear = true, files = tools.files, mode = tools.mode) {
+async function submit(text, images, clear = true, files = tools.files, mode = tools.mode,
+  { compactFirst = compactNext.has(chat?.id), resumeFrom, newSession } = {}) {
   if (sending || (!text && !images.length && !files.length)) return;
   const version = navVersion;
   const body = {chatId:chat?.id || null, prompt:text,images,files,mode};
+  if (compactFirst) body.compactFirst = true;
+  if (resumeFrom) body.resumeFrom = resumeFrom;
+  if (newSession) body.newSession = true;
   if (chat?.running) body.followUp = prefs.local.followUp;
   const same = failedRequest && failedRequest.prompt === text && failedRequest.chatId === body.chatId &&
-    failedRequest.mode === mode && JSON.stringify(failedRequest.files) === JSON.stringify(files) &&
+    failedRequest.mode === mode && failedRequest.compactFirst === body.compactFirst && failedRequest.resumeFrom === resumeFrom &&
+    failedRequest.newSession === body.newSession &&
+    JSON.stringify(failedRequest.files) === JSON.stringify(files) &&
     images.length === failedRequest.images.length && images.every((src,i) => src === failedRequest.images[i]);
   body.requestId = same ? failedRequest.requestId : crypto.randomUUID();
   if (prefs.local.dismissKeyboard && mobile.matches) input.blur();
@@ -1470,6 +1640,7 @@ async function submit(text, images, clear = true, files = tools.files, mode = to
     body.effort = prefs.effort;
     body.fastMode = prefs.fastMode;
     const result = await api('send',body);
+    compactNext.delete(body.chatId);
     failedRequest = null;
     if (navVersion !== version) {
       if (clear) drafts.delete(body.chatId || '');

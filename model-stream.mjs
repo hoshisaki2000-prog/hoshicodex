@@ -4,6 +4,7 @@
 export class ModelStreamError extends Error {}
 
 export function isModelProgress(event) {
+  if (typeof event?.type === 'string' && event.type.endsWith('.delta') && !event.delta) return false;
   return /^response\.(?:output_|content_part\.|function_call_arguments\.|custom_tool_call_input\.|reasoning|refusal\.|completed$)/.test(event?.type) ||
     (Array.isArray(event?.choices) && event.choices.some(choice =>
       choice.finish_reason || choice.delta?.content || choice.delta?.reasoning_content ||
@@ -30,10 +31,12 @@ export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 10
     if (payload && payload !== '[DONE]') {
       try {
         const event = JSON.parse(payload);
-        if (isModelProgress(event)) progress();
         // Report only a content-free signal. Hidden reasoning is meaningful
         // progress even when the CLI has no public notification to forward.
-        if (isModelProgress(event)) onProgress?.();
+        if (isModelProgress(event)) {
+          progress();
+          onProgress?.();
+        }
       } catch { /* The protocol reader reports invalid payloads. */ }
     }
     return value;

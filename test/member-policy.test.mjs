@@ -28,7 +28,7 @@ function fixture(t) {
     const pending = Promise.withResolvers();
     const abort = () => pending.reject(new DOMException('stopped', 'AbortError'));
     turn.signal.addEventListener('abort', abort, { once: true });
-    const call = { turn, complete: () => pending.resolve() };
+    const call = { turn, complete: () => pending.resolve(), fail: error => pending.reject(error) };
     calls.push(call);
     for (const notify of waiters.splice(0)) notify();
     try {
@@ -110,7 +110,7 @@ test('valid personal settings survive migration while an unconfigured account ge
   assert.deepEqual(policy(await fresh.request('preferences')), { effort: 'medium', fastMode: false });
 });
 
-test('queued turns retain their effort and mode while resolving the latest administrator model', { timeout: 3000 }, async t => {
+test('queued turns retain effort, mode and compaction policy while resolving the latest administrator model', { timeout: 3000 }, async t => {
   const f = fixture(t);
   const alice = f.open('alice');
   await patch(alice, { effort: 'high', fastMode: true });
@@ -118,16 +118,19 @@ test('queued turns retain their effort and mode while resolving the latest admin
   const started = await f.call(0);
   assert.equal(started.turn.effort, 'high');
   assert.equal(started.turn.fastMode, true);
+  assert.equal(started.turn.autoCompact, 'adaptive');
   assert.equal(started.turn.mode, 'goal');
   assert.equal(started.turn.provider.model, 'administrator-model-one');
+  await patch(alice, { autoCompact: 'early' });
   const queued = await send(alice, 'queued', { chatId: first.id, followUp: 'queue', effort: 'ultra', fastMode: false, mode: 'team' });
   assert.equal(queued.queued, true);
-  await patch(alice, { effort: 'low', fastMode: true });
+  await patch(alice, { effort: 'low', fastMode: true, autoCompact: 'standard' });
   f.setModel('administrator-model-two');
   started.complete();
   const next = await f.call(1);
   assert.equal(next.turn.effort, 'ultra');
   assert.equal(next.turn.fastMode, false);
+  assert.equal(next.turn.autoCompact, 'early');
   assert.equal(next.turn.mode, 'team');
   assert.equal(next.turn.provider.model, 'administrator-model-two');
   assert.deepEqual(policy(next.turn.provider.policy), { effort: 'ultra', fastMode: false });
@@ -143,6 +146,89 @@ test('queued turns retain their effort and mode while resolving the latest admin
   assert.equal(replies[1].model, 'administrator-model-two');
   assert.deepEqual(replies[1].details.policy, { effort: 'ultra', fastMode: false });
   assert.deepEqual(policy(await reopened.request('preferences')), { effort: 'low', fastMode: true });
+  assert.equal((await reopened.request('preferences')).autoCompact, 'standard');
+});
+
+test('live progress and progress requests are scoped to one running reply', { timeout: 3000 }, async t => {
+  const f = fixture(t);
+  const alice = f.open('alice'), bob = f.open('bob');
+  const chat = await send(alice, 'long task');
+  const { turn } = await f.call(0);
+  const path = 'chats/' + chat.id;
+  const progress = async () => (await alice.request(path + '/progress')).message;
+  const ask = messageId => alice.request(path + '/ask', { messageId });
+  const { id, live } = await progress();
+  assert.equal(live.id, id);
+  assert.equal(live.canAsk, false);
+  assert.ok(live.elapsedMs >= 0 && live.idleMs >= 0 && live.phaseMs >= 0);
+  await assert.rejects(ask(id), { status: 409 });
+
+  turn.onEvent({ type: 'compaction', reason: 'large context' });
+  turn.onEvent({ type: 'pulse', source: 'model' });
+  assert.equal((await progress()).live.source, 'compact');
+  turn.onEvent({ type: 'compacted' });
+  turn.onEvent({ type: 'pulse', source: 'tool' });
+  const request = t.mock.fn(async () => true);
+  turn.setProgressRequest(request);
+  const active = (await alice.request(path)).messages.at(-1);
+  assert.equal(active.live.source, 'tool');
+  assert.equal(active.live.canAsk, true);
+  await assert.rejects(bob.request(path + '/ask', { messageId: id }), { status: 404 });
+  await assert.rejects(ask(randomUUID()), { status: 409 });
+  assert.equal(request.mock.callCount(), 0);
+  assert.deepEqual(await ask(id), { ok: true });
+  assert.equal((await progress()).live.canAsk, false);
+  await assert.rejects(ask(id), { status: 429 });
+
+  await alice.request(path + '/stop', {});
+  const stopped = await progress();
+  assert.equal(stopped.status, 'stopped');
+  assert.equal(stopped.live, undefined);
+  assert.equal(stopped.details.lastProgress.source, 'tool');
+  await assert.rejects(ask(id), { status: 409 });
+  assert.equal(request.mock.callCount(), 1);
+});
+
+test('manual recovery only continues the latest stopped reply with its original mode', async t => {
+  const f = fixture(t);
+  const alice = f.open('alice');
+  const { id } = await send(alice, 'inspect', { mode: 'plan' });
+  const { turn } = await f.call(0);
+  turn.onEvent({type:'thread',threadId:'original'});
+  const path = 'chats/' + id;
+  await alice.request(path+'/stop', {});
+  const resumeFrom = (await alice.request(path)).messages.at(-1).id;
+  const next = { chatId:id, mode:'plan', resumeFrom, compactFirst:true };
+  await assert.rejects(send(alice, 'continue', {...next, mode:'default'}), {status:409});
+  await send(alice, 'continue', next);
+  const resumed = await f.call(1);
+  assert.equal(resumed.turn.readOnly, true);
+  assert.equal(resumed.turn.compactFirst, true);
+  assert.equal(resumed.turn.threadId, 'original');
+  await assert.rejects(send(alice, 'continue', {...next, followUp:'interrupt'}), {status:409});
+  assert.equal(resumed.turn.signal.aborted, false);
+});
+
+test('a provider refusing a compacted session permits one confirmed handoff with only scoped recent text', async t => {
+  const f = fixture(t);
+  const alice = f.open('alice');
+  const { id } = await send(alice, 'original user task');
+  const first = await f.call(0);
+  first.turn.onEvent({type:'thread',threadId:'refused-thread'});
+  first.turn.onEvent({type:'calls',calls:{count:100}});
+  first.fail(Object.assign(new Error('会话上限。'),{sessionTurnLimitExceeded:true}));
+  await new Promise(setImmediate);
+  const previous = (await alice.request('chats/'+id)).messages.at(-1);
+  assert.equal(previous.details.sessionLimitReached,true);
+  const next = {chatId:id, newSession:true, resumeFrom:previous.id};
+  await assert.rejects(send(alice,'resume',{...next, compactFirst:true}),{status:400});
+  await send(alice, 'resume', next);
+  const resumed = await f.call(1);
+  assert.equal(resumed.turn.threadId,null);
+  assert.equal(resumed.turn.contextCalls,undefined);
+  assert.deepEqual(resumed.turn.messages,[{role:'user',text:'original user task'}]);
+  await assert.rejects(send(alice,'resume',next),{status:409});
+  resumed.complete();
 });
 
 test('members can override effort per turn but cannot inject models or invalid preferences', { timeout: 3000 }, async t => {
@@ -233,10 +319,12 @@ test('queued work receives only the latest usage from the same account, model an
   first.turn.onEvent({ type: 'thread', threadId: 'alice-thread' });
   await send(alice, 'queued', { chatId: chat.id, followUp: 'queue' });
   first.turn.onEvent({ type: 'details', details: { usage: { used: 90_000, limit: 100_000 } } });
+  first.turn.onEvent({ type: 'calls', calls: { count: 75, estimated: false, threshold: 75 } });
   first.complete();
   const queued = await f.call(1);
   assert.equal(queued.turn.threadId, 'alice-thread');
   assert.deepEqual(queued.turn.contextUsage, { used: 90_000, limit: 100_000 });
+  assert.equal(queued.turn.contextCalls.count,75);
   queued.turn.onEvent({ type: 'details', details: { usage: { used: 12_000, limit: 100_000 } } });
   queued.complete();
   await new Promise(setImmediate);
@@ -264,6 +352,7 @@ test('stopping after compaction and reopening a chat never restores an older ful
   const chat = await send(alice, 'fill the context');
   const first = await f.call(0);
   first.turn.onEvent({ type: 'thread', threadId: 'alice-thread' });
+  first.turn.onEvent({ type: 'calls', calls: { count: 75, estimated: false, threshold: 75 } });
   first.turn.onEvent({ type: 'details', details: { usage: { used: 90_000, limit: 100_000 } } });
   first.complete();
   await new Promise(setImmediate);
@@ -271,6 +360,8 @@ test('stopping after compaction and reopening a chat never restores an older ful
   await send(alice, 'compact then continue', { chatId: chat.id });
   const second = await f.call(1);
   assert.deepEqual(second.turn.contextUsage, { used: 90_000, limit: 100_000 });
+  assert.equal(second.turn.contextCalls.count,75);
+  second.turn.onEvent({ type: 'calls', calls: { count: 0, estimated: false, threshold: 75 } });
   second.turn.onEvent({ type: 'details', details: {
     activity: [{ seq: 1, kind: 'compact', status: 'completed' }] } });
   await alice.request('chats/' + chat.id + '/stop', {});
@@ -284,6 +375,7 @@ test('stopping after compaction and reopening a chat never restores an older ful
   await send(reopened, 'continue existing work', { chatId: chat.id });
   const third = await f.call(2);
   assert.equal(third.turn.threadId, 'alice-thread');
+  assert.equal(third.turn.contextCalls.count,0);
   assert.equal(third.turn.contextUsage, undefined);
   third.complete();
 });

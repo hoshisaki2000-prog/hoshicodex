@@ -87,6 +87,11 @@ async function handle(req, res) {
   const token = req.headers.cookie?.match(/(?:^|;\s*)__Host-codex_session=([a-f0-9]{64})(?:;|$)/)?.[1];
   const key = digest(token || '');
   let user = accounts.authenticate(key);
+  // Another tab can replace the cookie while this tab still shows the old
+  // workspace. EventSource only supports the account hint in the URL.
+  const stream = path === '/api/dot/events' || path.endsWith('/stream');
+  const account = req.headers['x-hoshi-account'] ?? (stream ? new URL(req.url, origin).searchParams.get('account') : null);
+  if (account != null && account !== user?.id) throw new ApiError(401, '登录账号已更改，请重新登录。');
   if (path === '/api/me' && method === 'GET') {
     return json(res, { authenticated: Boolean(user), user: accounts.publicUser(user), version, ...accounts.status() });
   }
@@ -155,8 +160,8 @@ async function handle(req, res) {
     if (user.role !== 'admin') {
       if (method !== 'GET' || path !== '/api/providers') accounts.requireAdmin(user);
       if (!providers.configured()) return json(res, { providers: [], activeId: null, managed: true });
-      const { id, name, model } = providers.current();
-      return json(res, { providers: [{ id, name, model }], activeId: id, managed: true });
+      const { id, name, model, sessionLimit } = providers.current();
+      return json(res, { providers: [{ id, name, model, sessionLimit }], activeId: id, managed: true });
     }
     return json(res, await providers.handle(method, path, body));
   }

@@ -68,13 +68,64 @@ async function fixture(t, protocol, reject = () => null, respond) {
   return { providers, requests, send };
 }
 
-async function relayRequest(relay, headers = {}, path = '/responses') {
+async function relayRequest(relay, headers = {}, path = '/responses', input = 'private-prompt') {
   const response = await fetch(relay.url + path, {
     method: 'POST', headers: { authorization: 'Bearer ' + relay.token, ...headers },
-    body: JSON.stringify({ input: 'private-prompt', stream: true }),
+    body: JSON.stringify({ input, stream: true }),
   });
   return { status: response.status, text: await response.text() };
 }
+
+for (const [mode, limit] of [['adaptive',75],['early',50],['standard',null]]) {
+  test(mode + ' counts main-thread calls independently from tool batches and child threads', async t => {
+    const { providers } = await fixture(t, 'responses');
+    const relay = await providers.current().openRelay(t.signal, 'test');
+    t.after(() => relay.close());
+    const counts = [];
+    const state = { threadId: 'main', usage: { used: 38, limit: 100 }, mode,
+      previousCalls: { count: (limit || 100)-1 }, onChange: calls => counts.push(calls) };
+    const send = async (input, thread = 'main', compacting = false) => {
+      relay.setContextState({ ...state, compacting });
+      return (await relayRequest(relay, { session_id: thread }, '/responses', input)).status;
+    };
+    const batch = Array.from({length: limit || 100}, (_,i) => ({
+      type: i%2 ? 'custom_tool_call_output' : 'function_call_output', call_id: 'tool-'+i,
+    }));
+    assert.equal(await send(batch,'child'), 200);
+    assert.equal(counts.length, 0);
+    assert.equal(await send([]), 200);
+    assert.deepEqual(counts, [{ count:limit || 100, estimated:false, threshold:limit }]);
+    assert.equal(await send(batch), limit ? 400 : 200);
+    if (!limit) return;
+    assert.equal(relay.error.nearCallLimit, true);
+    assert.equal(relay.error.progressSinceCompact, true);
+    assert.equal(await send(batch,'main',true), 200);
+    assert.equal(await send(batch), 200);
+    assert.equal(await send(batch), 200);
+    assert.deepEqual(counts.map(c => c.count), [limit, 0, 1, 2]);
+  });
+}
+
+test('a provider-specific budget seeds legacy calls once from history after the last summary', async t => {
+  const { providers } = await fixture(t, 'responses');
+  const id = providers.current().id;
+  for (const sessionLimit of [0,1.5,10001,'100']) {
+    await assert.rejects(providers.handle('POST','/api/providers',{id,sessionLimit}), {status:400});
+  }
+  await providers.handle('POST','/api/providers',{id,sessionLimit:20});
+  const saved = await providers.handle('POST','/api/providers',{id,name:'renamed'});
+  assert.equal(saved.providers[0].sessionLimit,20);
+  const relay = await providers.current().openRelay(t.signal, 'test');
+  t.after(() => relay.close());
+  const counts = [];
+  relay.setContextState({ threadId:'main', onChange: calls => counts.push(calls) });
+  const history = [{ role:'assistant' },{ type:'compaction' },{ role:'assistant' },
+    ...Array(13).fill({type:'function_call_output'})];
+  assert.equal((await relayRequest(relay,{session_id:'main'},'/responses',history)).status,200);
+  assert.deepEqual(counts.at(-1),{count:15,estimated:true,threshold:15});
+  relay.setContextState({ threadId:'main' });
+  assert.equal((await relayRequest(relay,{session_id:'main'})).status,400);
+});
 
 test('a nearly full main thread is stopped before its next upstream request without retrying or closing the relay', async t => {
   const { providers, requests } = await fixture(t, 'responses');
@@ -196,7 +247,8 @@ test('a context update leaves an already started generation running and gates on
   assert.equal(requests.length, 1);
 });
 
-test('a relay preserves semantic timeouts after pipeline closes the client stream', { timeout: 5000 }, async t => {
+for (const main of [true,false]) {
+test('a relay preserves semantic timeouts after pipeline closes the client stream, main=' + main, { timeout: 5000 }, async t => {
   let upstream;
   const { providers } = await fixture(t, 'responses', () => null, () => {
     upstream = new PassThrough();
@@ -206,12 +258,14 @@ test('a relay preserves semantic timeouts after pipeline closes the client strea
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const relay = await providers.current().openRelay(t.signal, 'test');
   t.after(() => relay.close());
+  if (main) relay.setContextState({ threadId: 'main' });
   const response = await fetch(relay.url + '/responses', {
-    method: 'POST', headers: { authorization: 'Bearer ' + relay.token },
+    method: 'POST', headers: { authorization: 'Bearer ' + relay.token, session_id: 'main' },
     body: JSON.stringify({ input: 'hello', stream: true }),
   });
   const done = response.text().catch(() => {});
-  t.mock.timers.tick(299_000);
+  t.mock.timers.tick(main ? 119_000 : 299_000);
+  assert.equal(upstream.destroyed, false);
   upstream.write(': gateway heartbeat\n\n');
   await setImmediate();
   t.mock.timers.tick(1000);
@@ -221,6 +275,7 @@ test('a relay preserves semantic timeouts after pipeline closes the client strea
   assert.equal(upstream.destroyed, true);
   await done;
 });
+}
 
 for (const protocol of ['responses', 'chat']) {
   test(protocol + ' relay reports private model progress without forwarding its content in recovery signals', async t => {

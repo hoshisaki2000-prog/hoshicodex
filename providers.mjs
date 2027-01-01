@@ -12,6 +12,7 @@ import { pipeline } from 'node:stream/promises';
 import { runTurn } from './codex-bridge.mjs';
 import { handleChat } from './chat-adapter.mjs';
 import { responseStream, ModelStreamError } from './model-stream.mjs';
+import { compactAt, compactAfterCalls, estimateCalls, defaultSessionLimit } from './context-policy.mjs';
 import { retryAfter, withUpstreamRetry } from './upstream-retry.mjs';
 import { primeModelStream } from './upstream-preflight.mjs';
 
@@ -93,7 +94,9 @@ function rejectedOption(detail) {
 }
 
 export function upstreamError(status, detail) {
-  if ((status === 400 || status === 422) && detail?.error?.code === 'session_turn_limit_exceeded') {
+  if ([400, 409, 422, 429].includes(status) && [detail?.error?.code, detail?.error?.type].some(code =>
+    ['session_turn_limit_exceeded', 'session_request_limit_exceeded', 'session_call_limit_exceeded',
+      'conversation_turn_limit_exceeded'].includes(code))) {
     const error = new ProviderError('当前会话已达到提供商的回复次数上限，请压缩上下文后继续，或新建对话。');
     error.sessionTurnLimitExceeded = true;
     return error;
@@ -158,7 +161,7 @@ function requestProvider(target, key, path, body, signal, headers = {}) {
       clearTimeout(connectTimer);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         let detail;
-        if ([400,413,422,429,500,502,503,504].includes(response.statusCode)) {
+        if ([400,409,413,422,429,500,502,503,504].includes(response.statusCode)) {
           const errorTimer = setTimeout(() => response.destroy(new Error('timeout')), 5000);
           try {
             detail = await parseBody(response, 65536);
@@ -319,6 +322,13 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
   let mainThread;
   let contextUsage;
   let contextCompacting = false;
+  let autoCompact = 'adaptive';
+  let progressSinceCompact = false;
+  let calls;
+  let onCalls;
+  function reportCalls() {
+    onCalls?.({ ...calls, threshold: compactAfterCalls(autoCompact, profile.sessionLimit) });
+  }
   let snapshotPending = false;
   const snapshotWaiters = new Set();
   function contextUpdated() {
@@ -371,17 +381,31 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
     async function relay() {
       const body = await parseBody(req, 48 * 1024 * 1024);
       const mainRequest = isMainRequest(req);
-      const onCompleted = () => { if (mainRequest && !contextCompacting) snapshotPending = true; };
+      const onCompleted = () => {
+        if (mainRequest && !contextCompacting) {
+          snapshotPending = true;
+          progressSinceCompact = true;
+        }
+      };
       if (mainRequest) {
         // stdout usage notifications and HTTP requests use separate transports.
         // Wait for the completed response's snapshot, rather than racing the
         // next tool follow-up against a single event-loop tick. Older wrappers
         // that omit usage still proceed after a short, bounded wait.
         await awaitContextSnapshot(stop);
-        if (!contextCompacting && contextUsage && contextUsage.used >= contextUsage.limit * 0.85) {
+        if (!calls && !contextCompacting) {
+          const count = estimateCalls(body.input);
+          calls = { count, estimated: count > 0 };
+          reportCalls();
+        }
+        const threshold = compactAfterCalls(autoCompact, profile.sessionLimit);
+        const nearCallLimit = threshold !== null && calls?.count >= threshold;
+        if (!contextCompacting && (nearCallLimit || (contextUsage && contextUsage.used >= compactAt(contextUsage, autoCompact)))) {
           const error = new ProviderError('上下文即将用满，正在准备压缩后继续。');
           error.contextWindowExceeded = true;
           error.preemptiveCompaction = true;
+          error.nearCallLimit = nearCallLimit;
+          error.progressSinceCompact = progressSinceCompact;
           throw error;
         }
       }
@@ -415,14 +439,21 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
       const retryState = { retries: 0 };
       const post = (path, value) => withUpstreamRetry(
         async attemptSignal => {
+          // Count transport attempts, including retries and parameter negotiation.
+          // A tool batch can produce many results in just one model request.
+          if (mainRequest && !contextCompacting) {
+            calls.count++;
+            reportCalls();
+          }
           const upstream = await requestProvider(target, secret, path, value, attemptSignal, headers);
           return path.endsWith('/compact') ? upstream : primeModelStream(upstream, streamError);
         },
         { signal: stop, state: retryState, budgetMs: Math.max(0, requestDeadline - Date.now()),
           onRetry: detail => retryEvents.dispatchEvent(new CustomEvent('retry', { detail })) });
+      const streamOptions = { onProgress, onFailure, onCompleted, idleMs: mainRequest ? 120_000 : undefined };
       if (profile.protocol === 'chat') {
         if (req.url !== '/v1/responses') throw new ProviderError('此模型暂不支持压缩上下文，请新建对话。');
-        return send(body, stop, () => handleChat({ body, res, probe, request: chatRequest, onProgress, onFailure, onCompleted }));
+        return send(body, stop, () => handleChat({ body, res, probe, request: chatRequest, ...streamOptions }));
       }
       async function chatRequest(payload) {
         const upstream = await post('/chat/completions', payload);
@@ -446,7 +477,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
       }
       res.writeHead(upstream.statusCode, resultHeaders);
       const source = !compact && resultHeaders['content-type'].includes('text/event-stream')
-        ? Readable.from(responseStream(upstream, { onProgress, onFailure, onCompleted }), { objectMode: false }) : upstream;
+        ? Readable.from(responseStream(upstream, streamOptions), { objectMode: false }) : upstream;
       const text = Readable.from(redact(source, secret), { objectMode: false });
       await pipeline(probe ? probeEvents(text) : text, res);
     }
@@ -458,7 +489,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
         ? error : new ProviderError('接收模型回复失败，请稍后重试。');
       if (error instanceof ModelStreamError || error.upstreamRetryExhausted) {
         // A semantic timeout is terminal for this task. Interrupt the CLI so
-        // its stream retry cannot silently repeat the same five-minute wait.
+        // its stream retry cannot silently repeat the same wait.
         failure.abort();
         lifetime.abort();
       }
@@ -470,7 +501,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
   });
   const handle = {
     token, failureSignal: failure.signal, progressEvents, retryEvents,
-    setContextState({ threadId, usage, compacting } = {}) {
+    setContextState({ threadId, usage, compacting, mode, previousCalls, onChange } = {}) {
       if (!threadId) {
         contextUsage = undefined;
         contextCompacting = false;
@@ -478,8 +509,20 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
         return;
       }
       if (typeof threadId !== 'string') return;
-      mainThread ??= threadId;
+      if (!mainThread) {
+        mainThread = threadId;
+        onCalls = onChange;
+        if (Number.isSafeInteger(previousCalls?.count) && previousCalls.count >= 0) {
+          calls = { count: previousCalls.count, estimated: !!previousCalls.estimated };
+        }
+      }
       if (threadId !== mainThread) return;
+      autoCompact = mode || 'adaptive';
+      if (contextCompacting && !compacting) {
+        calls = { count: 0, estimated: false };
+        progressSinceCompact = false;
+        reportCalls();
+      }
       // Each snapshot replaces the previous usage, including a compaction's
       // explicit absence of usage. Never inherit a stale full context window.
       contextUsage = Number.isSafeInteger(usage?.used) && usage.used >= 0 &&
@@ -532,20 +575,23 @@ export function createProviders(db, ApiError) {
     "CREATE TABLE IF NOT EXISTS providers (" +
     "id TEXT PRIMARY KEY, name TEXT NOT NULL, baseUrl TEXT NOT NULL, protocol TEXT NOT NULL," +
     "model TEXT NOT NULL, ciphertext BLOB, keyHint TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0);" +
-    "CREATE UNIQUE INDEX IF NOT EXISTS one_active_provider ON providers(active) WHERE active=1;"
+    "CREATE UNIQUE INDEX IF NOT EXISTS one_active_provider ON providers(active) WHERE active=1;" +
+    "CREATE TABLE IF NOT EXISTS provider_limits (providerId TEXT PRIMARY KEY, sessionLimit INTEGER NOT NULL);"
   );
   const mask = key => '•••• ' + key.slice(-4);
   // Older externally provisioned profiles have no encrypted key. Keep their
   // metadata editable, but require a new key before routing any conversations.
   const active = db.prepare('SELECT * FROM providers WHERE active=1 AND ciphertext IS NOT NULL');
   const find = db.prepare('SELECT * FROM providers WHERE id=?');
+  const limitFor = db.prepare('SELECT sessionLimit FROM provider_limits WHERE providerId=?');
+  const sessionLimitFor = id => limitFor.get(id)?.sessionLimit ?? defaultSessionLimit;
   const list = db.prepare(`SELECT id,name,baseUrl,protocol,model,
     CASE WHEN ciphertext IS NOT NULL THEN keyHint END AS keyHint,active FROM providers ORDER BY rowid`);
   function snapshot() {
     const rows = list.all();
     return {
       activeId: rows.find(row => row.active && row.keyHint)?.id ?? null,
-      providers: rows.map(({active, ...profile}) => profile),
+      providers: rows.map(({active, ...profile}) => ({ ...profile, sessionLimit: sessionLimitFor(profile.id) })),
     };
   }
   function existing(id) {
@@ -560,6 +606,10 @@ export function createProviders(db, ApiError) {
     const name = text(body.name ?? previous?.name);
     const protocol = body.protocol ?? previous?.protocol ?? 'responses';
     const model = text(body.model ?? previous?.model);
+    const sessionLimit = body.sessionLimit === undefined ? sessionLimitFor(id) : body.sessionLimit;
+    if (!Number.isInteger(sessionLimit) || sessionLimit < 10 || sessionLimit > 10000) {
+      throw new ApiError(400,'单会话调用上限应为十至一万之间的整数。');
+    }
     const baseUrl = normalizeUrl(text(body.baseUrl ?? previous?.baseUrl));
     const input = text(body.apiKey);
     if (!['responses','chat'].includes(protocol)) throw new ApiError(400,'请选择支持的接口协议。');
@@ -575,7 +625,7 @@ export function createProviders(db, ApiError) {
     if ([model,name,baseUrl].some(field => field.includes(key))) {
       throw new ApiError(400,'请仅在密钥栏填写密钥。');
     }
-    return {profile:{id,name,baseUrl,protocol,model},key};
+    return {profile:{id,name,baseUrl,protocol,model,sessionLimit},key};
   }
 
   const disable = db.prepare('UPDATE providers SET active=0 WHERE active=1');
@@ -605,6 +655,7 @@ export function createProviders(db, ApiError) {
     const encrypted = keys.encrypt(id,baseUrl,key);
     return change(() => {
       upsert.run(id,name,baseUrl,protocol,model,encrypted,mask(key));
+      db.prepare('INSERT OR REPLACE INTO provider_limits VALUES (?,?)').run(id,profile.sessionLimit);
       if (activate !== false) select(id);
     });
   }
@@ -613,7 +664,7 @@ export function createProviders(db, ApiError) {
     const {id,name,baseUrl,protocol,model} = profile;
     const send = taskPolicy(policy);
     return {
-      id,name,baseUrl,protocol,model,
+      id,name,baseUrl,protocol,model,sessionLimit:profile.sessionLimit,
       isCurrent() {
         const row = active.get();
         return !probe && row?.id === id && row.baseUrl === baseUrl &&
@@ -686,6 +737,7 @@ export function createProviders(db, ApiError) {
         const profile = existing(path.slice('/api/providers/'.length));
         return change(() => {
           db.prepare('DELETE FROM providers WHERE id=?').run(profile.id);
+          db.prepare('DELETE FROM provider_limits WHERE providerId=?').run(profile.id);
         });
       }
       if (method === 'POST' && path === '/api/providers/models') {
@@ -711,7 +763,7 @@ export function createProviders(db, ApiError) {
     current(policy) {
       const row = active.get();
       if (!row) throw new ApiError(409,'请先在设置中添加并启用 API 提供商。');
-      return runtime(row,keys.read(row),false,policy);
+      return runtime({ ...row, sessionLimit: sessionLimitFor(row.id) },keys.read(row),false,policy);
     },
   };
 }

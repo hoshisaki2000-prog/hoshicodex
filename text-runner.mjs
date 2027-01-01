@@ -52,11 +52,13 @@ export async function runTextTurn({
   const stop = AbortSignal.any([timeout, ...(signal ? [signal] : [])]);
   const effectiveInstructions = [textInstructions, instructions].filter(Boolean).join('\n\n');
   let relay;
+  const progress = () => onEvent({ type: 'pulse', source: 'model' });
   const retry = event => onEvent({ type: 'status', text: '上游暂时不可用，正在进行第' +
     (event.detail?.attempt === 3 ? '三' : '二') + '次尝试，共三次' });
   try {
     relay = await openTextRelay(provider, stop, effectiveInstructions);
     relay.retryEvents?.addEventListener('retry', retry);
+    relay.progressEvents?.addEventListener('progress', progress);
     const input = historyInput(messages);
     input.push({ role: 'user', content: [{ type: 'input_text', text: prompt }] });
     const response = await fetch(relay.url.replace(/\/$/, '') + '/responses', {
@@ -168,6 +170,7 @@ export async function runTextTurn({
     throw new Error(failureMessage);
   } finally {
     relay?.retryEvents?.removeEventListener('retry', retry);
+    relay?.progressEvents?.removeEventListener('progress', progress);
     relay?.close();
   }
 }

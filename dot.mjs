@@ -1,12 +1,34 @@
 import { streamDot } from './dot-model.mjs';
+import { dotPreview } from './dot-preview.mjs';
 
-const defaults = { daily: true, time: '09:00', follow: true, idleMinutes:0, memory: '', pausedUntil: 0 };
+const defaults = {
+  daily: true, time: '09:00', weekdays: false, follow: true, issuesOnly: false,
+  idleMinutes: 0, memory: '', pausedUntil: 0,
+  name: 'Dot', color: 'blue', tone: 'natural', instructions: '', taskContext: false,
+};
+const tones = {
+  natural: '像熟悉的朋友一样温和、直接，跟随用户的语气。',
+  brief: '开门见山，先说结论，优先使用一两句短句。',
+  coach: '像教练一样帮助用户想清楚权衡，给出一个具体可做的下一步。',
+  curious: '活泼、有好奇心，给用户带来一个新角度，避免刻意的俏皮话。',
+};
 const dayMs = 86400000;
 const beijing = 8 * 3600000;
 const localDay = now => Math.floor((now + beijing) / dayMs);
 const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
+const weekday = now => (localDay(now) + 4) % 7;
+const weekend = now => [0,6].includes(weekday(now));
 
-export function createDot({ home, db, providers, ApiError, uuid, readValue, saveValue, authenticated, updating, enabled = () => true }) {
+function nextReminder(reminder, now) {
+  const step = reminder.repeat === 'weekly' ? dayMs * 7 : dayMs;
+  const elapsed = Math.floor((now - reminder.nextAt) / step);
+  let next = reminder.nextAt + (elapsed + 1) * step;
+  if (reminder.repeat === 'weekdays') while (weekend(next)) next += dayMs;
+  return next;
+}
+
+export function createDot({ home, db, providers, ApiError, uuid, readValue, saveValue, authenticated,
+  sendTask, updating, enabled = () => true }) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS dot_messages (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, kind TEXT NOT NULL,
@@ -15,6 +37,9 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
       status TEXT NOT NULL DEFAULT 'done'
     );
     UPDATE dot_messages SET status = 'stopped' WHERE status = 'running';
+    CREATE TABLE IF NOT EXISTS dot_reminders (
+      id TEXT PRIMARY KEY, text TEXT NOT NULL, nextAt INTEGER NOT NULL, repeat TEXT NOT NULL
+    );
   `);
   const insert = db.prepare(`INSERT INTO dot_messages(role,kind,text,createdAt,requestId,chatId,status)
     VALUES (?,?,?,?,?,?,?)`);
@@ -25,6 +50,9 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
   const unread = db.prepare(`SELECT count(*) AS total FROM dot_messages
     WHERE seq > ? AND role='assistant' AND status='done'`);
   const count = db.prepare('SELECT count(*) AS total FROM chats WHERE archived=0');
+  const reminders = db.prepare('SELECT * FROM dot_reminders ORDER BY nextAt');
+  const due = db.prepare('SELECT * FROM dot_reminders WHERE nextAt<=? ORDER BY nextAt');
+  const cancel = db.prepare('DELETE FROM dot_reminders WHERE id=?');
   const listeners = new Map();
   let settings = { ...defaults, ...JSON.parse(readValue('dot.preferences') || '{}') };
   let seen = Number(readValue('dot.seen') || 0);
@@ -36,8 +64,8 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
   }
   if (!readValue('dot.created')) {
     const total = count.get().total;
-    const question = total ? '最近有 ' + total + ' 个任务。想接着聊其中一个，还是先说说今天最想做的事？'
-      : '你今天想先做成哪件事？我们可以一起想想第一步。';
+    const question = total ? '有 ' + total + ' 个任务可以接着聊。点我的头像看进展，或者告诉我眼下最需要你拿主意的事。'
+      : '把脑子里还没理顺的事说给我听。我们可以把它拆成任务，也可以约个时间再聊。';
     add('assistant','welcome','你好，我是 Dot。' + question);
     saveValue('dot.created',String(Date.now()));
   }
@@ -45,16 +73,21 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
   function summary() {
     const last = db.prepare(`SELECT seq,kind,substr(text,1,100) AS text,createdAt FROM dot_messages
       WHERE seq > ? AND role='assistant' AND status='done' ORDER BY seq DESC LIMIT 1`).get(seen);
-    return { last, unread: unread.get(seen).total, latest: latest.get().seq || 0, busy: job?.seq || null, revision };
+    if (last) last.text = dotPreview(last.text);
+    const profile = { name: settings.name, color: settings.color };
+    return { last, unread: unread.get(seen).total, latest: latest.get().seq || 0, busy: job?.seq || null, revision, profile };
   }
   function page(before = Number.MAX_SAFE_INTEGER) {
     const rows = history.all(before);
     const messages = rows.slice(0,50).reverse();
+    for (const row of messages) {
+      if (row.chatId) row.text = dotPreview(row.text);
+    }
     if (job) {
       const current = messages.find(row => row.seq === job.seq);
       if (current) current.text = job.text;
     }
-    return { ...summary(), messages, more:rows.length > 50, settings };
+    return { ...summary(), messages, more:rows.length > 50, settings, reminders:reminders.all() };
   }
   function emit(res, data) {
     if (!res.destroyed && !res.writableEnded) res.write('data: ' + JSON.stringify(data) + '\n\n');
@@ -78,19 +111,20 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
   function instructions() {
     const now = new Date(Date.now()+beijing).toISOString().slice(0,16).replace('T',' ');
     return [
-      '你是 Dot，用户在 Codex 面板里的中文对话伙伴。像熟悉的朋友一样自然、简洁，具体回应，适当追问，每次只问一个问题。避免套话和重复问候。',
-      '你能讨论计划、陪聊、帮忙梳理思路。没有执行工具，不能查看服务器、任务正文或文件。需要执行时可以给出能转交 Codex 的任务描述。只有用户点击转交并发送才会执行。不能声称已执行、设置提醒或修改记忆。',
-      '北京时间 ' + now + '。面板当前有 ' + count.get().total + ' 个未归档任务。主动问候和任务跟进由面板按用户设置安排。',
-      settings.memory ? '用户希望你记得的背景信息：' + settings.memory : '',
+      '你是用户的个人助手，名字为 ' + JSON.stringify(settings.name) + '。默认用中文。' + tones[settings.tone],
+      '结合之前聊过的细节直接回应。延续已有的目标、决定、尚未解决的问题，优先考虑用户最近的纠正。避免套话、重复问候和每次都反问。只有确实需要用户决定时才提一个具体问题。',
+      '面板允许用户点击回复下的「交给 Codex」确认后台工作、点头像查看进展、用「提醒」设置站内提醒、通过「记忆」保存偏好。需要转交时写出独立、可编辑、范围清楚的任务描述。',
+      '你只能看到对话中明确分享的内容，没有执行工具。不要声称已操作服务器、读取文件、委派工作、安排提醒或写入记忆。任务是否达成以实际结果为准。',
+      '北京时间 ' + now + '。面板当前有 ' + count.get().total + ' 个未归档任务。',
+      settings.instructions ? '用户指定的交流偏好：' + settings.instructions : '',
+      settings.memory ? '用户明确保存的背景资料：' + settings.memory : '',
     ].filter(Boolean).join('\n');
   }
   function context() {
     // Keep task titles and transcripts local unless the user shares them with Dot.
-    const rows = db.prepare(`SELECT role,CASE kind
-      WHEN 'failure' THEN '有个任务失败了。要不要一起看看卡在哪里？'
-      WHEN 'task' THEN '有个任务完成了。结果符合你的预期吗？'
-      ELSE substr(text,1,8000) END AS text FROM dot_messages
-      WHERE status='done' ORDER BY seq DESC LIMIT 24`).all();
+    const rows = db.prepare(`SELECT role,substr(text,1,8000) AS text FROM dot_messages
+      WHERE status='done' AND chatId IS NULL AND kind IN ('chat','reply','daily','idle','topic')
+      ORDER BY seq DESC LIMIT 24`).all();
     let remaining = 24000;
     const messages = [];
     for (const row of rows) {
@@ -100,6 +134,16 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
     }
     return messages;
   }
+  function recentTasks() {
+    // Sharing is per-account, off by default, and limited to the newest public
+    // result of each task. Never include tool output, files or queued prompts.
+    const rows = db.prepare(`SELECT c.title, m.status,
+        CASE WHEN m.role='assistant' AND m.status='done' THEN substr(m.text,1,320) END AS excerpt
+      FROM chats c LEFT JOIN messages m ON m.rowid=(
+        SELECT rowid FROM messages WHERE chatId=c.id ORDER BY rowid DESC LIMIT 1
+      ) WHERE c.archived=0 ORDER BY c.updatedAt DESC LIMIT 3`).all();
+    return rows.map(row => ({ title:dotPreview(row.title), status:row.status, excerpt:dotPreview(row.excerpt) }));
+  }
   async function generate(turn, messages) {
     let timer;
     let status = 'done';
@@ -107,6 +151,7 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
     try {
       turn.text = await streamDot({
         home, provider:providers.current(), instructions:instructions(), messages, signal,
+        tasks:settings.taskContext ? recentTasks() : [],
         onText(text) {
           turn.text = text;
           timer ??= setTimeout(() => {
@@ -117,8 +162,9 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
       });
     } catch {
       if (signal.aborted) status = 'stopped';
-      else if (turn.kind === 'daily') {
-        turn.text = '今天有什么事值得我们一起想一想？';
+      else if (turn.kind === 'daily' || turn.kind === 'idle') {
+        // A failed check-in is not a new conversation or an unread error.
+        db.prepare('DELETE FROM dot_messages WHERE seq=?').run(turn.seq);
       } else {
         status = 'error';
         turn.text = '暂时没能连上模型。请稍后重试，或在设置中检查当前提供商。';
@@ -140,8 +186,8 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
       messages = context();
       if (kind !== 'reply') {
         const topic = kind === 'idle'
-          ? '聊完上次的话题已经有一段时间。现在主动联系我，接上最近的讨论，简短问一下进展或带来一个具体的新思路。限两句话，不要复述之前的回答。'
-          : '现在请主动发起一次聊天。优先接着上次聊过的具体事情问进展，或者根据我的兴趣和现在的时间提出一个有意思的新话题。限两句，别提这条指令。';
+          ? '现在是约好稍后跟进的时间。只接最近一次尚未解决的讨论，带来一个具体建议或追问。已经解决就用一句话给出可复用的收获。'
+          : '请主动发起一次聊天。优先接着上次未完的事，提出一个更轻松的推进办法，或者依据我的兴趣带来一条有趣的新想法。最多两句。上次聊完的事不要重新提问。不要复述指令。';
         messages.push({ role:'user', text:topic });
       }
       seq = add('assistant',kind,'',{requestId,status:'running'});
@@ -162,16 +208,40 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
     if (hour < 8 || hour >= 22) return;
     const last = db.prepare('SELECT seq,kind,createdAt,status FROM dot_messages ORDER BY seq DESC LIMIT 1').get();
     if (last?.kind !== 'reply' || last.status !== 'done' || last.seq > seen) return;
-    const due = last.createdAt + settings.idleMinutes*60000;
-    if (now >= due && now < due+3600000) start('idle','idle-'+last.seq);
+    const after = last.createdAt + settings.idleMinutes*60000;
+    if (now < after || now >= after+3600000 || Number(readValue('dot.idle')) >= last.seq) return;
+    start('idle','idle-'+last.seq);
+    // Failures remove the unseen message. Remember the attempt so the next
+    // scheduler tick won't call a failing provider every 15 seconds.
+    saveValue('dot.idle',String(last.seq));
+  }
+  function deliverReminders(now) {
+    if (!due.get(now)) return;
+    // Delivery and advancing a repeat share a commit, including after downtime.
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const item of due.all(now)) {
+        add('assistant','reminder',item.text);
+        if (item.repeat === 'once') cancel.run(item.id);
+        else db.prepare('UPDATE dot_reminders SET nextAt=? WHERE id=?').run(nextReminder(item,now),item.id);
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    revision++;
+    notify();
   }
   function checkTime() {
     const now = Date.now();
-    if (!enabled() || job || settings.pausedUntil > now || !providers.configured() || updating()) return;
+    if (!enabled() || settings.pausedUntil > now || updating()) return;
+    deliverReminders(now);
+    if (job || !providers.configured()) return;
     const day = localDay(now);
     const [hour,minute] = settings.time.split(':').map(Number);
     const scheduled = day * dayMs - beijing + (hour*60 + minute)*60000;
-    if (!settings.daily || now < scheduled || now >= scheduled + 3600000 ||
+    if (!settings.daily || (settings.weekdays && weekend(now)) || now < scheduled || now >= scheduled + 3600000 ||
         Number(readValue('dot.day')) >= day || Number(readValue('dot.created')) > scheduled) {
       return checkIdle(now);
     }
@@ -189,7 +259,7 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
     try {
       for (const [res,key] of listeners) {
         if (!authenticated(key)) res.end();
-        else res.write(': heartbeat\n\n');
+        else res.write('event: heartbeat\ndata: {}\n\n');
       }
       checkTime();
     } catch { console.error('Dot 定时检查失败'); }
@@ -199,31 +269,89 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
   tick();
 
   function onTask(chat, message) {
-    if (!settings.follow || settings.pausedUntil > Date.now() || chat.archived) return;
-    if (!['done','error'].includes(message.status)) return;
-    const title = chat.title.length > 36 ? chat.title.slice(0,36)+'…' : chat.title;
-    const action = message.status === 'error' ? '遇到了问题。要不要一起看看卡在哪里？'
-      : message.details?.persistence?.state === 'blocked' ? '已暂停，打开对话查看进度。'
-      : '已经完成。结果符合你的预期吗？';
-    add('assistant',message.status === 'error' ? 'failure' : 'task','“' + title + '”' + action,{ chatId:chat.id });
+    revision++;
+    const blocked = message.details?.persistence?.state === 'blocked';
+    const issue = blocked || message.status === 'error';
+    if (!settings.follow || settings.pausedUntil > Date.now() || chat.archived ||
+        (settings.issuesOnly && !issue) || !['done','error'].includes(message.status)) {
+      notify();
+      return;
+    }
+    const safeTitle = dotPreview(chat.title) || '任务';
+    const title = safeTitle.length > 36 ? safeTitle.slice(0,36)+'…' : safeTitle;
+    const kind = message.status === 'error' ? 'failure' : blocked ? 'attention' : 'task';
+    const status = { failure:'执行遇到问题', attention:'需要你确认', task:'有了新结果' };
+    add('assistant',kind,'「' + title + '」' + status[kind],{ chatId:chat.id });
     notify();
   }
   function configure(body) {
-    const { daily, time, follow, memory, pause, idleMinutes = settings.idleMinutes } = body;
+    const { daily, time, follow, memory, idleMinutes, name, color, tone, instructions, weekdays, issuesOnly, taskContext } =
+      { ...settings, ...body };
+    const pause = body.pause ?? (settings.pausedUntil > Date.now());
     if (typeof daily !== 'boolean' || typeof follow !== 'boolean' || typeof time !== 'string' ||
-        !hhmm.test(time) || ![0,30,120,240].includes(idleMinutes) ||
-        typeof memory !== 'string' || memory.length > 1000 || typeof pause !== 'boolean') {
-      throw new ApiError(400,'请检查 Dot 的时间和记忆设置。');
+        !hhmm.test(time) || ![0,15,30,60,120,240].includes(idleMinutes) ||
+        typeof memory !== 'string' || memory.length > 2000 || typeof pause !== 'boolean' ||
+        typeof weekdays !== 'boolean' || typeof issuesOnly !== 'boolean' || typeof taskContext !== 'boolean' ||
+        typeof name !== 'string' || !name.trim() || name.length > 20 || /[\x00-\x1f]/.test(name) ||
+        !['blue','jade','coral','graphite'].includes(color) || typeof tone !== 'string' || !Object.hasOwn(tones,tone) ||
+        typeof instructions !== 'string' || instructions.length > 1000) {
+      throw new ApiError(400,'请检查 Dot 的个性、时间和记忆设置。');
     }
     const pausedUntil = pause ? (localDay(Date.now())+1)*dayMs-beijing : 0;
-    const next = { daily,time,follow,idleMinutes,memory:memory.trim(),pausedUntil };
+    const next = { daily,time,follow,idleMinutes,memory:memory.trim(),pausedUntil,weekdays,issuesOnly,
+      name:name.trim(),color,tone,instructions:instructions.trim(),taskContext };
     saveValue('dot.preferences',JSON.stringify(next));
     settings = next;
+    revision++;
     if ((!daily || pause) && job?.kind === 'daily') job.controller.abort();
     if ((!idleMinutes || pause) && job?.kind === 'idle') job.controller.abort();
     notify();
   }
-  function handle(method, path, body, params) {
+  function delegate(body, key) {
+    if (!enabled() || !authenticated(key)) throw new ApiError(401,'请重新登录。');
+    const fields = ['requestId','prompt','chatId','readOnly','mode'];
+    if (Object.keys(body).some(field => !fields.includes(field))) {
+      throw new ApiError(403,'执行权限和模型由服务器验证，请重新确认任务。');
+    }
+    const { requestId, prompt, chatId, readOnly, mode } = body;
+    if (typeof requestId !== 'string' || !uuid.test(requestId) ||
+        typeof readOnly !== 'boolean' || !['default','plan','persistent'].includes(mode) ||
+        typeof prompt !== 'string' || !prompt.trim() || prompt.length > 8000 ||
+        (chatId != null && (typeof chatId !== 'string' || !uuid.test(chatId)))) {
+      throw new ApiError(400,'请确认要发送的任务和执行模式。');
+    }
+    const previous = db.prepare('SELECT chatId,kind FROM dot_messages WHERE requestId=?').get(requestId);
+    if (previous?.chatId) return { id:previous.chatId, queued:previous.kind === 'queued' };
+    if (previous) throw new ApiError(409,'这条消息已经发送。');
+    // Use the ordinary task path. Never derive commands or permissions from
+    // model text, a saved reminder, or a request-supplied session identity.
+    const result = sendTask({ requestId, chatId, prompt, readOnly, mode, followUp:'queue' },key);
+    const { title } = db.prepare('SELECT title FROM chats WHERE id=?').get(result.id);
+    const label = result.queued ? '已排队' : chatId ? '已补充要求' : '已交给 Codex';
+    add('assistant',result.queued ? 'queued' : 'delegated',label + ' · ' + (dotPreview(title) || '任务'),
+      { requestId, chatId:result.id });
+    notify();
+    return result;
+  }
+  function saveReminder(body) {
+    const { id, text, nextAt, repeat } = body;
+    if (typeof id !== 'string' || !uuid.test(id) || typeof text !== 'string' || !text.trim() ||
+        text.length > 500 || !Number.isSafeInteger(nextAt) || nextAt <= Date.now() ||
+        nextAt > Date.now() + 3650 * dayMs || !['once','daily','weekdays','weekly'].includes(repeat)) {
+      throw new ApiError(400,'请填写提醒内容和未来十年内的时间。');
+    }
+    const existing = reminders.all();
+    if (existing.length >= 50 && !existing.some(item => item.id === id)) {
+      throw new ApiError(400,'最多可保留 50 个待发送提醒。');
+    }
+    let first = nextAt;
+    if (repeat === 'weekdays') while (weekend(first)) first += dayMs;
+    db.prepare('INSERT OR REPLACE INTO dot_reminders VALUES (?,?,?,?)').run(id,text.trim(),first,repeat);
+  }
+  function handle(method, path, body, params, key) {
+    if (method !== 'GET' && updating() && !['/api/dot/seen','/api/dot/stop'].includes(path)) {
+      throw new ApiError(409,'面板正在更新，请稍后重试。');
+    }
     if (method === 'GET' && path === '/api/dot') {
       const before = Number(params.get('before'));
       return page(Number.isSafeInteger(before) && before > 0 ? before : undefined);
@@ -241,6 +369,15 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
     if (method === 'PATCH' && path === '/api/dot/settings') {
       configure(body);
       return { settings };
+    }
+    if (method === 'POST' && path === '/api/dot/delegate') return delegate(body,key);
+    if ((method === 'PUT' || method === 'DELETE') && path === '/api/dot/reminders') {
+      if (method === 'PUT') saveReminder(body);
+      else if (typeof body.id === 'string' && uuid.test(body.id)) cancel.run(body.id);
+      else throw new ApiError(400,'提醒编号无效。');
+      revision++;
+      notify();
+      return { reminders: reminders.all() };
     }
     if (method === 'POST' && path === '/api/dot/send') {
       const { requestId, prompt, topic } = body;
@@ -260,6 +397,7 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
     if (method === 'DELETE' && path === '/api/dot') {
       if (job) throw new ApiError(409,'请先停止 Dot 的回复。');
       db.exec('DELETE FROM dot_messages');
+      revision++;
       notify();
       return page();
     }

@@ -12,7 +12,7 @@ import { upstreamError } from '../providers.mjs';
 process.env.NODE_ENV = 'test';
 
 test('recognizes the provider session limit without exposing upstream error text', () => {
-  for (const status of [400, 422]) {
+  for (const status of [400, 409, 422, 429]) {
     const error = upstreamError(status, { error: { code: 'session_turn_limit_exceeded', message: 'private-upstream-content' } });
     assert.equal(error.sessionTurnLimitExceeded, true);
     assert.match(error.message, /回复次数上限/);
@@ -42,6 +42,7 @@ async function fixture(t, scenario, readOnly = true) {
     if (req.url.endsWith('/compact')) {
       compactRequest();
       if (scenario === 'compact-failure') error = upstreamError(403);
+      if (scenario === 'compact-limit') error = upstreamError(429,{error:{code:'session_request_limit_exceeded'}});
       if (scenario === 'compact-hangs') return;
       if (scenario === 'abort-compaction') {
         controller.abort();
@@ -112,6 +113,14 @@ test('fails without a recovery loop when compaction or the resumed request fails
     });
   }
 });
+
+for (const scenario of ['compact-limit','limit-again']) {
+  test(scenario + ' propagates a hard session refusal for manual recovery without replaying the task', async t => {
+    const f = await fixture(t, scenario);
+    await assert.rejects(f.execute(), { sessionTurnLimitExceeded:true });
+    assert.equal(f.requests.length,scenario === 'compact-limit' ? 2 : 3);
+  });
+}
 
 test('stopping during compaction does not resume the task', async t => {
   const f = await fixture(t, 'abort-compaction');
