@@ -1,5 +1,6 @@
 import { streamDot } from './dot-model.mjs';
 import { dotPreview } from './dot-preview.mjs';
+import { dotFailure } from './dot-errors.mjs';
 import { openSse, sendSse, endSse } from './sse.mjs';
 
 const defaults = {
@@ -148,6 +149,7 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
   async function generate(turn, messages) {
     let timer;
     let status = 'done';
+    const startedAt = Date.now();
     const signal = turn.controller.signal;
     try {
       turn.text = await streamReply({
@@ -164,15 +166,19 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
           },90);
         },
       });
-    } catch {
+    } catch (error) {
       if (signal.aborted) status = 'stopped';
-      else if (turn.kind === 'daily' || turn.kind === 'idle') {
-        // A failed check-in is not a new conversation or an unread error.
-        db.prepare('DELETE FROM dot_messages WHERE seq=?').run(turn.seq);
-      } else {
-        status = 'error';
-        turn.text = [turn.text.trimEnd(),'暂时没能连上模型。请稍后重试，或在设置中检查当前提供商。']
-          .filter(Boolean).join('\n\n');
+      else {
+        const failure = dotFailure(error);
+        console.warn('Dot 回复失败', { category:failure.category, seq:Number(turn.seq),
+          durationMs:Math.max(0,Date.now()-startedAt) });
+        if (turn.kind === 'daily' || turn.kind === 'idle') {
+          // A failed check-in is not a new conversation or an unread error.
+          db.prepare('DELETE FROM dot_messages WHERE seq=?').run(turn.seq);
+        } else {
+          status = 'error';
+          turn.text = [turn.text.trimEnd(),failure.message].filter(Boolean).join('\n\n');
+        }
       }
     } finally {
       clearTimeout(timer);
