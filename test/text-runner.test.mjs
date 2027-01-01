@@ -69,6 +69,18 @@ test('completed output fallback supports reasoning and avoids duplicate complete
   assert.ok(!JSON.stringify(answer.events).includes('private reasoning'));
 });
 
+test('a completed response returns without waiting for the gateway to close', { timeout: 2000 }, async t => {
+  const m = await mock(t, res => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(packet(completed([message('finished')])));
+    // Deliberately keep the socket open, as some compatible gateways do.
+  });
+  const answer = collect();
+  await runTextTurn({ provider: m.provider, prompt: 'hi', onEvent: answer.onEvent, signal: t.signal });
+  assert.equal(answer.text, 'finished');
+  assert.equal(m.closed, 1);
+});
+
 test('done output replaces a divergent streamed prefix', async t => {
   const m = await mock(t, res => res.end(
     packet({ type: 'response.output_text.delta', output_index: 0, delta: 'prefix' }) +

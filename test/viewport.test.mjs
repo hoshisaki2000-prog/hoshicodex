@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { measureViewport, watchViewport } from '../viewport.js';
+
+function measurement(overrides = {}) {
+  return measureViewport({ height: 844, visualHeight: 844, baselineHeight: 844,
+    focused: false, touch: true, ...overrides });
+}
+
+function expectBox(actual, { height, top = 0, keyboard = false, layoutHeight = 844, zoomed = false }) {
+  assert.ok(actual);
+  assert.equal(actual.layoutHeight, layoutHeight);
+  assert.equal(actual.height, height);
+  assert.equal(actual.top, top);
+  assert.equal(actual.keyboard, keyboard);
+  assert.equal(actual.zoomed, zoomed);
+}
+
+test('idle mobile viewport fills the layout despite a stale smaller visual viewport', () => {
+  expectBox(measurement({ visualHeight: 784 }), { height: 844 });
+  expectBox(measurement({ visualHeight: 500, visualTop: 120 }), { height: 844 });
+});
+
+test('touch keyboard uses the visible height and clamps Safari scroll offsets', () => {
+  expectBox(measurement({ focused: true, visualHeight: 500, visualTop: 40 }),
+    { height: 500, top: 40, keyboard: true });
+  expectBox(measurement({ focused: true, visualHeight: 500, visualTop: 999 }),
+    { height: 500, top: 344, keyboard: true });
+  expectBox(measurement({ focused: true, visualHeight: 500, visualTop: -25 }),
+    { height: 500, keyboard: true });
+});
+
+test('Android resizing both viewports still detects keyboard from the open-screen baseline', () => {
+  expectBox(measurement({ focused: true, height: 500, visualHeight: 500 }),
+    { layoutHeight: 500, height: 500, keyboard: true });
+});
+
+test('hardware keyboards, small toolbar differences and desktop windows do not trigger keyboard layout', () => {
+  expectBox(measurement({ focused: true }), { height: 844 });
+  expectBox(measurement({ focused: true, visualHeight: 764 }), { height: 844 });
+  expectBox(measurement({ focused: true, touch: false, visualHeight: 500 }), { height: 844 });
+});
+
+test('pinch zoom preserves browser magnification instead of resizing or translating the app', () => {
+  expectBox(measurement({ focused: true, visualHeight: 400, visualTop: 90, scale: 1.5 }),
+    { height: 844, zoomed: true });
+  expectBox(measurement({ focused: true, visualHeight: 500, visualTop: 50, scale: .8 }),
+    { height: 844, zoomed: true });
+});
+
+test('invalid layout metrics never produce a zero or nonfinite app height', () => {
+  for (const height of [0, -1, NaN, Infinity, undefined, null]) {
+    assert.equal(measureViewport({ height }), null);
+  }
+  const noVisualViewport = measureViewport({ height: 812 });
+  expectBox(noVisualViewport, { height: 812, layoutHeight: 812 });
+});
+
+class Target {
+  listeners = new Map();
+  addEventListener(type, listener) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(listener);
+  }
+  removeEventListener(type, listener) { this.listeners.get(type)?.delete(listener); }
+  emit(type) {
+    for (const listener of [...(this.listeners.get(type) || [])]) listener({ type, target: this });
+  }
+}
+
+function fixture() {
+  const root = { clientHeight: 844, style: { values: new Map(),
+    setProperty(name, value) { this.values.set(name, value); },
+    getPropertyValue(name) { return this.values.get(name) || ''; },
+    removeProperty(name) { this.values.delete(name); },
+  }, classList: { values: new Set(),
+    toggle(name, enabled) { if (enabled) this.values.add(name); else this.values.delete(name); },
+    contains(name) { return this.values.has(name); },
+    remove(name) { this.values.delete(name); },
+  } };
+  const doc = Object.assign(new Target(), { documentElement: root, activeElement: null, visibilityState: 'visible', hidden: false });
+  const visualViewport = Object.assign(new Target(), { height: 844, width: 390, offsetTop: 0, scale: 1 });
+  const frames = new Map(), timers = new Map();
+  let next = 0;
+  const win = Object.assign(new Target(), { document: doc, visualViewport, innerWidth: 390, innerHeight: 844,
+    navigator: { maxTouchPoints: 5 },
+    matchMedia: query => ({ matches: query.includes('coarse'), addEventListener() {}, removeEventListener() {} }),
+    requestAnimationFrame(callback) { const id = ++next; frames.set(id, callback); return id; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+    setTimeout(callback) { const id = ++next; timers.set(id, callback); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  function flush() {
+    for (let i = 0; frames.size && i < 20; i++) {
+      const callbacks = [...frames.values()]; frames.clear();
+      for (const callback of callbacks) callback();
+    }
+    assert.equal(frames.size, 0, 'viewport updates must settle');
+  }
+  const input = (extra = {}) => ({ tagName: 'TEXTAREA', type: 'textarea', disabled: false, readOnly: false,
+    isContentEditable: false, matches: () => false, closest: () => null, ...extra });
+  return { win, doc, root, visualViewport, frames, timers, flush, input,
+    height: () => root.style.getPropertyValue('--view-height'),
+    layout: () => root.style.getPropertyValue('--layout-height'),
+    top: () => root.style.getPropertyValue('--view-top'),
+    keyboard: () => root.classList.contains('keyboard'),
+  };
+}
+
+test('controller refreshes initial, browser-resume and keyboard-close layouts without retaining a black strip', t => {
+  const f = fixture();
+  f.visualViewport.height = 784;
+  let updates = 0;
+  const viewport = watchViewport({ win: f.win, doc: f.doc, onChange() { updates++; } });
+  t.after(() => viewport.dispose());
+  f.flush();
+  assert.equal(f.layout(), '844px');
+  assert.equal(f.height(), '844px');
+  assert.equal(f.keyboard(), false);
+  f.doc.activeElement = f.input();
+  f.visualViewport.height = 500;
+  f.doc.emit('focusin'); f.visualViewport.emit('resize'); f.flush();
+  assert.equal(f.height(), '500px');
+  assert.equal(f.keyboard(), true);
+  f.doc.activeElement = null;
+  // Safari can delay visualViewport.resize until after focusout/pageshow.
+  f.doc.emit('focusout'); f.win.emit('pageshow'); f.flush();
+  assert.equal(f.height(), '844px');
+  assert.equal(f.top(), '0px');
+  assert.equal(f.keyboard(), false);
+  assert.ok(updates >= 3);
+});
+
+test('readonly controls and non-text inputs do not activate keyboard fitting', t => {
+  const f = fixture();
+  const viewport = watchViewport({ win: f.win, doc: f.doc });
+  t.after(() => viewport.dispose());
+  f.visualViewport.height = 500;
+  for (const active of [f.input({ readOnly: true }), f.input({ disabled: true }),
+    f.input({ tagName: 'INPUT', type: 'checkbox' }), f.input({ tagName: 'BUTTON', type: 'button' })]) {
+    f.doc.activeElement = active;
+    viewport.update(); f.flush();
+    assert.equal(f.keyboard(), false);
+    assert.equal(f.height(), '844px');
+  }
+});
+
+test('controller handles resizes-content keyboards and landscape rotation without stale portrait baseline', t => {
+  const f = fixture();
+  const viewport = watchViewport({ win: f.win, doc: f.doc });
+  t.after(() => viewport.dispose());
+  f.flush();
+  f.doc.activeElement = f.input();
+  f.win.innerHeight = f.visualViewport.height = 500;
+  f.win.emit('resize'); f.flush();
+  assert.equal(f.keyboard(), true);
+  assert.equal(f.height(), '500px');
+  f.win.innerWidth = 844;
+  f.win.innerHeight = f.visualViewport.height = 390;
+  f.win.emit('orientationchange'); f.win.emit('resize'); f.flush();
+  assert.equal(f.keyboard(), false);
+  assert.equal(f.layout(), '390px');
+  assert.equal(f.height(), '390px');
+});
+
+test('controller falls back when visualViewport is absent and disconnects all scheduled work', () => {
+  const f = fixture();
+  delete f.win.visualViewport;
+  let changes = 0;
+  const viewport = watchViewport({ win: f.win, doc: f.doc, onChange() { changes++; } });
+  f.flush();
+  assert.equal(f.height(), '844px');
+  f.win.innerHeight = 780;
+  f.win.emit('resize'); f.flush();
+  assert.equal(f.height(), '780px');
+  f.win.emit('pageshow');
+  viewport.dispose();
+  const before = changes;
+  f.win.innerHeight = 640;
+  for (const event of ['resize','orientationchange','pageshow','focus']) f.win.emit(event);
+  for (const event of ['focusin','focusout','visibilitychange']) f.doc.emit(event);
+  f.flush();
+  assert.equal(changes, before);
+  assert.equal(f.frames.size, 0);
+  assert.equal(f.timers.size, 0);
+});

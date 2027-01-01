@@ -357,10 +357,12 @@ async function executeTurn({
   }
 
   const abort = () => finish(aborted(), true);
+  const relayFailure = () => finish(relay.error || new Error('模型连接中断，请稍后重试。'), true);
   const disconnect = () => finish(new Error('Codex 连接意外中断。'));
   const startTimer = setTimeout(() => finish(new Error('Codex 启动超时。'), true), 60_000);
   const turnTimer = setTimeout(() => finish(new Error('本轮处理超时，已停止生成。'), true), 30 * 60_000);
   signal?.addEventListener('abort', abort, { once: true });
+  relay.failureSignal?.addEventListener('abort', relayFailure, { once: true });
   child.on('error', () => finish(new Error('无法启动 Codex，请检查服务配置。')));
   child.stdin.on('error', disconnect);
   lines.on('error', disconnect);
@@ -384,9 +386,11 @@ async function executeTurn({
   });
   const closed = new Promise(resolve => child.once('close', resolve));
   const capabilities = setMode ? { experimentalApi: true } : undefined;
-  send({ id: 1, method: 'initialize', params: { clientInfo, capabilities } });
+  if (relay.failureSignal?.aborted) relayFailure();
+  else send({ id: 1, method: 'initialize', params: { clientInfo, capabilities } });
   await closed;
   signal?.removeEventListener('abort', abort);
+  relay.failureSignal?.removeEventListener('abort', relayFailure);
   for (const timer of [startTimer, turnTimer, compactTimer, interruptTimer, terminateTimer, killTimer]) clearTimeout(timer);
   lines.close();
   details.finish(!!failure || !stopping);

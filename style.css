@@ -28,14 +28,20 @@
   --success-bg: #e2f7ee;
   --top: env(safe-area-inset-top,0px);
   --bottom: env(safe-area-inset-bottom,0px);
+  --layout-height: 100vh;
+  --view-height: var(--layout-height);
+  --view-top: 0px;
   color: var(--text);
   background: var(--bg);
   -webkit-font-smoothing: antialiased;
   -webkit-text-size-adjust: 100%;
 }
+@supports (height: 100dvh) { :root { --layout-height: 100dvh; } }
+:root.keyboard { --bottom: 0px; }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html { height: 100%; overflow: hidden; }
 body, h1, h2, h3, p { margin: 0; }
-body { height: 100vh; height: 100dvh; overflow: hidden; overscroll-behavior: none; }
+body { height: var(--layout-height); overflow: hidden; overscroll-behavior: none; }
 button, input, textarea { font: inherit; color: inherit; border: 0; background: none; padding: 0; margin: 0; }
 button, a { cursor: pointer; touch-action: manipulation; text-decoration: none; color: inherit; }
 button { display: inline-flex; gap: 9px; align-items: center; justify-content: center; user-select: none; transition: background .15s, color .15s, opacity .15s; }
@@ -57,7 +63,7 @@ svg { flex-shrink: 0; width: 19px; height: 19px; stroke-width: 1.8; }
 .primary:disabled { opacity: .55; }
 #enter { margin-top: 14px; }
 #login-error { color: var(--danger); font-size: 14px; margin: 12px 0; }
-#app { display: flex; height: 100%; overflow: hidden; }
+#app { position: relative; top: var(--view-top); display: flex; height: var(--view-height); overflow: hidden; }
 #side { width: 268px; padding: var(--top) 12px var(--bottom); display: flex; flex-direction: column; background: var(--side); border-right: 1px solid var(--line); }
 #scrim, #mobile-home, #mobile-nav, #navbtn { display: none; }
 .side-head { display: flex; align-items: center; justify-content: space-between; padding: 0 0 0 9px; height: 67px; flex-shrink: 0; }

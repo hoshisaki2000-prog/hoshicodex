@@ -31,7 +31,8 @@ async function fixture(t, scenario, readOnly = true) {
   const controller = new AbortController();
   let compactRequest;
   const compactionStarted = new Promise(resolve => { compactRequest = resolve; });
-  const relay = { token: 'offline-test-token', close() {} };
+  const failure = new AbortController();
+  const relay = { token: 'offline-test-token', close() {}, failureSignal: failure.signal };
   const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -75,7 +76,7 @@ async function fixture(t, scenario, readOnly = true) {
     home, cwd: home, threadId: 'existing-thread', prompt: scenario, images: [],
     readOnly, effort: 'ultra', fastMode: true, mode: 'goal', onEvent: event => events.push(event), signal: controller.signal,
   });
-  return { execute, requests, events, compactionStarted };
+  return { execute, requests, events, compactionStarted, relay, failure };
 }
 
 test('compacts a limited session once and resumes with the same execution policy', async t => {
@@ -131,6 +132,16 @@ test('a stalled compaction times out without starting another turn', async t => 
   await f.compactionStarted;
   t.mock.timers.tick(120_000);
   t.mock.timers.tick(4000);
+  await done;
+  assert.equal(f.requests.length, 2);
+});
+
+test('a terminal relay timeout interrupts the CLI instead of retrying the task', { timeout: 6000 }, async t => {
+  const f = await fixture(t, 'compact-hangs');
+  const done = assert.rejects(f.execute(), /模型长时间未返回有效进度/);
+  await f.compactionStarted;
+  f.relay.error = new Error('模型长时间未返回有效进度，请稍后重试。');
+  f.failure.abort();
   await done;
   assert.equal(f.requests.length, 2);
 });

@@ -1,0 +1,110 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { setImmediate } from 'node:timers/promises';
+import { PassThrough, Readable } from 'node:stream';
+import { test } from 'node:test';
+import { handleChat } from '../chat-adapter.mjs';
+import { modelLines, responseStream } from '../model-stream.mjs';
+
+const frame = event => 'data: ' + JSON.stringify(event) + '\r\n\r\n';
+const collect = async source => { let text = ''; for await (const chunk of source) text += chunk; return text; };
+
+test('Responses completes and releases an HTTP stream that never closes', { timeout: 2000 }, async t => {
+  const upstream = new PassThrough();
+  t.after(() => upstream.destroy());
+  const event = { type: 'response.completed', response: { status: 'completed', output: [] } };
+  upstream.write(frame({ type: 'response.output_text.delta', delta: '你好' }));
+  upstream.write(frame(event));
+  upstream.write(': the gateway leaves this connection open\r\n\r\n');
+  const result = await collect(responseStream(upstream));
+  assert.match(result, /你好/);
+  assert.match(result, /response.completed/);
+  assert.doesNotMatch(result, /gateway/);
+  assert.equal(upstream.destroyed, true);
+});
+
+test('Responses handles fragmented UTF-8 and multiline SSE data', async () => {
+  const source = Buffer.from('data: {"type":"response.completed",\r\ndata: "response":{"text":"你好🌙"}}\r\n\r\n');
+  const stream = Readable.from(Array.from(source, byte => Buffer.from([byte])));
+  assert.match(await collect(responseStream(stream)), /你好🌙/);
+});
+
+test('SSE keepalives do not keep a stalled model request alive', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stream = new PassThrough();
+  const done = assert.rejects(collect(modelLines(stream)), /长时间未返回有效进度/);
+  await setImmediate();
+  t.mock.timers.tick(299_000);
+  stream.write(': ping\n\ndata: {"type":"heartbeat"}\n\n');
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  await done;
+  assert.equal(stream.destroyed, true);
+});
+
+test('real model progress resets the idle limit without publishing reasoning', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stream = new PassThrough();
+  const done = collect(responseStream(stream));
+  await setImmediate();
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(250_000);
+    stream.write(frame({ type: 'response.reasoning_summary_text.delta', delta: 'fixture' }));
+    await setImmediate();
+    assert.equal(stream.destroyed, false);
+  }
+  stream.write(frame({ type: 'response.completed', response: { status: 'completed' } }));
+  await done;
+  assert.equal(stream.destroyed, true);
+});
+
+test('closing a model reader cancels the upstream and its idle timer', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stream = new PassThrough();
+  const reader = responseStream(stream);
+  stream.write(': connected\n\n');
+  await reader.next();
+  await reader.return();
+  t.mock.timers.tick(600_000);
+  assert.equal(stream.destroyed, true);
+});
+
+for (const reason of ['stop', 'tool_calls', 'length', 'content_filter']) {
+  test('Chat finish_reason=' + reason + ' completes without DONE or EOF', { timeout: 2000 }, async t => {
+    const upstream = new PassThrough();
+    upstream.statusCode = 200;
+    t.after(() => upstream.destroy());
+    const delta = reason === 'tool_calls'
+      ? { tool_calls: [{ index: 0, id: 'call-1', function: { name: 'read', arguments: '{"path":"a"}' } }] }
+      : { content: 'completed' };
+    upstream.write(frame({ choices: [{ delta, finish_reason: reason }] }));
+    const server = createServer((req, res) => {
+      handleChat({ body: { model: 'test', tools: [{ type: 'function', name: 'read', parameters: {} }] },
+        res, request: async () => upstream }).catch(() => res.destroy());
+    });
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const response = await fetch('http://127.0.0.1:' + server.address().port);
+    const result = await response.text();
+    assert.match(result, reason === 'length' || reason === 'content_filter' ? /response.incomplete/ : /response.completed/);
+    if (reason === 'tool_calls') assert.match(result, /function_call/);
+    assert.equal(upstream.destroyed, true);
+  });
+}
+
+test('a truncated Chat tool call followed by DONE is rejected', { timeout: 2000 }, async t => {
+  const upstream = Readable.from([frame({ choices: [{ delta: {
+    tool_calls: [{ index: 0, function: { name: 'read', arguments: '{"path":' } }],
+  } }] }) + 'data: [DONE]\n\n']);
+  upstream.statusCode = 200;
+  const server = createServer((req, res) => {
+    handleChat({ body: { model: 'test', tools: [{ type: 'function', name: 'read' }] }, res,
+      request: async () => upstream }).catch(() => res.destroy());
+  });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const response = await fetch('http://127.0.0.1:' + server.address().port);
+  const result = await response.text();
+  assert.match(result, /response.failed/);
+  assert.doesNotMatch(result, /response.output_item.done/);
+});
