@@ -68,6 +68,134 @@ async function fixture(t, protocol, reject = () => null, respond) {
   return { providers, requests, send };
 }
 
+async function relayRequest(relay, headers = {}, path = '/responses') {
+  const response = await fetch(relay.url + path, {
+    method: 'POST', headers: { authorization: 'Bearer ' + relay.token, ...headers },
+    body: JSON.stringify({ input: 'private-prompt', stream: true }),
+  });
+  return { status: response.status, text: await response.text() };
+}
+
+test('a nearly full main thread is stopped before its next upstream request without retrying or closing the relay', async t => {
+  const { providers, requests } = await fixture(t, 'responses');
+  const relay = await providers.current().openRelay(t.signal, 'test');
+  t.after(() => relay.close());
+  const retries = [];
+  relay.retryEvents.addEventListener('retry', event => retries.push(event.detail));
+  relay.setContextState({ threadId: 'main-thread', usage: { used: 84999, limit: 100000 }, compacting: false });
+  assert.equal((await relayRequest(relay, { session_id: 'main-thread' })).status, 200);
+  relay.setContextState({ threadId: 'main-thread', usage: { used: 85000, limit: 100000 }, compacting: false });
+  for (const name of ['session_id', 'session-id', 'thread-id', 'conversation-id', 'conversation_id', 'thread_id']) {
+    const response = await relayRequest(relay, { [name]: 'main-thread' });
+    assert.equal(response.status, 400);
+    assert.equal(relay.error.contextWindowExceeded, true);
+    assert.equal(relay.error.preemptiveCompaction, true);
+    assert.equal(relay.error.retryable, undefined);
+    assert.doesNotMatch(response.text, /private-prompt|main-thread/);
+  }
+  assert.equal(requests.length, 1);
+  assert.deepEqual(retries, []);
+  assert.equal(relay.failureSignal.aborted, false);
+  // A local context rejection must leave the same relay usable for recovery.
+  relay.setContextState({ threadId: 'main-thread', compacting: true });
+  assert.equal((await relayRequest(relay, { session_id: 'main-thread' }, '/responses/compact')).status, 200);
+  assert.equal(requests.length, 2);
+});
+
+test('context gating leaves child threads, missing or conflicting identifiers, and compaction requests available', async t => {
+  const { providers, requests } = await fixture(t, 'responses');
+  const relay = await providers.current().openRelay(t.signal, 'test');
+  t.after(() => relay.close());
+  const full = { threadId: 'main-thread', usage: { used: 90000, limit: 100000 }, compacting: false };
+  relay.setContextState(full);
+  for (const headers of [{}, { session_id: 'child-thread' },
+    { session_id: 'main-thread', 'thread-id': 'child-thread' }, { session_id: 'main-thread, child-thread' }]) {
+    assert.equal((await relayRequest(relay, headers)).status, 200);
+  }
+  assert.equal((await relayRequest(relay, { session_id: 'main-thread' }, '/responses/compact')).status, 200);
+  relay.setContextState({ ...full, compacting: true });
+  assert.equal((await relayRequest(relay, { session_id: 'main-thread' })).status, 200);
+  assert.equal(requests.length, 6);
+  assert.equal(relay.failureSignal.aborted, false);
+});
+
+test('context state replaces stale usage and cannot reassign the main thread to a child', async t => {
+  const { providers, requests } = await fixture(t, 'responses');
+  const relay = await providers.current().openRelay(t.signal, 'test');
+  t.after(() => relay.close());
+  const full = { threadId: 'main-thread', usage: { used: 90000, limit: 100000 }, compacting: false };
+  relay.setContextState(full);
+  relay.setContextState({ ...full, threadId: 'child-thread' });
+  assert.equal((await relayRequest(relay, { session_id: 'child-thread' })).status, 200);
+  assert.equal((await relayRequest(relay, { session_id: 'main-thread' })).status, 400);
+  for (const usage of [undefined, null, { used: 90000, limit: 0 },
+    { used: 90000, limit: Number.MAX_SAFE_INTEGER + 1 }, { used: '90000', limit: 100000 },
+    { used: 1.5, limit: 1 }, { used: -1, limit: 1 }]) {
+    relay.setContextState({ ...full, usage });
+    assert.equal((await relayRequest(relay, { session_id: 'main-thread' })).status, 200);
+  }
+  assert.equal(requests.length, 8);
+});
+
+test('text probes do not apply a CLI context gate', async t => {
+  const { providers, requests } = await fixture(t, 'responses');
+  const relay = await providers.current().openTextRelay(t.signal, 'test');
+  t.after(() => relay.close());
+  relay.setContextState({ threadId: 'main-thread', usage: { used: 100000, limit: 100000 }, compacting: false });
+  assert.equal((await relayRequest(relay, { session_id: 'main-thread' })).status, 200);
+  assert.equal(requests.length, 1);
+});
+
+for (const protocol of ['responses', 'chat']) {
+test(protocol + ' follow-up waits for delayed CLI usage before checking the context boundary', async t => {
+  const { providers, requests } = await fixture(t, protocol);
+  const relay = await providers.current().openRelay(t.signal, 'test');
+  t.after(() => relay.close());
+  relay.setContextState({ threadId: 'main-thread' });
+  assert.equal((await relayRequest(relay, { 'thread-id': 'main-thread' })).status, 200);
+  const next = relayRequest(relay, { 'thread-id': 'main-thread' });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(requests.length, 1, 'the next HTTP request cannot overtake its stdout usage snapshot');
+  relay.setContextState({ threadId: 'main-thread', usage: { used: 85000, limit: 100000 } });
+  assert.equal((await next).status, 400);
+  assert.equal(requests.length, 1);
+  assert.equal(relay.error.preemptiveCompaction, true);
+});
+}
+
+test('a wrapper without usage notifications proceeds after the bounded snapshot wait', async t => {
+  const { providers, requests } = await fixture(t, 'responses');
+  const relay = await providers.current().openRelay(t.signal, 'test');
+  t.after(() => relay.close());
+  relay.setContextState({ threadId: 'main-thread' });
+  await relayRequest(relay, { 'thread-id': 'main-thread' });
+  const started = Date.now();
+  assert.equal((await relayRequest(relay, { 'thread-id': 'main-thread' })).status, 200);
+  assert.ok(Date.now() - started < 2000);
+  assert.equal(requests.length, 2);
+});
+
+test('a context update leaves an already started generation running and gates only the following request', async t => {
+  const upstream = new PassThrough();
+  t.after(() => upstream.destroy());
+  upstream.write('data: {"type":"response.output_text.delta","delta":"public progress"}\n\n');
+  const { providers, requests } = await fixture(t, 'responses', () => null, () => upstream);
+  const relay = await providers.current().openRelay(t.signal, 'test');
+  t.after(() => relay.close());
+  relay.setContextState({ threadId: 'main-thread', usage: { used: 1000, limit: 100000 }, compacting: false });
+  const response = await fetch(relay.url + '/responses', { method: 'POST',
+    headers: { authorization: 'Bearer ' + relay.token, session_id: 'main-thread' },
+    body: JSON.stringify({ input: 'hello', stream: true }) });
+  const completed = response.text();
+  relay.setContextState({ threadId: 'main-thread', usage: { used: 90000, limit: 100000 }, compacting: false });
+  assert.equal(relay.failureSignal.aborted, false);
+  assert.equal(upstream.destroyed, false);
+  upstream.end('data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n');
+  assert.match(await completed, /public progress/);
+  assert.equal((await relayRequest(relay, { session_id: 'main-thread' })).status, 400);
+  assert.equal(requests.length, 1);
+});
+
 test('a relay preserves semantic timeouts after pipeline closes the client stream', { timeout: 5000 }, async t => {
   let upstream;
   const { providers } = await fixture(t, 'responses', () => null, () => {

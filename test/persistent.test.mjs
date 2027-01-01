@@ -94,3 +94,36 @@ for (const scenario of ['repeating', 'blocked', 'config changed', 'unconfirmed']
     assert.equal(events.findLast(event => event.type === 'delta').text, Array(turns).fill('result').join('\n\n'));
   });
 }
+
+test('persistent compaction clears the previous round usage from saved details and later continuations', async t => {
+  const events = [];
+  let rounds = 0;
+  const run = async turn => {
+    rounds++;
+    turn.onEvent({ type: 'thread', threadId: 'same-context' });
+    if (rounds === 1) {
+      assert.equal(turn.contextUsage, undefined);
+      turn.onEvent({ type: 'details', details: { usage: { used: 90_000, limit: 100_000 },
+        activity: [{ seq: 1, kind: 'command', status: 'completed' }] } });
+    } else if (rounds === 2) {
+      assert.deepEqual(turn.contextUsage, { used: 90_000, limit: 100_000 });
+      // A completed compaction intentionally has no usage until a new response
+      // reports it. The public snapshot is also the workspace's saved snapshot.
+      turn.onEvent({ type: 'details', details: {
+        activity: [{ seq: 1, kind: 'compact', status: 'completed' }] } });
+    } else {
+      assert.equal(rounds, 3);
+      assert.equal(turn.contextUsage, undefined);
+      turn.onEvent({ type: 'details', details: { usage: { used: 1000, limit: 100_000 },
+        activity: [{ seq: 1, kind: 'command', status: 'completed' }] } });
+    }
+    turn.onEvent({ type: 'delta', text: 'Finished step ' + rounds + '\n' + marker(turn) +
+      (rounds === 3 ? 'done]]' : 'continue]]') });
+  };
+  await runPersistent(run, { prompt: 'continue work', instructions: '', messages: [], images: [],
+    signal: t.signal, onEvent: event => events.push(event) }, () => {});
+  const snapshots = events.filter(event => event.type === 'details').map(event => event.details);
+  assert.equal(snapshots[1].usage, undefined, 'completed compaction must not retain a stale nearly full window');
+  assert.deepEqual(snapshots[2].usage, { used: 1000, limit: 100_000 });
+  assert.equal(snapshots[2].activity.length, 3, 'completed operations remain visible');
+});

@@ -52,6 +52,8 @@ const maxAgents = 12;
 // previous rounds, never with an earlier partial snapshot of this same turn.
 export function mergeRounds(previous, current) {
   const result = { ...previous, ...current };
+  // Usage belongs to the current snapshot; compaction deliberately clears it.
+  if (!current.usage) delete result.usage;
   if (previous.activity && current.activity) {
     const offset = previous.activity.at(-1)?.seq || 0;
     const events = current.activity.map(event => ({ ...event, seq: offset + event.seq }));

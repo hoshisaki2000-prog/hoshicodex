@@ -120,6 +120,59 @@ test('a failed recovery cannot loop back into another compaction', async t => {
   assert.deepEqual(f.requests.map(request => request.compact), [false, true, false]);
 });
 
+test('a long turn can preemptively compact twice when fresh usage reaches the threshold again', async t => {
+  let generations = 0;
+  const f = await fixture(t, (request, requests, relay) => {
+    if (request.compact) return [compacted];
+    if (++generations === 3) return [completed()];
+    relay.error = Object.assign(new Error('safe context boundary'), {
+      contextWindowExceeded: true, preemptiveCompaction: true,
+    });
+    return [{ method: 'thread/tokenUsage/updated', params: {
+      tokenUsage: { last: { totalTokens: 85000 }, modelContextWindow: 100000 },
+    } }, { method: 'turn/completed', params: { turn: { status: 'failed', items: [] } } }];
+  });
+  await f.done;
+  assert.deepEqual(f.requests.map(request => request.compact), [false, true, false, true, false]);
+  assert.equal(f.rpc().filter(request => request.method === 'thread/compact/start').length, 2);
+  assert.equal(f.rpc().filter(request => request.method === 'turn/start').length, 3);
+});
+
+test('fresh usage does not allow ordinary repeated context failures to bypass the recovery limit', async t => {
+  const f = await fixture(t, request => request.compact ? [compacted] : [
+    { method: 'thread/tokenUsage/updated', params: {
+      tokenUsage: { last: { totalTokens: 90000 }, modelContextWindow: 100000 },
+    } }, contextError, contextFailed,
+  ]);
+  await assert.rejects(f.done);
+  assert.deepEqual(f.requests.map(request => request.compact), [false, true, false]);
+});
+
+for (const [label, usage] of [
+  ['missing', undefined],
+  ['invalid', { tokenUsage: { last: { totalTokens: 90000 }, modelContextWindow: 0 } }],
+  ['below threshold', { tokenUsage: { last: { totalTokens: 1000 }, modelContextWindow: 100000 } }],
+  ['child thread', { threadId: 'unrelated-child', tokenUsage: { last: { totalTokens: 90000 }, modelContextWindow: 100000 } }],
+  ['retired turn', { turnId: 'turn-1', tokenUsage: { last: { totalTokens: 90000 }, modelContextWindow: 100000 } }],
+]) {
+  test('repeated preemptive errors cannot compact again with ' + label + ' fresh usage', async t => {
+    let generations = 0;
+    const f = await fixture(t, (request, requests, relay) => {
+      if (request.compact) return [compacted];
+      relay.error = Object.assign(new Error('safe context boundary'), {
+        contextWindowExceeded: true, preemptiveCompaction: true,
+      });
+      const params = ++generations === 1
+        ? { tokenUsage: { last: { totalTokens: 90000 }, modelContextWindow: 100000 } } : usage;
+      return [...(params ? [{ method: 'thread/tokenUsage/updated', params }] : []),
+        { method: 'turn/completed', params: { turn: { status: 'failed', items: [] } } }];
+    });
+    await assert.rejects(f.done);
+    assert.deepEqual(f.requests.map(request => request.compact), [false, true, false]);
+    assert.equal(f.rpc().filter(request => request.method === 'thread/compact/start').length, 1);
+  });
+}
+
 test('a context error directly rejecting turn/start recovers without waiting for turn/completed', async t => {
   const f = await fixture(t, request => request.compact ? [compacted] : [completed()], { scenario: 'rpc-context' });
   await f.done;

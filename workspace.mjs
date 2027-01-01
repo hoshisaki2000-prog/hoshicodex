@@ -689,7 +689,9 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     if (method === 'GET') {
       const rows = db.prepare(`SELECT ${messageFields} FROM messages WHERE chatId = ? ORDER BY rowid`).all(id);
       const messages = rows.map(publicMessage);
-      const usage = messages.findLast(message => message.details.usage)?.details.usage || null;
+      // Missing usage in the latest assistant snapshot can mean compaction
+      // cleared it. Older snapshots belong to the retired context window.
+      const usage = messages.findLast(message => message.role === 'assistant')?.details.usage || null;
       return json(res, { chat: { ...publicChat(chat), usage }, messages });
     }
     if (method === 'PATCH') return json(res, patchChat(chat, body));

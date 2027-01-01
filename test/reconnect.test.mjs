@@ -49,14 +49,16 @@ async function fixture(t) {
       events.push(event);
       const used = event.details?.usage?.used;
       if (used) checkpoints.get(used)?.();
+      if (event.type === 'status') checkpoints.get(event.text)?.();
     },
   });
   done.then(() => { settled = true; }, () => { settled = true; });
-  async function advance(messages) {
+  async function advance(messages, status) {
     if (!pending) await new Promise(resolve => { pendingWaiter = resolve; });
     const response = pending;
     pending = undefined;
-    const arrived = new Promise(resolve => checkpoints.set(++step, resolve));
+    const checkpoint = ++step;
+    const arrived = new Promise(resolve => checkpoints.set(status || checkpoint, resolve));
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(messages));
     if (!messages.some(message => message.method === 'turn/completed')) await arrived;
   }
@@ -136,6 +138,83 @@ test('private upstream reasoning clears reconnect without requiring a public CLI
   assert.ok(f.events.some(event => event.text === '已重新连接，正在继续处理'));
   await f.advance([complete]);
   await f.done;
+});
+
+test('private semantic progress reports ongoing generation after twenty seconds without public progress', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const f = await fixture(t);
+  await f.advance([]);
+  const statuses = () => f.events.filter(event => event.text === '模型持续生成中');
+  const progress = () => f.relay.progressEvents.dispatchEvent(new Event('progress'));
+  t.mock.timers.tick(19_999);
+  progress();
+  assert.equal(statuses().length, 0);
+  t.mock.timers.tick(1);
+  progress();
+  assert.equal(statuses().length, 1);
+  await f.advance([{ method: 'item/reasoning/textDelta', params: { itemId: 'private', delta: 'private-reasoning' } }]);
+  t.mock.timers.tick(60_000);
+  for (let i = 0; i < 10; i++) progress();
+  assert.equal(statuses().length, 1);
+  assert.equal(f.settled(), false);
+  assert.doesNotMatch(JSON.stringify(f.events), /private-reasoning/);
+  await f.advance([complete]);
+  await f.done;
+  assert.equal(f.requests().filter(request => request.method === 'turn/start').length, 1);
+  assert.equal(f.requests().filter(request => request.method === 'turn/interrupt').length, 0);
+});
+
+for (const [label, progress] of [
+  ['answer', { method: 'item/agentMessage/delta', params: { itemId: 'answer', delta: 'Public progress' } }],
+  ['tool', { method: 'item/started', params: { item: { id: 'tool', type: 'commandExecution', command: 'sleep 300', status: 'inProgress' } } }],
+  ['tool output', { method: 'item/commandExecution/outputDelta', params: { itemId: 'tool', delta: 'private-tool-output' } }],
+]) {
+  test(label + ' progress restarts the wait before reporting private generation', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const f = await fixture(t);
+    await f.advance([]);
+    const report = () => f.relay.progressEvents.dispatchEvent(new Event('progress'));
+    const statuses = () => f.events.filter(event => event.text === '模型持续生成中');
+    t.mock.timers.tick(20_000);
+    report();
+    assert.equal(statuses().length, 1);
+    await f.advance([progress]);
+    t.mock.timers.tick(19_999);
+    report();
+    assert.equal(statuses().length, 1);
+    t.mock.timers.tick(1);
+    report();
+    assert.equal(statuses().length, 2);
+    assert.doesNotMatch(JSON.stringify(f.events), /private-tool-output/);
+    await f.advance([complete]);
+    await f.done;
+  });
+}
+
+test('metadata and elapsed time do not claim ongoing generation without semantic progress', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const f = await fixture(t);
+  await f.advance([]);
+  t.mock.timers.tick(60_000);
+  await f.advance([]);
+  assert.ok(!f.events.some(event => event.text === '模型持续生成中'));
+  await f.advance([complete]);
+  await f.done;
+});
+
+test('private semantic progress preserves the active context compaction status and deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const f = await fixture(t);
+  const rejected = assert.rejects(f.done, /上下文压缩超时/);
+  await f.advance([{ method: 'item/started', params: { item: { id: 'compact', type: 'contextCompaction' } } }], '正在压缩上下文');
+  t.mock.timers.tick(60_000);
+  f.relay.progressEvents.dispatchEvent(new Event('progress'));
+  assert.ok(!f.events.some(event => event.text === '模型持续生成中'));
+  assert.equal(f.events.findLast(event => event.type === 'status').text, '正在压缩上下文');
+  t.mock.timers.tick(60_000);
+  await rejected;
+  assert.equal(f.requests().filter(request => request.method === 'turn/start').length, 1);
+  assert.equal(f.requests().filter(request => request.method === 'turn/interrupt').length, 1);
 });
 
 test('stopping during reconnect interrupts once and does not restart the task', async t => {
