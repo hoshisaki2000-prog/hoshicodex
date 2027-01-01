@@ -20,7 +20,7 @@ async function unusedPort() {
   await new Promise(resolve => server.close(resolve));
   return port;
 }
-async function fixture(t, { legacy = false, production = false, blockedSandbox = false } = {}) {
+async function fixture(t, { legacy = false, production = false, blockedSandbox = false, legacyPolicy } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'hoshicodex-test-'));
   const conf = join(home, 'credentials');
   mkdirSync(conf);
@@ -36,6 +36,7 @@ async function fixture(t, { legacy = false, production = false, blockedSandbox =
       INSERT INTO sessions VALUES ('old-session',9999999999999);
       CREATE TABLE preferences(name TEXT PRIMARY KEY,value TEXT NOT NULL);
       INSERT INTO preferences VALUES ('dot.preferences','{"memory":"legacy-private-memory"}');`);
+    if (legacyPolicy) previous.prepare("INSERT INTO preferences VALUES ('model-policy',?)").run(JSON.stringify(legacyPolicy));
     previous.close();
   }
   const bin = join(home, 'fake-codex');
@@ -149,28 +150,68 @@ test('fresh server setup, shared model policy and member isolation', async t => 
     assert.equal(JSON.stringify(models.data).includes('baseUrl'), false);
     assert.equal(JSON.stringify(models.data).includes('ciphertext'), false);
   });
-  await t.test('member cannot modify providers, model policy, accounts or updates via HTTP', async () => {
+  await t.test('members control personal task settings while providers, models, accounts and updates stay protected', async () => {
     for (const [path, body, method] of [
       ['providers', {}, 'POST'], ['providers/activate', {}, 'POST'], ['providers/models', {}, 'POST'],
       ['providers/test', {}, 'POST'], ['providers/fake', {}, 'DELETE'],
-      ['preferences', { effort: 'high' }, 'PATCH'], ['preferences', { fastMode: true }, 'PATCH'],
       ['admin/users', undefined, 'GET'],
       ['admin/settings', { registrationOpen: false }, 'PATCH'], ['updates', undefined, 'GET'],
       ['updates/check', undefined, 'GET'], ['updates/install', { version: '9.0.0' }, 'POST'],
     ]) assert.equal((await alice.request(path, body, method)).status, 403, path);
-    assert.equal((await admin.request('preferences')).data.fastMode, false);
-    for (const patch of [{ effort: 'xhigh', fastMode: 'yes' }, { effort: 'bogus', fastMode: true },
-      { effort: 'ultra', fastMode: true, readOnly: null }]) {
-      assert.equal((await admin.request('preferences', patch, 'PATCH')).status, 400);
+    for (const client of [admin, alice, bob]) {
+      const initial = (await client.request('preferences')).data;
+      assert.equal(initial.effort, 'medium');
+      assert.equal(initial.fastMode, false);
+      for (const patch of [{ effort: 'xhigh', fastMode: 'yes' }, { effort: 'bogus', fastMode: true },
+        { effort: 'ultra', fastMode: true, readOnly: null }, { effort: 'high', model: 'other' }]) {
+        assert.equal((await client.request('preferences', patch, 'PATCH')).status, 400);
+        const unchanged = (await client.request('preferences')).data;
+        assert.equal(unchanged.effort, initial.effort);
+        assert.equal(unchanged.fastMode, initial.fastMode);
+      }
     }
-    assert.equal((await admin.request('preferences', { effort: 'xhigh' }, 'PATCH')).data.fastMode, false);
-    assert.equal((await admin.request('preferences', { fastMode: true }, 'PATCH')).data.effort, 'xhigh');
-    assert.equal((await admin.request('preferences', { effort: 'high' }, 'PATCH')).data.fastMode, true);
-    assert.equal((await bob.request('preferences')).data.effort, 'high');
-    assert.equal((await bob.request('preferences')).data.fastMode, true);
-    for (const override of [{ model: 'other' }, { apiKey: 'injected' }, { effort: 'low' }, { fastMode: false }, { baseUrl: 'https://elsewhere.test/v1' }]) {
+    assert.equal((await admin.request('preferences', { effort: 'high', fastMode: true }, 'PATCH')).status, 200);
+    assert.equal((await bob.request('preferences')).data.effort, 'medium');
+    assert.equal((await bob.request('preferences', { effort: 'low' }, 'PATCH')).status, 200);
+    for (const effort of ['low','medium','high','xhigh','ultra']) {
+      const result = await alice.request('preferences', { effort, fastMode: true }, 'PATCH');
+      assert.equal(result.status, 200);
+      assert.equal(result.data.effort, effort);
+      assert.equal(result.data.fastMode, true);
+      assert.equal((await bob.request('preferences')).data.effort, 'low');
+      assert.equal((await bob.request('preferences')).data.fastMode, false);
+      assert.equal((await admin.request('preferences')).data.effort, 'high');
+    }
+    await alice.request('preferences', { effort: 'high' }, 'PATCH');
+    for (const override of [{ model: 'other' }, { apiKey: 'injected' }, { providerId: randomUUID() },
+      { baseUrl: 'https://elsewhere.test/v1' }, { protocol: 'chat' }]) {
       assert.equal((await alice.request('send', { requestId: randomUUID(), prompt: 'hi', ...override })).status, 403);
     }
+    for (const invalid of [{ effort: 'bogus' }, { fastMode: 1 }, { mode: 'bogus' }]) {
+      assert.equal((await alice.request('send', { requestId: randomUUID(), prompt: 'hi', ...invalid })).status, 400);
+    }
+  });
+  await t.test('members choose effort and modes for each turn with the managed model', async () => {
+    for (const [index, mode] of ['default','plan','goal','team'].entries()) {
+      const effort = ['low','medium','xhigh','ultra'][index], fastMode = index % 2 === 0;
+      const response = await alice.request('send', { requestId: randomUUID(), prompt: 'test task mode', mode, effort, fastMode });
+      assert.equal(response.status, 200);
+      const transcript = await done(alice, response.data.id);
+      const reply = transcript.messages.at(-1);
+      assert.equal(reply.mode, mode);
+      assert.equal(reply.model, 'managed-model');
+      assert.deepEqual(reply.details.policy, { effort, fastMode });
+      const record = JSON.parse(readFileSync(join(site.home, 'users', aliceId, '.codex', 'last-turn.json')));
+      assert.equal(record.effort, effort);
+      assert.equal(record.model, 'managed-model');
+      assert.equal(record.serviceTier, fastMode ? 'priority' : null);
+      assert.equal(record.sandboxPolicy.type, mode === 'plan' ? 'readOnly' : 'workspaceWrite');
+    }
+    // Per-turn overrides do not replace the account's saved defaults.
+    assert.equal((await alice.request('preferences')).data.effort, 'high');
+    assert.equal((await alice.request('preferences')).data.fastMode, true);
+    // Keep the account-isolation assertions below scoped to their own chat.
+    for (const chat of (await alice.request('chats')).data.chats) await alice.request('chats/' + chat.id, {}, 'DELETE');
   });
   await t.test('chat history, IDs, search, images, workspace files and CLI context are private', async () => {
     const sent = await alice.request('send', { requestId: randomUUID(), prompt: 'alice-private-message',
@@ -212,6 +253,10 @@ test('fresh server setup, shared model policy and member isolation', async t => 
   await t.test('sessions persist across restart and account password changes revoke only their sessions', async () => {
     await site.restart();
     assert.equal((await alice.request('me')).data.authenticated, true);
+    assert.equal((await alice.request('preferences')).data.effort, 'high');
+    assert.equal((await alice.request('preferences')).data.fastMode, true);
+    assert.equal((await bob.request('preferences')).data.effort, 'low');
+    assert.equal((await bob.request('preferences')).data.fastMode, false);
     assert.equal((await alice.request('dot')).data.settings.memory, 'alice-private-memory');
     assert.equal((await alice.request('chats')).data.chats[0].id, chatId);
     const otherAlice = site.client();
@@ -338,7 +383,9 @@ test('a restricted container serves isolated text conversations without spawning
   assert.equal((await admin.request('chats/' + first.id)).status, 404);
   const separate = await send(alice, 'separate-chat');
   assert.doesNotMatch(separate.chat.messages.at(-1).text, /alice-private/);
-  await admin.request('preferences', { effort: 'ultra', fastMode: true }, 'PATCH');
+  assert.equal((await alice.request('preferences', { effort: 'ultra', fastMode: true }, 'PATCH')).status, 200);
+  assert.equal((await bob.request('preferences')).data.effort, 'medium');
+  assert.equal((await admin.request('preferences')).data.fastMode, false);
   const task = await send(alice, 'offline-persistent-task', { mode: 'persistent', files: [{ name: 'note.txt', text: 'sample' }] });
   assert.equal(task.chat.messages.length, 2);
   const reply = task.chat.messages.at(-1);
@@ -386,4 +433,28 @@ test('a restricted container serves isolated text conversations without spawning
   assert.equal(after.prepare('SELECT threadId FROM chats WHERE id = ?').get(first.id).threadId, null);
   after.close();
   assert.equal((await bob.request('chats/' + first.id)).status, 404);
+});
+
+test('v0.5.0 shared task settings seed each account once and remain independent after restart', async t => {
+  const site = await fixture(t, { legacy: true, legacyPolicy: { effort: 'xhigh', fastMode: true } });
+  const admin = site.client(), member = site.client();
+  assert.equal((await admin.request('login', { username: 'admin', password })).status, 200);
+  site.provision();
+  assert.equal((await member.request('register', { username: 'member', password })).status, 201);
+  for (const client of [admin, member]) {
+    assert.equal((await client.request('preferences')).data.effort, 'xhigh');
+    assert.equal((await client.request('preferences')).data.fastMode, true);
+  }
+  await admin.request('preferences', { effort: 'low', fastMode: false }, 'PATCH');
+  await member.request('preferences', { effort: 'ultra' }, 'PATCH');
+  const db = new DatabaseSync(join(site.home, 'state', 'panel.sqlite'));
+  assert.deepEqual(JSON.parse(db.prepare("SELECT value FROM preferences WHERE name='model-policy'").get().value),
+    { effort: 'xhigh', fastMode: true });
+  db.close();
+  await site.restart();
+  assert.equal((await admin.request('preferences')).data.effort, 'low');
+  assert.equal((await admin.request('preferences')).data.fastMode, false);
+  assert.equal((await member.request('preferences')).data.effort, 'ultra');
+  assert.equal((await member.request('preferences')).data.fastMode, true);
+  assert.equal((await member.request('providers')).data.providers[0].model, 'managed-model');
 });

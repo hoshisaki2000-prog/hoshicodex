@@ -14,7 +14,7 @@ export const efforts = ['low', 'medium', 'high', 'xhigh', 'ultra'];
 
 // Each account owns this closure, its SQLite connection, jobs, Dot and CLI home.
 export function createWorkspace({ home, providers, ApiError, authenticated, updates, origin,
-  runTask, execution, modelPolicy, isAdmin, runtime }) {
+  runTask, execution, initialPolicy = {}, isAdmin, runtime }) {
   const state = join(home, 'state');
   const workspace = join(home, 'workspace');
   const uploads = join(state, 'images');
@@ -80,12 +80,25 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   let active = true;
 
   const publicPreferences = values => ({ ...values, workspace, execution, runtime: runtime?.(), modelManaged: !isAdmin });
-  const defaults = { readOnly: false, instructions: '' };
+  const defaults = { readOnly: false, instructions: '', effort: 'medium', fastMode: false };
   const readValue = name => db.prepare('SELECT value FROM preferences WHERE name=?').get(name)?.value;
   const saveValue = (name, value) => db.prepare('INSERT OR REPLACE INTO preferences VALUES (?,?)').run(name,value);
   const dot = createDot({ home, db, providers, ApiError, uuid, readValue, saveValue, authenticated,
     updating: updates.locked, enabled: () => active && !closing });
-  const preferences = () => ({ ...defaults, ...JSON.parse(readValue('preferences') || '{}'), ...modelPolicy() });
+  // v0.5.0 stored effort/fast mode globally. Snapshot that legacy choice into
+  // each account once, preserving any existing personal settings. Patches never
+  // write the shared model policy or another account's preferences.
+  const storedPreferences = JSON.parse(readValue('preferences') || '{}');
+  const initialPreferences = { ...defaults, ...storedPreferences,
+    effort: efforts.includes(storedPreferences.effort) ? storedPreferences.effort
+      : efforts.includes(initialPolicy.effort) ? initialPolicy.effort : defaults.effort,
+    fastMode: typeof storedPreferences.fastMode === 'boolean' ? storedPreferences.fastMode
+      : typeof initialPolicy.fastMode === 'boolean' ? initialPolicy.fastMode : defaults.fastMode,
+  };
+  if (storedPreferences.effort !== initialPreferences.effort || storedPreferences.fastMode !== initialPreferences.fastMode) {
+    saveValue('preferences', JSON.stringify(initialPreferences));
+  }
+  const preferences = () => ({ ...defaults, ...JSON.parse(readValue('preferences') || '{}') });
 
   function patchPreferences(patch) {
     const updated = preferences();
@@ -95,9 +108,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       }
       updated[field] = value;
     }
+    if (!efforts.includes(updated.effort)) throw new ApiError(400, '请选择推理强度。');
     if (updated.instructions.length > 4000) throw new ApiError(400, '自定义指令限 4000 字。');
-    const { readOnly, instructions } = updated;
-    saveValue('preferences', JSON.stringify({ readOnly, instructions }));
+    const { readOnly, instructions, effort, fastMode } = updated;
+    saveValue('preferences', JSON.stringify({ readOnly, instructions, effort, fastMode }));
     return updated;
   }
 
@@ -384,14 +398,14 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       throw new ApiError(403, 'API 和模型由管理员统一配置。');
     }
     if (Object.entries({ providerId: provider.id, model: provider.model,
-      baseUrl: provider.baseUrl, protocol: provider.protocol, effort: options.effort, fastMode: options.fastMode })
+      baseUrl: provider.baseUrl, protocol: provider.protocol })
       .some(([field, value]) => body[field] !== undefined && body[field] !== value)) {
-      throw new ApiError(isAdmin ? 409 : 403, '模型、推理强度或快速模式已更新，请刷新后重试。');
+      throw new ApiError(isAdmin ? 409 : 403, '管理员配置的模型已更新，请刷新后重试。');
     }
     if (body.readOnly !== undefined && body.readOnly !== options.readOnly) {
       throw new ApiError(409, '工作区权限已更改，请确认后重新发送。');
     }
-    options.mode = mode;
+    Object.assign(options, { effort, fastMode, mode });
     if (mode === 'plan') options.readOnly = true;
     if (runtime?.().mode === 'text-only') {
       if (Array.isArray(images) && images.length) throw new ApiError(400, '纯对话兼容模式暂不支持图片，请发送文字或文本附件。');
@@ -400,7 +414,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     const turn = { requestId, prompt, images: decodeImages(images), files: textFiles(files), options };
     if (!prompt.trim() && !turn.images.length && !turn.files.length) throw new ApiError(400, '请输入消息或添加附件。');
     if (job) {
-      // Resolve managed settings when the queued message actually starts.
+      // Preserve the submitted task settings; resolve the managed model when the turn starts.
       if (followUp === 'interrupt') {
         job.queue.unshift(turn);
         job.interrupted = true;
@@ -412,8 +426,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   }
 
   function startTurn(chat, { requestId, prompt, files, images, options }, queue) {
-    const policy = modelPolicy();
-    Object.assign(options, policy);
+    const policy = { effort: options.effort, fastMode: options.fastMode };
     options.readOnly ||= preferences().readOnly;
     options.provider = providers.current({ ...policy, onPolicyNotice: text => job.onEvent({ type: 'notice', text }) });
     const id = chat?.id || randomUUID();

@@ -1,0 +1,171 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { ApiError } from '../http.mjs';
+import { createWorkspace } from '../workspace.mjs';
+
+function fixture(t) {
+  const base = mkdtempSync(join(tmpdir(), 'hoshicodex-member-policy-'));
+  const accounts = new Set();
+  const calls = [];
+  const waiters = [];
+  let model = 'administrator-model-one';
+  const providers = {
+    configured: () => false, // Keep the independent Dot scheduler offline.
+    current(policy) {
+      const selected = model;
+      return { id: 'managed-provider', name: 'Shared provider', model: selected,
+        baseUrl: 'https://provider.example/v1', protocol: 'responses', policy,
+        isCurrent: () => model === selected };
+    },
+  };
+  async function runTask(turn) {
+    const pending = Promise.withResolvers();
+    const abort = () => pending.reject(new DOMException('stopped', 'AbortError'));
+    turn.signal.addEventListener('abort', abort, { once: true });
+    const call = { turn, complete: () => pending.resolve() };
+    calls.push(call);
+    for (const notify of waiters.splice(0)) notify();
+    try {
+      await pending.promise;
+      turn.onEvent({ type: 'delta', text: 'reply for ' + turn.prompt });
+    } finally { turn.signal.removeEventListener('abort', abort); }
+  }
+  function open(name, { initialPolicy = {}, saved, admin = false } = {}) {
+    const home = join(base, name);
+    if (saved) {
+      mkdirSync(join(home, 'state'), { recursive: true });
+      const db = new DatabaseSync(join(home, 'state', 'panel.sqlite'));
+      db.exec('CREATE TABLE IF NOT EXISTS preferences(name TEXT PRIMARY KEY,value TEXT NOT NULL)');
+      db.prepare('INSERT OR REPLACE INTO preferences VALUES (?,?)').run('preferences', JSON.stringify(saved));
+      db.close();
+    }
+    const space = createWorkspace({ home, providers, ApiError, authenticated: () => true,
+      updates: { locked: () => false }, origin: 'https://panel.example', runTask,
+      initialPolicy, isAdmin: admin, runtime: () => ({ available: true, mode: 'standard' }),
+    });
+    accounts.add(space);
+    return {
+      space,
+      async request(path, body, method = body === undefined ? 'GET' : 'POST') {
+        const response = { statusCode: 0, data: undefined,
+          writeHead(status) { this.statusCode = status; },
+          end(data) { this.data = JSON.parse(data); },
+        };
+        await space.handle({ url: '/api/' + path }, response, { path: '/api/' + path, method, key: 'account-session', body });
+        return response.data;
+      },
+      async close() { accounts.delete(space); await space.close(); },
+    };
+  }
+  t.after(async () => {
+    await Promise.all([...accounts].map(space => space.close()));
+    rmSync(base, { recursive: true, force: true });
+  });
+  return { open, calls, setModel(value) { model = value; },
+    async call(index) {
+      while (!calls[index]) await new Promise(resolve => waiters.push(resolve));
+      return calls[index];
+    },
+  };
+}
+
+const send = (account, prompt, extra = {}) => account.request('send', { requestId: randomUUID(), prompt, ...extra });
+const patch = (account, body) => account.request('preferences', body, 'PATCH');
+const policy = value => ({ effort: value.effort, fastMode: value.fastMode });
+
+test('legacy policy seeds an account once and members independently persist effort and speed', { timeout: 3000 }, async t => {
+  const f = fixture(t);
+  const legacy = { effort: 'xhigh', fastMode: true };
+  const alice = f.open('alice', { initialPolicy: legacy });
+  const bob = f.open('bob', { initialPolicy: legacy });
+  const admin = f.open('admin', { initialPolicy: legacy, admin: true });
+  assert.deepEqual(policy(await alice.request('preferences')), legacy);
+  const updated = await patch(alice, { effort: 'ultra', fastMode: false, instructions: 'alice only' });
+  assert.deepEqual(policy(updated), { effort: 'ultra', fastMode: false });
+  assert.equal(updated.modelManaged, true);
+  await patch(admin, { effort: 'low', fastMode: false });
+  assert.deepEqual(policy(await bob.request('preferences')), legacy);
+  assert.deepEqual(policy(await alice.request('preferences')), { effort: 'ultra', fastMode: false });
+  assert.equal((await bob.request('preferences')).instructions, '');
+  await alice.close();
+  const reopened = f.open('alice', { initialPolicy: { effort: 'high', fastMode: true } });
+  assert.deepEqual(policy(await reopened.request('preferences')), { effort: 'ultra', fastMode: false });
+  assert.equal((await reopened.request('preferences')).instructions, 'alice only');
+});
+
+test('valid personal settings survive migration while an unconfigured account gets defaults', { timeout: 3000 }, async t => {
+  const f = fixture(t);
+  const alice = f.open('alice', { initialPolicy: { effort: 'ultra', fastMode: true },
+    saved: { effort: 'low', fastMode: false, readOnly: true, instructions: 'saved instruction' } });
+  assert.deepEqual(policy(await alice.request('preferences')), { effort: 'low', fastMode: false });
+  assert.equal((await alice.request('preferences')).readOnly, true);
+  const fresh = f.open('fresh');
+  assert.deepEqual(policy(await fresh.request('preferences')), { effort: 'medium', fastMode: false });
+});
+
+test('queued turns retain their effort and mode while resolving the latest administrator model', { timeout: 3000 }, async t => {
+  const f = fixture(t);
+  const alice = f.open('alice');
+  await patch(alice, { effort: 'high', fastMode: true });
+  const first = await send(alice, 'first', { mode: 'goal' });
+  const started = await f.call(0);
+  assert.equal(started.turn.effort, 'high');
+  assert.equal(started.turn.fastMode, true);
+  assert.equal(started.turn.mode, 'goal');
+  assert.equal(started.turn.provider.model, 'administrator-model-one');
+  const queued = await send(alice, 'queued', { chatId: first.id, followUp: 'queue', effort: 'ultra', fastMode: false, mode: 'team' });
+  assert.equal(queued.queued, true);
+  await patch(alice, { effort: 'low', fastMode: true });
+  f.setModel('administrator-model-two');
+  started.complete();
+  const next = await f.call(1);
+  assert.equal(next.turn.effort, 'ultra');
+  assert.equal(next.turn.fastMode, false);
+  assert.equal(next.turn.mode, 'team');
+  assert.equal(next.turn.provider.model, 'administrator-model-two');
+  assert.deepEqual(policy(next.turn.provider.policy), { effort: 'ultra', fastMode: false });
+  next.complete();
+  await new Promise(setImmediate);
+  await alice.close();
+  const reopened = f.open('alice');
+  const history = await reopened.request('chats/' + first.id);
+  const replies = history.messages.filter(message => message.role === 'assistant');
+  assert.equal(replies.length, 2);
+  assert.ok(replies.every(reply => reply.status === 'done'));
+  assert.equal(replies[0].model, 'administrator-model-one');
+  assert.equal(replies[1].model, 'administrator-model-two');
+  assert.deepEqual(replies[1].details.policy, { effort: 'ultra', fastMode: false });
+  assert.deepEqual(policy(await reopened.request('preferences')), { effort: 'low', fastMode: true });
+});
+
+test('members can override effort per turn but cannot inject models or invalid preferences', { timeout: 3000 }, async t => {
+  const f = fixture(t);
+  const alice = f.open('alice');
+  for (const invalid of [{ effort: 'invalid' }, { fastMode: 'yes' }, { model: 'injected' },
+    { effort: 'high', fastMode: true, instructions: null }]) {
+    await assert.rejects(patch(alice, invalid), error => error.status === 400);
+  }
+  assert.deepEqual(policy(await alice.request('preferences')), { effort: 'medium', fastMode: false });
+  for (const override of [{ model: 'injected' }, { providerId: 'other' }, { apiKey: 'not-allowed' },
+    { baseUrl: 'https://elsewhere.example/v1' }, { protocol: 'chat' }]) {
+    await assert.rejects(send(alice, 'blocked', override), error => error.status === 403);
+  }
+  for (const override of [{ effort: 'invalid' }, { fastMode: 'yes' }, { mode: 'unknown' }]) {
+    await assert.rejects(send(alice, 'invalid', override), error => error.status === 400);
+  }
+  await send(alice, 'allowed', { effort: 'xhigh', fastMode: true, mode: 'plan' });
+  const call = await f.call(0);
+  assert.equal(call.turn.effort, 'xhigh');
+  assert.equal(call.turn.fastMode, true);
+  assert.equal(call.turn.mode, 'plan');
+  assert.equal(call.turn.readOnly, true);
+  assert.equal(call.turn.provider.model, 'administrator-model-one');
+  assert.deepEqual(policy(await alice.request('preferences')), { effort: 'medium', fastMode: false });
+  call.complete();
+  await new Promise(setImmediate);
+});

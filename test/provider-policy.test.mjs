@@ -69,7 +69,7 @@ async function fixture(t, protocol, reject = () => null) {
 
 for (const protocol of ['responses','chat']) {
   const effortOf = body => protocol === 'chat' ? body.reasoning_effort : body.reasoning?.effort;
-  test(protocol + ' applies administrator settings to CLI and text turns, without affecting Dot', async t => {
+  test(protocol + ' applies task settings to CLI and text turns, without affecting Dot', async t => {
     const { providers, requests, send } = await fixture(t, protocol);
     for (const textOnly of [false, true]) {
       const fast = providers.current({ effort:'ultra', fastMode:true });

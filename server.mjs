@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createAccounts, digest } from './accounts.mjs';
 import { ApiError, json, readJson } from './http.mjs';
 import { createProviders } from './providers.mjs';
-import { createWorkspace, efforts } from './workspace.mjs';
+import { createWorkspace } from './workspace.mjs';
 import { runTurn } from './codex-bridge.mjs';
 import { createUpdates, version } from './updates.mjs';
 import { sandboxStatus } from './codex-sandbox.mjs';
@@ -48,7 +48,8 @@ const updates = createUpdates(ApiError, () => providers.testing || [...workspace
 // Custom host runners may grant broader filesystem permissions. Use the bundled
 // runner for members so a site-specific administrator integration cannot bypass isolation.
 const runner = process.env.PANEL_RUNNER_MODULE ? await import(process.env.PANEL_RUNNER_MODULE) : null;
-function modelPolicy() {
+// Seed upgraded accounts from the old shared setting once; future choices are personal.
+function initialTaskPolicy() {
   const stored = db.prepare("SELECT value FROM preferences WHERE name='model-policy'").get()?.value;
   const { effort = 'medium', fastMode = false } = JSON.parse(stored || '{}');
   return { effort, fastMode };
@@ -59,7 +60,7 @@ function spaceFor(user) {
     const admin = user.role === 'admin';
     space = createWorkspace({ home: join(dataHome, user.home), providers, ApiError, origin,
       authenticated: key => accounts.authenticate(key)?.id === user.id,
-      updates, modelPolicy, isAdmin: admin,
+      updates, initialPolicy: initialTaskPolicy(), isAdmin: admin,
       runTask: admin && runner?.runTurn && sandboxStatus().available ? runner.runTurn : runTurn,
       execution: admin ? runner?.execution : undefined,
       runtime: sandboxStatus,
@@ -152,23 +153,6 @@ async function handle(req, res) {
       return json(res, { providers: [{ id, name, model }], activeId: id, managed: true });
     }
     return json(res, await providers.handle(method, path, body));
-  }
-  if (path === '/api/preferences' && method === 'PATCH' &&
-      (Object.hasOwn(body, 'effort') || Object.hasOwn(body, 'fastMode'))) {
-    accounts.requireAdmin(user);
-    const policy = modelPolicy();
-    const { effort = policy.effort, fastMode = policy.fastMode } = body;
-    if (!efforts.includes(effort)) throw new ApiError(400, '请选择推理强度。');
-    if (typeof fastMode !== 'boolean') throw new ApiError(400, '快速模式设置无效。');
-    // Validate the remaining fields before changing global policy.
-    if (Object.keys(body).some(field => !['effort', 'fastMode', 'readOnly', 'instructions'].includes(field)) ||
-        (body.readOnly !== undefined && typeof body.readOnly !== 'boolean') ||
-        (body.instructions !== undefined && (typeof body.instructions !== 'string' || body.instructions.length > 4000))) {
-      throw new ApiError(400, '无效的设置。');
-    }
-    db.prepare("INSERT OR REPLACE INTO preferences VALUES ('model-policy',?)").run(JSON.stringify({ effort, fastMode }));
-    delete body.effort;
-    delete body.fastMode;
   }
   return spaceFor(user).handle(req, res, { path, method, key, body });
 }
