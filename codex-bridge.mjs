@@ -8,6 +8,7 @@ import { version } from './updates.mjs';
 import { codexCommand, sandboxStatus } from './codex-sandbox.mjs';
 import { runTextTurn } from './text-runner.mjs';
 import { compactAt, compactAfterCalls } from './context-policy.mjs';
+import { agentThreads } from './agent-policy.mjs';
 
 const clientInfo = { name: 'hoshicodex', title: 'HoshiCodex', version };
 class ReconnectTimeoutError extends Error {}
@@ -186,7 +187,7 @@ async function executeTurn({
   cwd, threadId, prompt = '', images = [], model, effort, fastMode, onEvent, signal, relay,
   readOnly = false, ephemeral = false, codexHome, mode, messages = [], home = process.env.HOME,
   rootAccess, legacyHostSocket, contextUsage, autoCompact = 'adaptive', compactFirst = false, setProgressRequest,
-  sessionLimit, contextCalls,
+  sessionLimit, contextCalls, maxThreads,
 }) {
   const planning = mode === 'plan';
   const manageContext = Boolean(threadId) && !ephemeral && validContextUsage(contextUsage);
@@ -228,7 +229,7 @@ async function executeTurn({
   // credentials enter the CLI's command line, environment, session, or tool calls.
   const args = ['app-server', '--listen', 'stdio://',
     '-c', 'model_provider="panel"',
-    '-c', 'agents.max_threads=1', '-c', 'agents.max_depth=1',
+    '-c', 'agents.max_threads=' + agentThreads(maxThreads), '-c', 'agents.max_depth=1',
     '-c', 'model_providers.panel={name="Codex Web",wire_api="responses",base_url="' +
       relay.url + '",env_key="CODEX_PANEL_SESSION",request_max_retries=1,stream_max_retries=1}',
   ];
@@ -513,6 +514,10 @@ async function executeTurn({
           sandbox,
           modelProvider: 'panel',
           config: {
+            // Apply to resumed threads and older installed administrator workers
+            // as well as the process defaults above.
+            'agents.max_threads': agentThreads(maxThreads),
+            'agents.max_depth': 1,
             ...(manageContext ? { model_auto_compact_token_limit: compactAt(contextUsage, autoCompact),
               model_auto_compact_token_limit_scope: 'total' } : {}),
             sandbox_workspace_write: {

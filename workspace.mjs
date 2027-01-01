@@ -440,6 +440,9 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   }
 
   function send(body, key) {
+    if (['maxThreads', 'max_threads', 'agents', 'agentPolicy'].some(field => Object.hasOwn(body, field))) {
+      throw new ApiError(403, '子代理数量由管理员统一配置。');
+    }
     if (['root', 'admin', 'isAdmin', 'role', 'uid', 'userId', 'execution', 'adminRoot', 'rootAccess',
       'sessionKey', 'adminAuth', 'adminSocket', 'socketPath'].some(field => Object.hasOwn(body, field))) {
       throw new ApiError(403, '执行权限由服务器验证的账号角色决定。');

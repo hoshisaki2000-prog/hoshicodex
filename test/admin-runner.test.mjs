@@ -88,12 +88,14 @@ test('administrator uses authenticated socket and full host execution policy', {
   assert.equal(adminRuntime().mode, 'admin-root');
   assert.equal(adminExecution().label, '服务器 Root');
   const events = [];
-  await runAdminTurn({ ...f.turn, onEvent: event => events.push(event) });
+  await runAdminTurn({ ...f.turn, maxThreads: 20, onEvent: event => events.push(event) });
   assert.equal(f.sessions.length, 1);
   assert.deepEqual(f.sessions[0], { v: 1, session: 'a'.repeat(64), relayUrl: 'http://127.0.0.1:12345/v1', relayToken: 'b'.repeat(64) });
   const thread = f.requests.find(value => value.method === 'thread/start');
   const turn = f.requests.find(value => value.method === 'turn/start');
   assert.equal(thread.params.sandbox, 'danger-full-access');
+  assert.equal(thread.params.config['agents.max_threads'], 20);
+  assert.equal(thread.params.config['agents.max_depth'], 1);
   assert.deepEqual(turn.params.sandboxPolicy, { type: 'dangerFullAccess' });
   assert.equal(turn.params.model, 'admin-selected-model');
   assert.equal(turn.params.effort, 'ultra');

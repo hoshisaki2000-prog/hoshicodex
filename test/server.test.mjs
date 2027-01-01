@@ -118,6 +118,54 @@ async function done(client, id) {
   throw new Error('Offline turn did not finish.');
 }
 
+test('only administrators manage the persisted child-agent limit used by every new CLI process', async t => {
+  const site = await fixture(t);
+  const admin = site.client(), member = site.client();
+  assert.equal((await admin.request('admin/agents')).status, 401);
+  const owner = await admin.request('setup', { username: 'owner', password,
+    setupToken: readFileSync(join(site.conf, 'setup-token'), 'utf8') });
+  site.provision();
+  const registration = await member.request('register', { username: 'member', password });
+  const adminId = owner.data.user.id, memberId = registration.data.user.id;
+  assert.deepEqual((await admin.request('admin/agents')).data, { maxThreads: 4 });
+  assert.equal((await member.request('admin/agents')).status, 403);
+  for (const maxThreads of [1, 20, 21]) {
+    assert.equal((await member.request('admin/agents', { maxThreads }, 'PATCH')).status, 403);
+  }
+  for (const body of [{}, { maxThreads: 0 }, { maxThreads: 21 }, { maxThreads: -1 },
+    { maxThreads: 1.5 }, { maxThreads: '4' }, { maxThreads: true }, { maxThreads: null },
+    { maxThreads: 4, registrationOpen: false }]) {
+    assert.equal((await admin.request('admin/agents', body, 'PATCH')).status, 400);
+    assert.equal((await admin.request('admin/agents')).data.maxThreads, 4);
+  }
+  for (const override of [{ maxThreads: 20 }, { max_threads: 20 },
+    { agents: { max_threads: 20 } }, { agentPolicy: { maxThreads: 20 } }]) {
+    assert.equal((await member.request('send', { requestId: randomUUID(), prompt: 'override', ...override })).status, 403);
+    assert.equal((await member.request('preferences', override, 'PATCH')).status, 400);
+  }
+  const readTurn = userId => JSON.parse(readFileSync(join(site.home, 'users', userId, '.codex', 'last-turn.json')));
+  const original = await member.request('send', { requestId: randomUUID(), prompt: 'default limit' });
+  await done(member, original.data.id);
+  assert.equal(readTurn(memberId).maxThreads, 4);
+  for (const maxThreads of [1, 20]) {
+    assert.deepEqual((await admin.request('admin/agents', { maxThreads }, 'PATCH')).data, { maxThreads });
+    // An existing chat resumes with the current policy, rather than its old limit.
+    const resumed = await member.request('send', { requestId: randomUUID(), chatId: original.data.id, prompt: 'resume' });
+    await done(member, resumed.data.id);
+    assert.equal(readTurn(memberId).maxThreads, maxThreads);
+    assert.equal(readTurn(memberId).configuredMaxThreads, maxThreads);
+    const own = await admin.request('send', { requestId: randomUUID(), prompt: 'administrator limit' });
+    await done(admin, own.data.id);
+    assert.equal(readTurn(adminId).maxThreads, maxThreads);
+    assert.equal(readTurn(adminId).configuredMaxThreads, maxThreads);
+  }
+  await site.restart();
+  assert.deepEqual((await admin.request('admin/agents')).data, { maxThreads: 20 });
+  const afterRestart = await member.request('send', { requestId: randomUUID(), chatId: original.data.id, prompt: 'persisted limit' });
+  await done(member, afterRestart.data.id);
+  assert.equal(readTurn(memberId).maxThreads, 20);
+});
+
 test('fresh server setup, shared model policy and member isolation', async t => {
   const site = await fixture(t);
   const admin = site.client(), alice = site.client(), bob = site.client();
