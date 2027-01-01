@@ -71,7 +71,12 @@ async function resolveTarget(baseUrl) {
   return { url, host, address: records[0].address };
 }
 
-function upstreamError(status) {
+export function upstreamError(status, detail) {
+  if ((status === 400 || status === 422) && detail?.error?.code === 'session_turn_limit_exceeded') {
+    const error = new ProviderError('当前会话已达到提供商的回复次数上限，请压缩上下文后继续，或新建对话。');
+    error.sessionTurnLimitExceeded = true;
+    return error;
+  }
   if (status >= 300 && status < 400) return new ProviderError('接口返回跳转，请填写最终地址。');
   if (status === 401) return new ProviderError('认证失败，请检查密钥。');
   if (status === 403) return new ProviderError('提供商拒绝访问，请检查模型和接口权限。');
@@ -103,14 +108,17 @@ function requestProvider(target, key, path, body, signal, headers = {}) {
     }, async response => {
       clearTimeout(connectTimer);
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        const error = upstreamError(response.statusCode);
-        if ([400,422].includes(response.statusCode) && body?.reasoning_effort) {
+        let detail;
+        if ([400,422].includes(response.statusCode)) {
           try {
-            const detail = await parseBody(response, 65536);
-            const message = detail?.error?.message || '';
-            error.effortUnsupported = detail?.error?.param === 'reasoning_effort' ||
-              /reasoning_effort/i.test(message);
+            detail = await parseBody(response, 65536);
           } catch { /* Treat unrecognized errors as terminal. */ }
+        }
+        const error = upstreamError(response.statusCode, detail);
+        if ([400,422].includes(response.statusCode) && body?.reasoning_effort) {
+          const message = detail?.error?.message;
+          error.effortUnsupported = detail?.error?.param === 'reasoning_effort' ||
+            (typeof message === 'string' && /reasoning_effort/i.test(message));
         }
         response.destroy();
         reject(error);
