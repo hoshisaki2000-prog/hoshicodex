@@ -7,6 +7,7 @@ for (const [scenario, name] of [
   ['protocol', 'root broker rejects malformed control messages and untrusted peers'],
   ['authorization', 'root broker requires an active administrator session and an exact account home'],
   ['transport', 'root broker preserves pipelined RPC, fixed environment, file permissions and graceful EOF'],
+  ['agent_policy', 'root broker uses the managed child-agent cap without interrupting active processes'],
   ['trust', 'root broker rejects writable CLI installations and account symlink paths'],
   ['revocation', 'root broker revokes a running task when its administrator session ends'],
   ['cleanup', 'root broker cleans ordinary tool descendants after disconnect'],

@@ -10,6 +10,7 @@ import { runTurn } from './codex-bridge.mjs';
 import { createUpdates, version } from './updates.mjs';
 import { sandboxStatus } from './codex-sandbox.mjs';
 import { adminExecution, adminRuntime, runAdminTurn } from './admin-runner.mjs';
+import { createAgentPolicy } from './agent-policy.mjs';
 
 process.umask(0o077);
 function panelOrigin(value) {
@@ -43,6 +44,7 @@ const accounts = createAccounts({ db, configured: providers.configured,
   setupToken: credential('PANEL_SETUP_TOKEN_FILE', 'setup-token'),
   legacyHash: credential('PANEL_HASH_FILE', 'password-hash'),
 });
+const agentPolicy = createAgentPolicy(db, ApiError);
 const workspaces = new Map();
 let closing = false;
 const updates = createUpdates(ApiError, () => providers.testing || [...workspaces.values()].some(space => space.busy));
@@ -62,11 +64,15 @@ function spaceFor(user) {
     space = createWorkspace({ home: join(dataHome, user.home), providers, ApiError, origin,
       authenticated: key => accounts.authenticate(key)?.id === user.id,
       updates, initialPolicy: initialTaskPolicy(), isAdmin: admin,
-      runTask: admin ? async ({ sessionKey, ...turn }) => {
+      runTask: async ({ sessionKey, ...turn }) => {
+        // Read for each new CLI process, including queued and persistent turns.
+        // Request bodies and personal preferences never select this value.
+        const managedTurn = { ...turn, maxThreads: agentPolicy.current().maxThreads };
+        if (!admin) return runTurn(managedTurn);
         const current = accounts.authenticate(sessionKey);
         if (current?.id !== user.id || current.role !== 'admin') throw new Error('管理员登录状态已失效，请重新登录。');
-        return runner?.runTurn ? runner.runTurn(turn) : runAdminTurn({ ...turn, sessionKey });
-      } : runTurn,
+        return runner?.runTurn ? runner.runTurn(managedTurn) : runAdminTurn({ ...managedTurn, sessionKey });
+      },
       execution: admin ? () => runner?.execution || adminExecution() : undefined,
       runtime: admin ? runner?.runtime || (runner?.runTurn
         ? () => ({ available: true, mode: 'custom', message: '服务器自定义管理员执行器。' }) : adminRuntime) : sandboxStatus,
@@ -130,6 +136,8 @@ async function handle(req, res) {
   }
   if (path === '/api/admin' || path.startsWith('/api/admin/')) {
     accounts.requireAdmin(user);
+    if (path === '/api/admin/agents' && method === 'GET') return json(res, agentPolicy.current());
+    if (path === '/api/admin/agents' && method === 'PATCH') return json(res, agentPolicy.update(body));
     if (path === '/api/admin/users' && method === 'GET') {
       return json(res, { users: accounts.users().map(accounts.publicUser), ...accounts.status() });
     }

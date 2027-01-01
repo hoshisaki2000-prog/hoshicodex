@@ -65,7 +65,8 @@ Path('graceful.txt').write_text('eof persisted')
         self.cli.chmod(0o644)
         with self.connect_db() as db:
             db.executescript('''CREATE TABLE users(id TEXT PRIMARY KEY,role TEXT,disabled INTEGER,home TEXT);
-              CREATE TABLE account_sessions(digest TEXT PRIMARY KEY,expires INTEGER,userId TEXT);''')
+              CREATE TABLE account_sessions(digest TEXT PRIMARY KEY,expires INTEGER,userId TEXT);
+              CREATE TABLE preferences(name TEXT PRIMARY KEY,value TEXT NOT NULL);''')
             db.execute('INSERT INTO users VALUES (?,?,?,?)', (ADMIN, 'admin', 0, 'users/' + ADMIN))
             db.execute('INSERT INTO users VALUES (?,?,?,?)', (MEMBER, 'member', 0, 'users/' + MEMBER))
             db.execute('INSERT INTO account_sessions VALUES (?,?,?)', (SESSION, int(time.time()*1000)+60000, ADMIN))
@@ -112,7 +113,7 @@ Path('graceful.txt').write_text('eof persisted')
 def protocol(f):
     for patch in [dict(v=True), dict(v=2), dict(session='c'*63), dict(relayToken='SECRET'),
                   dict(relayUrl='http://localhost:34567/v1'), dict(relayUrl='http://127.0.0.1:65536/v1'),
-                  dict(relayUrl='http://127.0.0.1:34567/v1?secret=1'), dict(command='/bin/sh')]:
+                  dict(relayUrl='http://127.0.0.1:34567/v1?secret=1'), dict(command='/bin/sh'), dict(maxThreads=20)]:
         f.denied(dict(f.request, **patch))
     f.denied(raw=b'{"v":1,"v":1}\n')
     f.denied(raw=b'x'*2048)
@@ -164,6 +165,44 @@ def transport(f):
         assert f.cwd.joinpath('graceful.txt').read_text() == 'eof persisted'
     finally:
         f.finish(client, stream)
+
+
+def agent_policy(f):
+    def save(value):
+        with f.connect_db() as db:
+            db.execute("INSERT OR REPLACE INTO preferences VALUES ('agent-policy',?)", (value,))
+
+    def check(value, expected):
+        save(value)
+        client, stream = f.open()
+        try:
+            assert json.loads(stream.readline()) == {'ok': True}
+            info = json.loads(stream.readline())
+            assert 'agents.max_threads=' + str(expected) in info['args'], info['args']
+            assert 'agents.max_depth=1' in info['args']
+            client.shutdown(socket.SHUT_WR)
+            assert stream.read() == b''
+        finally:
+            f.finish(client, stream)
+
+    # A saved change affects subsequent processes and leaves active work alive.
+    client, stream = f.open()
+    try:
+        assert json.loads(stream.readline()) == {'ok': True}
+        info = json.loads(stream.readline())
+        assert 'agents.max_threads=4' in info['args']
+        check('{"maxThreads":20}', 20)
+        client.sendall(b'still-running\n')
+        assert stream.readline() == b'still-running\n'
+        os.kill(info['pid'], 0)
+        client.shutdown(socket.SHUT_WR)
+        assert stream.read() == b''
+    finally:
+        f.finish(client, stream)
+    check('{"maxThreads":1}', 1)
+    for invalid in ['{"maxThreads":21}', '{"maxThreads":0}', '{"maxThreads":true}',
+                    '{"maxThreads":"20"}', '{', 'null', '[]']:
+        check(invalid, 4)
 
 
 def trust(f):

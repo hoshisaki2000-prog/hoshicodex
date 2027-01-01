@@ -114,10 +114,15 @@ for (const [label, options, policy] of [
 ]) {
   test('the trusted legacy host transport preserves ' + label + ' policy and its launch protocol', async t => {
     const f = await fixture(t);
-    await f.run({ effort: 'ultra', fastMode: true, ...options });
+    await f.run({ effort: 'ultra', fastMode: true, maxThreads: 20, ...options });
     assert.equal(f.transports[0].command, '/usr/bin/socat');
     assert.equal(f.transports[0].options.cwd, undefined);
     assert.deepEqual(f.launches[0][1].slice(0, 3), ['app-server', '--listen', 'stdio://']);
+    assert.ok(f.launches[0][1].includes('agents.max_threads=20'));
+    assert.ok(f.launches[0][1].includes('agents.max_depth=1'));
+    const config = f.requests.find(request => request.method === 'thread/start').params.config;
+    assert.equal(config['agents.max_threads'], 20);
+    assert.equal(config['agents.max_depth'], 1);
     assert.equal(f.launches[0][0], 'a'.repeat(64));
     const start = f.requests.find(request => request.method === 'turn/start').params;
     assert.equal(start.sandboxPolicy.type, policy);

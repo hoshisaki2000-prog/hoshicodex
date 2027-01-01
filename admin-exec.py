@@ -155,9 +155,21 @@ def command(config, request, identity):
     node = trusted_file(config, config.base / 'current/node/bin/node', executable=True)
     cli = trusted_file(config, config.base / 'current/node_modules/@openai/codex/bin/codex.js')
     codex_home = private_home(config, identifier)
+    # Read the same administrator-managed site policy as sandboxed tasks.
+    # No launch-header field or member-controlled CLI home can override it.
+    database = config.data / 'state/panel.sqlite'
+    with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=1) as db:
+        row = db.execute("SELECT value FROM preferences WHERE name='agent-policy'").fetchone()
+    try:
+        policy = json.loads(row[0]) if row else {}
+    except (ValueError, TypeError):
+        policy = {}
+    threads = policy.get('maxThreads') if isinstance(policy, dict) else None
+    if type(threads) is not int or not 1 <= threads <= 20:
+        threads = 4
     provider = '{name="Codex Web",wire_api="responses",base_url="' + request['relayUrl'] + '",env_key="CODEX_PANEL_SESSION",request_max_retries=1,stream_max_retries=1}'
     args = [str(node), str(cli), 'app-server', '--listen', 'stdio://',
-            '-c', 'model_provider="panel"', '-c', 'agents.max_threads=1', '-c', 'agents.max_depth=1',
+            '-c', 'model_provider="panel"', '-c', 'agents.max_threads=' + str(threads), '-c', 'agents.max_depth=1',
             '-c', 'model_providers.panel=' + provider]
     env = {
         'PATH': str(node.parent) + ':/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
