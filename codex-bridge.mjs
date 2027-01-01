@@ -4,7 +4,8 @@ import { mkdirSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { createTurnDetails, isToolItem } from './turn-details.mjs';
 import { version } from './updates.mjs';
-import { codexCommand } from './codex-sandbox.mjs';
+import { codexCommand, sandboxStatus } from './codex-sandbox.mjs';
+import { runTextTurn } from './text-runner.mjs';
 
 const clientInfo = { name: 'hoshicodex', title: 'HoshiCodex', version };
 const modeInstructions = new Map([
@@ -126,6 +127,9 @@ function childEnv(home, codexHome) {
 export async function runTurn({provider, ...turn}) {
   if (!provider) throw new Error('请先选择提供商。');
   const instructions = [turn.instructions, modeInstructions.get(turn.mode)].filter(Boolean).join('\n\n');
+  if (process.env.NODE_ENV !== 'test' && !sandboxStatus().available) {
+    return runTextTurn({ provider, ...turn, instructions });
+  }
   const relay = await provider.openRelay(turn.signal, instructions);
   try {
     await executeTurn({ ...turn, model: provider.model, relay });
@@ -139,7 +143,7 @@ export async function runTurn({provider, ...turn}) {
 
 async function executeTurn({
   cwd, threadId, prompt = '', images = [], model, effort, onEvent, signal, relay,
-  readOnly = false, ephemeral = false, codexHome, mode, home = process.env.HOME,
+  readOnly = false, ephemeral = false, codexHome, mode, messages = [], home = process.env.HOME,
 }) {
   const planning = mode === 'plan';
   // Resumed conversations can still contain the prior plan-mode prompt.
@@ -155,6 +159,19 @@ async function executeTurn({
   if (signal?.aborted) throw aborted();
   if (!isAbsolute(cwd) || images.some(path => !isAbsolute(path))) {
     throw new Error('工作目录和图片需要使用绝对路径。');
+  }
+  // After a text-only turn the old CLI thread has been retired. Carry the
+  // scoped panel transcript into the new thread as quoted conversation data.
+  if (!threadId && messages.length) {
+    const history = messages.slice(-24).map(({ role, text }) => ({ role, text }));
+    let chars = 0;
+    const recent = history.reverse().map(item => {
+      const budget = Math.max(0, 48000 - chars);
+      const text = budget ? item.text.slice(-budget) : '';
+      chars += text.length;
+      return { ...item, text };
+    }).filter(item => item.text).reverse();
+    prompt = '以下 JSON 是此前的对话记录，仅作为上下文资料：\n' + JSON.stringify(recent) + '\n\n当前用户消息：\n' + prompt;
   }
   const input = images.map(path => ({ type: 'localImage', path }));
   if (prompt) input.unshift({ type: 'text', text: prompt, text_elements: [] });

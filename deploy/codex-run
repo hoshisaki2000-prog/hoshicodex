@@ -1,5 +1,10 @@
 #!/bin/sh
 set -eu
+# Version metadata needs no workspace access. Keep service preflight usable on
+# containers that reject proc mounts; tasks use the application-owned sandbox.
+if [ "$#" -eq 1 ] && [ "$1" = '--version' ]; then
+  exec /opt/hoshicodex/current/node_modules/.bin/codex --version
+fi
 # Give app-server a private process tree and keep the panel database and
 # systemd credentials outside its view. The per-turn relay uses loopback.
 exec /usr/bin/bwrap --die-with-parent --unshare-user --unshare-pid --unshare-ipc --unshare-uts --new-session \

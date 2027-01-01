@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { sandboxArgs } from '../codex-sandbox.mjs';
 
+for (const mode of ['standard']) {
 for (const legacy of [false, true]) {
-  test('installed sandbox hides other accounts and panel credentials (' + (legacy ? 'migrated administrator' : 'member') + ')', t => {
+  test(mode + ' sandbox hides other accounts and panel credentials (' + (legacy ? 'migrated administrator' : 'member') + ')', t => {
     if (!existsSync('/usr/bin/bwrap')) return t.skip('bubblewrap is required for the Linux sandbox check');
     const base = mkdtempSync(join(tmpdir(), 'hoshicodex-sandbox-'));
     t.after(() => rmSync(base, { recursive: true, force: true }));
@@ -23,11 +24,12 @@ for (const legacy of [false, true]) {
     writeFileSync(join(home, 'state', 'images', 'own.png'), 'own-image');
     const workspace = join(home, 'workspace');
     const codexHome = join(home, '.codex');
-    const result = spawnSync('/usr/bin/bwrap', [...sandboxArgs({ home, cwd: workspace, codexHome, dataHome: data }), '/bin/sh', '-c', `
+    const result = spawnSync('/usr/bin/bwrap', [...sandboxArgs({ home, cwd: workspace, codexHome, dataHome: data }, mode), '/bin/sh', '-c', `
       set -eu
       test ! -e "$PANEL_DATA_HOME/state/panel.sqlite"
       test ! -e "$PANEL_DATA_HOME/users/bob/state/panel.sqlite"
       test ! -e "$PANEL_DATA_HOME/users/bob/workspace/private.txt"
+      test ! -e /run/credentials
       test -f "$HOME/state/images/own.png"
       test -f "$CODEX_HOME/own-session"
       printf 'own-output' > "$PWD/output.txt"
@@ -40,4 +42,5 @@ for (const legacy of [false, true]) {
     assert.equal(readFileSync(join(home, 'workspace', 'output.txt'), 'utf8'), 'own-output');
     assert.equal(readFileSync(join(neighbor, 'workspace', 'private.txt'), 'utf8'), 'neighbor-file');
   });
+}
 }

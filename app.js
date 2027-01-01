@@ -85,7 +85,7 @@ const decorateTask = bindTaskSwipe({
   change: (item,patch) => change(item,patch).catch(report),
 });
 const details = createDetails({ $, el, icon, button, openSheet, markdown });
-const tools = createTools({ $, el, button, icon, openSheet, option, toast, input, resizeInput, addImages,
+const tools = createTools({ textOnly: () => prefs.textOnly, $, el, button, icon, openSheet, option, toast, input, resizeInput, addImages,
   runAction: name => actions[name]() });
 const prefs = createSettings({ $, el, icon, api, openSheet, option, toast, report,
   logout: async () => { await api('logout', {}); showLogin(); },
@@ -325,6 +325,7 @@ function modeMenu() {
   openSheet('任务模式');
   const choices = {default:{ title:'默认', hint:'直接开始任务' }, ...modes};
   for (const [mode,info] of Object.entries(choices)) {
+    if (prefs.textOnly && ['goal','team'].includes(mode)) continue;
     const row = option(mode === 'default' ? 'message' : mode,info.title,() => {
       dialog.close();
       tools.selectMode(mode);
@@ -1369,6 +1370,7 @@ async function resizeImage(file) {
   } finally { URL.revokeObjectURL(img.src); }
 }
 async function addImages(files) {
+  if (prefs.textOnly) return toast('纯对话兼容模式暂不支持图片，请发送文字或文本附件');
   const version = navVersion;
   if (sending || imageJobs || !files.length) return;
   if (uploads.length + files.length > 3) return toast('每次最多添加 3 张图片');

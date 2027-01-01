@@ -93,12 +93,14 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   $('#login-theme').onclick = () => saveLocal({theme:document.documentElement.dataset.theme === 'light' ? 'dark' : 'light'});
 
   function executionLabel() {
-    return server.readOnly ? '只读' : server.execution?.label || '可编辑工作区文件';
+    return server.runtime?.mode === 'text-only' ? '纯对话兼容模式' : server.readOnly ? '只读' : server.execution?.label || '可编辑工作区文件';
   }
   function updateToolbar() {
     modelSummary.textContent = active ? active.name + ' · ' + formatModel(active.model) : '添加 API 提供商';
     profile.title = active ? '更换模型' : '管理 API 提供商';
-    overviewValues.behavior.textContent = server.readOnly ? '只读' : server.execution?.label || '可编辑';
+    const textOnly = server.runtime?.mode === 'text-only';
+    overviewValues.behavior.textContent = textOnly ? '纯对话' : server.readOnly ? '只读' : server.execution?.label || '可编辑';
+    for (const node of document.querySelectorAll('[data-mode-pick=team],[data-mode-pick=goal]')) node.hidden = textOnly;
     $('#model-name').textContent = active ? formatModel(active.model) : '配置 API';
     $('.model').title = active ? active.name + ' · ' + active.model : '添加 API 提供商';
     $('#active-name').textContent = active?.name || '未配置提供商';
@@ -106,7 +108,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     $('.effort').title = '推理强度 · ' + effortNames[server.effort];
     $('.model').disabled = !admin();
     $('.effort').disabled = !admin();
-    $('.permission').title = executionLabel();
+    $('.permission').title = textOnly ? server.runtime.message : executionLabel();
     $('#permission-label').textContent = overviewValues.behavior.textContent;
     $('.permission svg').replaceWith(icon(server.readOnly ? 'readonly' : 'shield'));
     $('.permission').classList.toggle('readonly',server.readOnly);
@@ -682,8 +684,12 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     );
   }
   function behavior() {
+    if (server.runtime && server.runtime.mode !== 'standard') {
+      group('服务器状态',row('纯对话兼容模式',server.runtime.message));
+    }
     group('任务默认值',
       row('推理强度',admin() ? '对所有成员生效' : '由管理员统一配置',admin() ? segment(effortNames,server.effort,effort => savePreferences({effort})) : el('span','',effortNames[server.effort])),
+      server.runtime?.mode === 'text-only' ? row('执行权限','仅进行文字对话，不运行命令或工具') :
       row('执行权限',server.execution?.description || '仅限面板工作目录',
         segment({write:server.execution?.label || '可编辑',read:'只读'},server.readOnly ? 'read' : 'write',value => savePreferences({readOnly:value==='read'})))
     );
@@ -811,6 +817,10 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   }
   function permissionMenu() {
     openSheet('执行权限');
+    if (server.runtime?.mode === 'text-only') {
+      $('#sheet').append(el('p','note',server.runtime.message));
+      return;
+    }
     if (server.execution) $('#sheet').append(el('p','note',server.execution.description));
     for (const readOnly of [false,true]) {
       option(readOnly ? 'readonly' : 'shield',readOnly ? '只读' : server.execution?.label || '可编辑工作区文件',async () => {
@@ -851,6 +861,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   }
   const views = {connection,providers:providerList,editor,behavior,appearance,security,users,updates:updates.open};
   return {open, reset, load, sync, setAccount, modelMenu, effortMenu, permissionMenu, formatModel,
+    get textOnly() { return server.runtime?.mode === 'text-only'; },
     get workspace() { return server.workspace; },
     get readOnly() { return server.readOnly; },
     get local() { return local; }, get active() { return active; }};

@@ -19,7 +19,7 @@ input.on('line', line => {
     mkdirSync(process.env.CODEX_HOME, { recursive: true });
     writeFileSync(join(process.env.CODEX_HOME, 'last-turn.json'), JSON.stringify({
       home: process.env.HOME, codexHome: process.env.CODEX_HOME, threadId,
-      model: request.params.model, effort: request.params.effort,
+      model: request.params.model, effort: request.params.effort, input: request.params.input,
     }));
     const id = randomUUID();
     send({ id: request.id, result: { turn: { id } } });

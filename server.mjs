@@ -8,7 +8,7 @@ import { createProviders } from './providers.mjs';
 import { createWorkspace } from './workspace.mjs';
 import { runTurn } from './codex-bridge.mjs';
 import { createUpdates, version } from './updates.mjs';
-import { requireSandbox } from './codex-sandbox.mjs';
+import { sandboxStatus } from './codex-sandbox.mjs';
 
 process.umask(0o077);
 function panelOrigin(value) {
@@ -24,7 +24,10 @@ const panelOrigins = new Set([origin]);
 if (process.env.PANEL_ALTERNATE_ORIGIN) panelOrigins.add(panelOrigin(process.env.PANEL_ALTERNATE_ORIGIN));
 const port = Number(process.env.PANEL_PORT || 18151);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PANEL_PORT 端口无效');
-if (process.env.NODE_ENV !== 'test') requireSandbox();
+if (process.env.NODE_ENV !== 'test') {
+  const runtime = sandboxStatus();
+  if (!runtime.available) console.warn(runtime.message);
+}
 const dataHome = process.env.HOME;
 mkdirSync(join(dataHome, 'state'), { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(join(dataHome, 'state', 'panel.sqlite'));
@@ -56,8 +59,9 @@ function spaceFor(user) {
     space = createWorkspace({ home: join(dataHome, user.home), providers, ApiError, origin,
       authenticated: key => accounts.authenticate(key)?.id === user.id,
       updates, modelPolicy, isAdmin: admin,
-      runTask: admin && runner?.runTurn ? runner.runTurn : runTurn,
+      runTask: admin && runner?.runTurn && sandboxStatus().available ? runner.runTurn : runTurn,
       execution: admin ? runner?.execution : undefined,
+      runtime: sandboxStatus,
     });
     workspaces.set(user.id, space);
   }

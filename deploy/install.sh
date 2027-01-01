@@ -96,10 +96,15 @@ if [[ -s $conf/password-hash ]]; then
 fi
 if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
    [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) == 1 ]]; then
-    command -v apparmor_parser >/dev/null || die '请安装 apparmor 以允许服务创建用户命名空间。'
-    install -m 0644 deploy/hoshicodex.apparmor /etc/apparmor.d/hoshicodex
-    apparmor_parser -r /etc/apparmor.d/hoshicodex
-    sed -i '/^\[Service\]/a AppArmorProfile=hoshicodex' "$tmp/unit"
+    # Nested containers may expose the host's restriction flag but lack the
+    # permission to load policy. Keep installation usable in HTTP text mode.
+    if command -v apparmor_parser >/dev/null &&
+       install -D -m 0644 deploy/hoshicodex.apparmor /etc/apparmor.d/hoshicodex &&
+       apparmor_parser -r /etc/apparmor.d/hoshicodex >/dev/null 2>&1; then
+        sed -i '/^\[Service\]/a AppArmorProfile=hoshicodex' "$tmp/unit"
+    else
+        echo '无法加载面板 AppArmor 配置；服务启动后将检测沙箱，受限环境使用纯对话兼容模式。' >&2
+    fi
 fi
 
 unit=/etc/systemd/system/hoshicodex.service

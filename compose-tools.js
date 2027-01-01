@@ -4,7 +4,7 @@ export const modes = {
   team: { title: '多智能体', hint: '邀请子智能体协作', placeholder: '描述需要分工协作的任务' },
 };
 
-export function createTools({ $, el, button, icon, openSheet, option, toast, input, resizeInput, addImages, runAction }) {
+export function createTools({ textOnly = () => false, $, el, button, icon, openSheet, option, toast, input, resizeInput, addImages, runAction }) {
   const menu = $('#add-menu');
   const dialog = $('#dialog');
   const sheet = $('#sheet');
@@ -19,6 +19,10 @@ export function createTools({ $, el, button, icon, openSheet, option, toast, inp
   let baseHint = '向 Codex 提问或描述任务';
 
   function selectMode(next, focus = true) {
+    if (textOnly() && ['goal','team'].includes(next)) {
+      toast('纯对话兼容模式不支持执行或多智能体任务');
+      next = 'default';
+    }
     closeCommands();
     mode = next;
     const info = modes[mode];
@@ -238,7 +242,7 @@ export function createTools({ $, el, button, icon, openSheet, option, toast, inp
     if (!prefix && !manual) return closeCommands();
     const term = prefix.slice(1).toLowerCase();
     const home = $('#app').classList.contains('home');
-    const matches = commands.filter(c => !(home && c.threadOnly) &&
+    const matches = commands.filter(c => !(home && c.threadOnly) && !(textOnly() && ['goal','team'].includes(c.key)) &&
       (c.key.startsWith(term) || c.title.includes(term) || c.aliases?.includes(term)));
     if (!matches.length) return closeCommands();
     commandPrefix = prefix;
@@ -314,8 +318,10 @@ export function createTools({ $, el, button, icon, openSheet, option, toast, inp
     menu.append(b);
     return b;
   }
-  item('camera','相机',() => $('#camera').click());
-  item('photo','照片',() => $('#upload').click());
+  const imageActions = [
+    item('camera','相机',() => $('#camera').click()),
+    item('photo','照片',() => $('#upload').click()),
+  ];
   item('paperclip','文件',() => $('#pick-file').click(),'文本、代码或图片');
   item('plugin','插件',plugins);
   item('terminal','快捷命令',() => {
@@ -349,7 +355,12 @@ export function createTools({ $, el, button, icon, openSheet, option, toast, inp
     panel.style.transformOrigin = up ? '12% 100%' : '12% 0';
   }
   attach.onclick = () => {
-    for (const b of menu.querySelectorAll('[data-mode]')) b.setAttribute('aria-pressed',String(b.dataset.mode===mode));
+    const restricted = textOnly();
+    for (const b of imageActions) b.hidden = restricted;
+    for (const b of menu.querySelectorAll('[data-mode]')) {
+      b.hidden = restricted && ['goal','team'].includes(b.dataset.mode);
+      b.setAttribute('aria-pressed',String(b.dataset.mode===mode));
+    }
     menu.showModal();
     locate();
     menu.scrollTop = 0;
