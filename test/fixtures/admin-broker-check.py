@@ -152,6 +152,7 @@ def transport(f):
         private = f.config.private / 'users' / ADMIN / '.codex'
         assert info['env']['CODEX_HOME'] == str(private)
         assert info['env']['CODEX_PANEL_SESSION'] == TOKEN
+        assert info['env']['CODEX_INTERNAL_ORIGINATOR_OVERRIDE'] == 'codex_cli_rs'
         assert info['env']['USER'] == info['env']['LOGNAME'] == 'root'
         assert '/usr/sbin' in info['env']['PATH'] and '/sbin' in info['env']['PATH']
         assert not any(key in info['env'] for key in ['CREDENTIALS_DIRECTORY','PANEL_MASTER_FILE','PYTHONPATH'])

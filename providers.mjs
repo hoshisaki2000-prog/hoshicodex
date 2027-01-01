@@ -15,6 +15,7 @@ import { responseStream, ModelStreamError } from './model-stream.mjs';
 import { compactAt, compactAfterCalls, estimateCalls, defaultSessionLimit } from './context-policy.mjs';
 import { retryAfter, withUpstreamRetry } from './upstream-retry.mjs';
 import { primeModelStream } from './upstream-preflight.mjs';
+import { version } from './updates.mjs';
 
 const blocked = new BlockList();
 for (const [prefix, bits] of [
@@ -112,6 +113,9 @@ export function upstreamError(status, detail) {
   }
   if (status >= 300 && status < 400) return new ProviderError('接口返回跳转，请填写最终地址。');
   if (status === 401) return new ProviderError('认证失败，请检查密钥。');
+  if (status === 403 && code === 'client_not_allowed') {
+    return new ProviderError('提供商仅允许指定客户端，当前请求的客户端类型未被接受，请检查渠道的客户端限制。');
+  }
   if (status === 403) return new ProviderError('提供商拒绝访问，请检查模型和接口权限。');
   if (status === 402) return new ProviderError('账户余额不足，请检查提供商的计费设置。');
   if (status === 404) return new ProviderError('接口或模型不存在，请核对地址、协议与模型。');
@@ -161,7 +165,7 @@ function requestProvider(target, key, path, body, signal, headers = {}) {
       clearTimeout(connectTimer);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         let detail;
-        if ([400,409,413,422,429,500,502,503,504].includes(response.statusCode)) {
+        if ([400,403,409,413,422,429,500,502,503,504].includes(response.statusCode)) {
           const errorTimer = setTimeout(() => response.destroy(new Error('timeout')), 5000);
           try {
             detail = await parseBody(response, 65536);
@@ -222,12 +226,24 @@ function validModel(value) {
     !/[\u0000-\u001f\u007f]/.test(value);
 }
 
-function forwardedHeaders(headers) {
+function forwardedHeaders(headers, cli = false) {
   const allowed = ['user-agent', 'originator', 'accept', 'openai-beta', 'version',
     'session-id', 'thread-id', 'conversation-id', 'session_id', 'thread_id', 'conversation_id',
     'x-client-request-id', 'x-openai-internal-codex-responses-lite'];
-  return Object.fromEntries(Object.entries(headers).filter(([name]) =>
+  const result = Object.fromEntries(Object.entries(headers).filter(([name]) =>
     allowed.includes(name) || name.startsWith('x-codex-')));
+  // Previously installed root brokers build their own CLI environment and do
+  // not inherit the originator override. An ordinary signed application update
+  // must cover those brokers too. Recognize only this app's actual CLI shape,
+  // preserving its engine version, platform and full HoshiCodex client suffix.
+  const agent = result['user-agent'];
+  if (cli && result.originator === 'hoshicodex' && typeof agent === 'string' &&
+      /^hoshicodex\/\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)? \([^\r\n()]+\) [^\r\n]*$/.test(agent) &&
+      agent.endsWith(' (hoshicodex; ' + version + ')')) {
+    result['user-agent'] = 'codex_cli_rs' + agent.slice('hoshicodex'.length);
+    result.originator = 'codex_cli_rs';
+  }
+  return result;
 }
 
 // Never pass accidentally echoed authorization values into Codex logs or messages.
@@ -311,7 +327,7 @@ function taskPolicy({ effort, fastMode, onPolicyNotice } = {}) {
 
 // Every turn has its own localhost listener and an unguessable short-lived token.
 // Stop outstanding upstream requests when the turn ends or the client disconnects.
-async function openRelay(profile, secret, signal, probe, instructions, send) {
+async function openRelay(profile, secret, signal, probe, instructions, send, cli) {
   const target = await resolveTarget(profile.baseUrl);
   const token = randomBytes(32).toString('hex');
   const lifetime = new AbortController();
@@ -433,7 +449,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
           content: [{type: 'input_text', text: instructions.trim()}],
         });
       }
-      const headers = forwardedHeaders(req.headers);
+      const headers = forwardedHeaders(req.headers, cli);
       // Option negotiation and temporary failures share one wall-clock budget.
       const requestDeadline = Date.now() + 60_000;
       const retryState = { retries: 0 };
@@ -671,8 +687,8 @@ export function createProviders(db, ApiError) {
           row.protocol === protocol && row.model === model &&
           Buffer.compare(row.ciphertext, profile.ciphertext) === 0;
       },
-      openRelay: (signal, instructions) => openRelay(profile, secret, signal, probe, instructions, send),
-      openTextRelay: (signal, instructions) => openRelay(profile, secret, signal, true, instructions, send),
+      openRelay: (signal, instructions) => openRelay(profile, secret, signal, probe, instructions, send, true),
+      openTextRelay: (signal, instructions) => openRelay(profile, secret, signal, true, instructions, send, false),
     };
   }
 

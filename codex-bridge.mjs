@@ -138,7 +138,11 @@ function childEnv(home, codexHome) {
   for (const key of ['PATH', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL']) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
+  // app-server otherwise derives its engine identity from clientInfo.name.
+  // Keep the official CLI originator while retaining HoshiCodex in its UA suffix.
+  // Only actual CLI processes receive this; the HTTP text fallback keeps its identity.
   return { ...env, HOME: home, CODEX_HOME: codexHome || join(home, '.codex'),
+    CODEX_INTERNAL_ORIGINATOR_OVERRIDE: 'codex_cli_rs',
     PANEL_DATA_HOME: process.env.HOME };
 }
 

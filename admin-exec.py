@@ -163,6 +163,8 @@ def command(config, request, identity):
         'PATH': str(node.parent) + ':/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
         'HOME': str(home), 'CODEX_HOME': str(codex_home), 'USER': 'root', 'LOGNAME': 'root',
         'SHELL': '/bin/bash', 'LANG': 'C.UTF-8', 'CODEX_PANEL_SESSION': request['relayToken'],
+        # Match the sandboxed official CLI without changing the panel clientInfo.
+        'CODEX_INTERNAL_ORIGINATOR_OVERRIDE': 'codex_cli_rs',
         'NO_PROXY': '127.0.0.1,localhost', 'no_proxy': '127.0.0.1,localhost',
     }
     options = {'cwd': cwd, 'env': env, 'stdin': subprocess.PIPE, 'stdout': subprocess.PIPE,
