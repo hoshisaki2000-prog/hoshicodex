@@ -1,0 +1,20 @@
+[Unit]
+Description=HoshiCodex authenticated administrator root task
+
+[Service]
+User=root
+Group=hoshicodex
+ExecStart=/usr/bin/python3 -ISB /opt/hoshicodex/admin-exec.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+RuntimeMaxSec=31min
+TimeoutStopSec=4
+KillMode=control-group
+SendSIGKILL=yes
+UMask=0007
+# This worker deliberately supplies host root access after account validation.
+# The HTTP service and all member tasks retain their existing restrictions.
+NoNewPrivileges=no
+ProtectSystem=no
+ProtectHome=no

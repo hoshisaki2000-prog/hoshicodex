@@ -58,6 +58,20 @@ test('real model progress resets the idle limit without publishing reasoning', a
   assert.equal(stream.destroyed, true);
 });
 
+test('recovery signals include hidden reasoning but exclude transport and response metadata', async () => {
+  const metadata = [': heartbeat\n\n', frame({ type: 'heartbeat' }), frame({ type: 'response.created' }),
+    frame({ type: 'response.in_progress' }), frame({ choices: [{ delta: { role: 'assistant' } }] })];
+  const semantic = [frame({ type: 'response.reasoning.delta', delta: 'private-reasoning' }),
+    frame({ choices: [{ delta: { reasoning_content: 'private-reasoning' } }] }),
+    frame({ type: 'response.function_call_arguments.delta', delta: '{' })];
+  let progress = 0;
+  const signal = (...args) => { assert.equal(args.length, 0); progress++; };
+  await collect(modelLines(Readable.from(metadata), { onProgress: signal }));
+  assert.equal(progress, 0);
+  await collect(modelLines(Readable.from(semantic), { onProgress: signal }));
+  assert.equal(progress, 3);
+});
+
 test('closing a model reader cancels the upstream and its idle timer', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const stream = new PassThrough();

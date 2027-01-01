@@ -119,12 +119,12 @@ export function toChat(body, tools = decodeTools(body)) {
   return payload;
 }
 
-async function* chunks(upstream) {
+async function* chunks(upstream, onProgress) {
   // Some compatible gateways return a single JSON completion despite stream=true.
   let raw = '';
   let streaming = false;
   let finished = false;
-  for await (const line of modelLines(upstream)) {
+  for await (const line of modelLines(upstream, { onProgress })) {
     if (line.startsWith('data:')) {
       streaming = true;
       const data = line.slice(5).trim();
@@ -180,7 +180,7 @@ function usage(info) {
   };
 }
 
-async function relay(upstream, res, model, tools, probe) {
+async function relay(upstream, res, model, tools, probe, onProgress) {
   const response = {
     id: 'resp_' + randomUUID(), object: 'response', status: 'in_progress',
     created_at: Math.floor(Date.now() / 1000), model, output: [],
@@ -199,7 +199,7 @@ async function relay(upstream, res, model, tools, probe) {
   let text = '';
   let finish;
   let tokens;
-  for await (const chunk of chunks(upstream)) {
+  for await (const chunk of chunks(upstream, onProgress)) {
     if (chunk.error) throw invalid();
     if (chunk.usage) tokens = chunk.usage;
     const choice = chunk.choices?.[0];
@@ -248,7 +248,7 @@ async function relay(upstream, res, model, tools, probe) {
   emit('response.completed', { response });
 }
 
-export async function handleChat({ body, res, request, probe = false }) {
+export async function handleChat({ body, res, request, probe = false, onProgress }) {
   const tools = probe ? new Map() : decodeTools(body);
   const upstream = await request(toChat(body, tools));
   const cancel = () => upstream.destroy();
@@ -261,7 +261,7 @@ export async function handleChat({ body, res, request, probe = false }) {
       res.end(JSON.stringify({ error: { message: '模型服务拒绝请求。', type: 'api_error' } }));
       return;
     }
-    await relay(upstream, res, body.model, tools, probe);
+    await relay(upstream, res, body.model, tools, probe, onProgress);
     res.end();
   } catch (error) {
     if (error instanceof ModelStreamError) throw error;

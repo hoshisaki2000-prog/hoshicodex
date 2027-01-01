@@ -35,7 +35,8 @@ function fixture(t) {
       turn.onEvent({ type: 'delta', text: 'reply for ' + turn.prompt });
     } finally { turn.signal.removeEventListener('abort', abort); }
   }
-  function open(name, { initialPolicy = {}, saved, admin = false } = {}) {
+  function open(name, { initialPolicy = {}, saved, admin = false,
+    runtime = () => ({ available: true, mode: 'standard' }) } = {}) {
     const home = join(base, name);
     if (saved) {
       mkdirSync(join(home, 'state'), { recursive: true });
@@ -46,7 +47,7 @@ function fixture(t) {
     }
     const space = createWorkspace({ home, providers, ApiError, authenticated: () => true,
       updates: { locked: () => false }, origin: 'https://panel.example', runTask,
-      initialPolicy, isAdmin: admin, runtime: () => ({ available: true, mode: 'standard' }),
+      initialPolicy, isAdmin: admin, runtime,
     });
     accounts.add(space);
     return {
@@ -168,4 +169,56 @@ test('members can override effort per turn but cannot inject models or invalid p
   assert.deepEqual(policy(await alice.request('preferences')), { effort: 'medium', fastMode: false });
   call.complete();
   await new Promise(setImmediate);
+});
+
+test('permission fields cannot promote a member or replace a server-authenticated session', async t => {
+  const f = fixture(t);
+  for (const admin of [false, true]) {
+    const account = f.open(admin ? 'owner' : 'member', { admin });
+    for (const extra of [{ root: true }, { isAdmin: true }, { role: 'admin' }, { uid: 0 },
+      { execution: 'root' }, { rootAccess: {} }, { sessionKey: 'forged' }, { adminAuth: 'forged' },
+      { adminSocket: '/run/hoshicodex-admin.sock' }, { userId: 'administrator' }]) {
+      await assert.rejects(send(account, 'blocked', extra), error => error.status === 403);
+    }
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test('changing between administrator root and sandbox retires the CLI thread but preserves scoped history', async t => {
+  const f = fixture(t);
+  let root = false;
+  const sandbox = { available: true, mode: 'standard' };
+  const admin = f.open('owner', { admin: true, runtime: () => root
+    ? { available: true, mode: 'admin-root', sandbox, adminRoot: { available: true } } : sandbox });
+  const first = await send(admin, 'previous sandbox request');
+  const original = await f.call(0);
+  original.turn.onEvent({ type: 'thread', threadId: 'sandbox-thread' });
+  original.complete();
+  await new Promise(setImmediate);
+  root = true;
+  await send(admin, 'use server root', { chatId: first.id });
+  const elevated = await f.call(1);
+  assert.equal(elevated.turn.threadId, null);
+  assert.match(JSON.stringify(elevated.turn.messages), /previous sandbox request/);
+  assert.equal(elevated.turn.sessionKey, 'account-session');
+  elevated.turn.onEvent({ type: 'thread', threadId: 'root-thread' });
+  elevated.complete();
+  await new Promise(setImmediate);
+  await send(admin, 'continue root', { chatId: first.id });
+  const resumed = await f.call(2);
+  assert.equal(resumed.turn.threadId, 'root-thread');
+  resumed.complete();
+  await new Promise(setImmediate);
+  await patch(admin, { readOnly: true });
+  assert.equal((await admin.request('preferences')).runtime.mode, 'standard');
+  await send(admin, 'inspect only', { chatId: first.id, mode: 'plan' });
+  const readonly = await f.call(3);
+  assert.equal(readonly.turn.threadId, null);
+  assert.equal(readonly.turn.readOnly, true);
+  assert.match(JSON.stringify(readonly.turn.messages), /use server root/);
+  readonly.complete();
+  await new Promise(setImmediate);
+  const history = await admin.request('chats/' + first.id);
+  assert.equal(history.messages.filter(message => message.role === 'assistant').length, 4);
+  assert.doesNotMatch(JSON.stringify(history), /account-session/);
 });

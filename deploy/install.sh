@@ -150,6 +150,11 @@ if ! healthy; then
     fi
     die '启动失败，请查看 journalctl -u hoshicodex -n 50。'
 fi
+# The HTTP process keeps its existing identity and systemd restrictions. Only
+# authenticated administrator tasks can enter this separate root worker.
+if ! bash deploy/install-admin.sh; then
+    die '面板已启动，但管理员 Root 执行服务未能启用；修复后运行 sudo bash deploy/install-admin.sh。'
+fi
 if [[ $old == "$base"/release-* ]]; then
     previous=$(readlink "$base/previous" || true)
     ln -sfnT "$old" "$base/previous"

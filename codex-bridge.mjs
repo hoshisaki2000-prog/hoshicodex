@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { isAbsolute, join } from 'node:path';
 import { mkdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { createTurnDetails, isToolItem } from './turn-details.mjs';
 import { version } from './updates.mjs';
@@ -8,6 +9,7 @@ import { codexCommand, sandboxStatus } from './codex-sandbox.mjs';
 import { runTextTurn } from './text-runner.mjs';
 
 const clientInfo = { name: 'hoshicodex', title: 'HoshiCodex', version };
+class ReconnectTimeoutError extends Error {}
 const modeInstructions = new Map([
   ['plan', '本轮只读。先检查现有情况，再给出可执行的方案、具体步骤和验证方法。请在最终回复中列出需要用户决定的问题。'],
   ['goal', '把本轮用户请求作为目标。明确完成条件，在授权范围内按步骤执行并核验结果，说明已完成项及仍存在的阻碍。目标仅限本轮。'],
@@ -29,6 +31,8 @@ function turnError(error) {
       return new Error('当前模型不可用，请切换模型。');
     case 'sandboxError':
       return new Error('Codex 工作区沙箱执行失败。');
+    case 'adminExecutionUnavailable':
+      return new Error('管理员执行服务不可用，请重新登录或检查服务器上的管理员执行服务。');
     default:
       return new Error('Codex 未能完成本次回复，请重试。');
   }
@@ -124,17 +128,28 @@ function childEnv(home, codexHome) {
     PANEL_DATA_HOME: process.env.HOME };
 }
 
-export async function runTurn({provider, ...turn}) {
+export async function runTurn(turn) {
+  return runWithAccess(turn);
+}
+
+// Root access is a separate internal argument, never an option read from a
+// message body. The socket service independently authenticates the session.
+export async function runRootTurn(turn, access) {
+  if (turn.readOnly || turn.mode === 'plan') throw new Error('只读任务不能使用管理员写入权限。');
+  return runWithAccess(turn, access);
+}
+
+async function runWithAccess({ provider, ...turn }, rootAccess) {
   if (!provider) throw new Error('请先选择提供商。');
   const instructions = [turn.instructions, modeInstructions.get(turn.mode)].filter(Boolean).join('\n\n');
-  if (process.env.NODE_ENV !== 'test' && !sandboxStatus().available) {
+  if (!rootAccess && process.env.NODE_ENV !== 'test' && !sandboxStatus().available) {
     return runTextTurn({ provider, ...turn, instructions });
   }
   const relay = await provider.openRelay(turn.signal, instructions);
   try {
-    await executeTurn({ ...turn, model: provider.model, relay });
+    await executeTurn({ ...turn, model: provider.model, relay, rootAccess });
   } catch (error) {
-    if (error.name === 'AbortError') throw error;
+    if (error.name === 'AbortError' || error instanceof ReconnectTimeoutError) throw error;
     throw relay.error || error;
   } finally {
     relay.close();
@@ -144,14 +159,15 @@ export async function runTurn({provider, ...turn}) {
 async function executeTurn({
   cwd, threadId, prompt = '', images = [], model, effort, fastMode, onEvent, signal, relay,
   readOnly = false, ephemeral = false, codexHome, mode, messages = [], home = process.env.HOME,
+  rootAccess,
 }) {
   const planning = mode === 'plan';
   // Resumed conversations can still contain the prior plan-mode prompt.
   // Explicitly restore default mode when continuing with an implementation.
   const setMode = planning || Boolean(threadId);
   if (planning) readOnly = true;
-  const sandbox = readOnly ? 'read-only' : 'workspace-write';
-  const policy = readOnly ? { type: 'readOnly', networkAccess: false } : {
+  const sandbox = rootAccess ? 'danger-full-access' : readOnly ? 'read-only' : 'workspace-write';
+  const policy = rootAccess ? { type: 'dangerFullAccess' } : readOnly ? { type: 'readOnly', networkAccess: false } : {
     type: 'workspaceWrite', writableRoots: [], networkAccess: false,
     excludeTmpdirEnvVar: true, excludeSlashTmp: true,
   };
@@ -188,7 +204,9 @@ async function executeTurn({
   ];
   // A legacy service may still point CODEX_BIN at the old single-user wrapper.
   // Production tasks always use the sandbox shipped in this application.
-  const command = process.env.NODE_ENV === 'test' && process.env.CODEX_BIN
+  const command = rootAccess
+    ? { command: process.execPath, args: [fileURLToPath(new URL('./admin-client.mjs', import.meta.url))] }
+    : process.env.NODE_ENV === 'test' && process.env.CODEX_BIN
     ? { command: process.env.CODEX_BIN, args }
     : codexCommand(args, { home, codexHome, cwd, dataHome: process.env.HOME });
   const child = spawn(command.command, command.args, {
@@ -196,6 +214,8 @@ async function executeTurn({
     env: {
       ...childEnv(home, codexHome), CODEX_PANEL_SESSION: relay.token,
       NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
+      ...(rootAccess ? { HC_ADMIN_SOCKET: rootAccess.socketPath, HC_ADMIN_SESSION: rootAccess.sessionKey,
+        HC_ADMIN_RELAY_URL: relay.url } : {}),
     },
     stdio: ['pipe', 'pipe', 'ignore'],
     detached: true,
@@ -211,6 +231,7 @@ async function executeTurn({
   let compacting = false;
   let recovered = false;
   let compactTimer;
+  let reconnectTimer;
   let interruptTimer;
   let terminateTimer;
   let killTimer;
@@ -234,6 +255,7 @@ async function executeTurn({
     stopping = true;
     failure = error;
     clearTimeout(compactTimer);
+    clearTimeout(reconnectTimer);
     if (interrupt && turnId && child.stdin.writable) {
       send({ id: 4, method: 'turn/interrupt', params: { threadId: activeThread, turnId } });
       interruptTimer = setTimeout(() => child.stdin.end(), 1500);
@@ -243,6 +265,26 @@ async function executeTurn({
     // EOF gives app-server time to persist the thread before the next process resumes it.
     terminateTimer = setTimeout(() => killGroup('SIGTERM'), 2500);
     killTimer = setTimeout(() => killGroup('SIGKILL'), 4000);
+  }
+
+  function reconnected(announce = true) {
+    if (stopping || !reconnectTimer) return;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+    // An earlier failed attempt must not replace a later error after recovery.
+    relay.error = undefined;
+    if (announce) onEvent({ type: 'status', text: '已重新连接，正在继续处理' });
+  }
+
+  function modelProgress(method, params) {
+    if (['item/agentMessage/delta', 'item/plan/delta', 'item/reasoning/textDelta',
+      'item/reasoning/summaryTextDelta', 'item/commandExecution/outputDelta'].includes(method)) {
+      return typeof params.delta === 'string' && params.delta.length > 0;
+    }
+    if (method !== 'item/started' && method !== 'item/completed') return false;
+    return isToolItem(params.item) ||
+      (['agentMessage', 'plan'].includes(params.item?.type) && Boolean(params.item.text)) ||
+      (method === 'item/completed' && params.item?.type === 'reasoning');
   }
 
   function startTurn(id, turnInput) {
@@ -290,7 +332,7 @@ async function executeTurn({
         return finish(new Error('Codex 会话标识无效。'));
       }
       if (result.approvalPolicy !== 'never' || result.sandbox?.type !== policy.type ||
-          result.sandbox.networkAccess !== false) {
+          (!rootAccess && result.sandbox.networkAccess !== false)) {
         return finish(new Error('无法应用所选的 Codex 执行权限。'));
       }
       onEvent({ type: 'thread', threadId: activeThread });
@@ -310,6 +352,10 @@ async function executeTurn({
     }
     if (method === 'turn/started') turnId ??= params.turn.id;
     if (!turnId || (params.turnId || params.turn?.id) !== turnId) return;
+    // This deadline covers only a broken model connection. Metadata, repeated
+    // retry notices and unrelated child threads cannot keep it alive. Actual
+    // model/tool progress ends it, so long commands keep their normal limits.
+    if (modelProgress(method, params)) reconnected();
     if (method === 'item/started' && isToolItem(params.item)) answer.beforeTool();
     details.turnEvent(method, params);
     switch (method) {
@@ -322,8 +368,13 @@ async function executeTurn({
         answer.itemText(params.item, method === 'item/completed');
         break;
       case 'error':
-        if (params.willRetry) onEvent({ type: 'status', text: '正在重新连接 Codex' });
-        else failure = turnError(params.error);
+        if (params.willRetry) {
+          if (!reconnectTimer) {
+            onEvent({ type: 'status', text: '正在重新连接 Codex' });
+            reconnectTimer = setTimeout(() => finish(new ReconnectTimeoutError(
+              '重新连接 Codex 超时，已停止本轮。已完成的操作会保留，请稍后重试。'), true), 120_000);
+          }
+        } else failure = turnError(params.error);
         break;
       case 'turn/completed':
         if (params.turn.status === 'interrupted') return finish(aborted());
@@ -333,6 +384,7 @@ async function executeTurn({
             compacting = true;
             failure = undefined;
             relay.error = undefined;
+            reconnected(false);
             turnId = undefined;
             onEvent({ type: 'status', text: '会话已达回复上限，正在压缩上下文' });
             compactTimer = setTimeout(() => finish(new Error('上下文压缩超时，请稍后重试或新建对话。'), true), 120_000);
@@ -346,6 +398,7 @@ async function executeTurn({
           compacting = false;
           failure = undefined;
           relay.error = undefined;
+          reconnected(false);
           turnId = undefined;
           onEvent({ type: 'status', text: '上下文已压缩，正在继续' });
           startTurn(6, [{ type: 'text', text: '上下文已压缩。请从中断处继续完成用户上一条请求，保留已经完成的操作。', text_elements: [] }]);
@@ -358,11 +411,13 @@ async function executeTurn({
 
   const abort = () => finish(aborted(), true);
   const relayFailure = () => finish(relay.error || new Error('模型连接中断，请稍后重试。'), true);
+  const relayProgress = () => { if (!stopping) reconnected(); };
   const disconnect = () => finish(new Error('Codex 连接意外中断。'));
   const startTimer = setTimeout(() => finish(new Error('Codex 启动超时。'), true), 60_000);
   const turnTimer = setTimeout(() => finish(new Error('本轮处理超时，已停止生成。'), true), 30 * 60_000);
   signal?.addEventListener('abort', abort, { once: true });
   relay.failureSignal?.addEventListener('abort', relayFailure, { once: true });
+  relay.progressEvents?.addEventListener('progress', relayProgress);
   child.on('error', () => finish(new Error('无法启动 Codex，请检查服务配置。')));
   child.stdin.on('error', disconnect);
   lines.on('error', disconnect);
@@ -391,7 +446,8 @@ async function executeTurn({
   await closed;
   signal?.removeEventListener('abort', abort);
   relay.failureSignal?.removeEventListener('abort', relayFailure);
-  for (const timer of [startTimer, turnTimer, compactTimer, interruptTimer, terminateTimer, killTimer]) clearTimeout(timer);
+  relay.progressEvents?.removeEventListener('progress', relayProgress);
+  for (const timer of [startTimer, turnTimer, compactTimer, reconnectTimer, interruptTimer, terminateTimer, killTimer]) clearTimeout(timer);
   lines.close();
   details.finish(!!failure || !stopping);
   if (failure) throw failure;
