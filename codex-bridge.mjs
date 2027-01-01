@@ -1,0 +1,336 @@
+import { spawn } from 'node:child_process';
+import { isAbsolute } from 'node:path';
+import { createInterface } from 'node:readline';
+import { createTurnDetails, isToolItem } from './turn-details.mjs';
+
+const clientInfo = { name: 'hoshicodex', title: 'HoshiCodex', version: '0.2.0' };
+const modeInstructions = new Map([
+  ['plan', '本轮只读。先检查现有情况，再给出可执行的方案、具体步骤和验证方法。请在最终回复中列出需要用户决定的问题。'],
+  ['goal', '把本轮用户请求作为目标。明确完成条件，在授权范围内按步骤执行并核验结果，说明已完成项及仍存在的阻碍。目标仅限本轮。'],
+  ['team', '本轮主智能体请调用 spawn_agent，委派一个独立的子任务或复核工作，等待结果并在最终回复中汇总。子智能体只完成分配的工作。工具不可用时如实说明。'],
+]);
+
+// Neither the RPC error message nor the child process's stderr is safe to send to a browser.
+function turnError(error) {
+  switch (error?.codexErrorInfo) {
+    case 'unauthorized':
+      return new Error('提供商拒绝了认证，请检查密钥。');
+    case 'usageLimitExceeded':
+    case 'rateLimitExceeded':
+    case 'serverOverloaded':
+      return new Error('Codex 暂时达到使用限制，请稍后重试。');
+    case 'contextWindowExceeded':
+      return new Error('对话已超出上下文长度，请新建对话。');
+    case 'modelNotFound':
+      return new Error('当前模型不可用，请切换模型。');
+    case 'sandboxError':
+      return new Error('Codex 工作区沙箱执行失败。');
+    default:
+      return new Error('Codex 未能完成本次回复，请重试。');
+  }
+}
+
+function denyRequest({ id, method }) {
+  switch (method) {
+    case 'item/commandExecution/requestApproval':
+    case 'item/fileChange/requestApproval':
+      return { id, result: { decision: 'decline' } };
+    case 'item/permissions/requestApproval':
+      return { id, result: { permissions: {}, scope: 'turn' } };
+    case 'mcpServer/elicitation/request':
+      return { id, result: { action: 'decline', content: null, _meta: null } };
+    case 'item/tool/requestUserInput':
+      return { id, result: { answers: {} } };
+    default:
+      return { id, error: { code: -32601, message: 'Unsupported client request' } };
+  }
+}
+
+// Codex streams the public text in fragments, then repeats the complete item.
+// Only agent messages and plans have a place in the conversation.
+function answerStream(onEvent, details) {
+  const parts = new Map();
+  let visible = '';
+
+  function partFor(id) {
+    if (!parts.has(id)) parts.set(id, { id, text: '', phase: null, complete: false });
+    return parts.get(id);
+  }
+
+  function syncAnswer() {
+    const body = [];
+    for (const part of parts.values()) {
+      if (part.phase !== 'commentary' && part.text) body.push(part.text);
+    }
+    const text = body.join('\n\n');
+    if (text === visible) return;
+    const replace = !text.startsWith(visible);
+    onEvent({ type: 'delta', text: replace ? text : text.slice(visible.length), replace });
+    visible = text;
+  }
+
+  function publish(part) {
+    if (part.phase === 'commentary' && part.text) {
+      details.commentary(part.id, part.text, part.complete);
+    }
+    syncAnswer();
+  }
+
+  function append(id, text) {
+    if (!id || !text) return;
+    const part = partFor(id);
+    if (part.complete) return;
+    part.text += text;
+    publish(part);
+  }
+
+  function itemText(item, complete) {
+    if (!item.id || !['agentMessage','plan'].includes(item.type)) return;
+    const part = partFor(item.id);
+    if (part.complete) return;
+    if (item.type === 'plan') part.phase = 'plan';
+    else if (item.delivery === 'async') part.phase = 'commentary';
+    else if (item.phase) part.phase = item.phase;
+    if (item.text) part.text = item.text;
+    part.complete = complete;
+    publish(part);
+  }
+
+  // Providers without phase metadata may send a preamble as ordinary text.
+  // A subsequent tool call identifies it as progress, even in Chat mode.
+  function beforeTool() {
+    for (const part of parts.values()) {
+      if (part.phase || !part.text) continue;
+      part.phase = 'commentary';
+      part.complete = true;
+      publish(part);
+    }
+  }
+
+  return { append, itemText, beforeTool };
+}
+
+function childEnv() {
+  // Keep the panel's own configuration and credentials out of tool processes.
+  const env = {};
+  for (const key of ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'CODEX_HOME']) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return env;
+}
+
+export async function runTurn({provider, ...turn}) {
+  if (!provider) throw new Error('请先选择提供商。');
+  const instructions = [turn.instructions, modeInstructions.get(turn.mode)].filter(Boolean).join('\n\n');
+  const relay = await provider.openRelay(turn.signal, instructions);
+  try {
+    await executeTurn({ ...turn, model: provider.model, relay });
+  } catch (error) {
+    if (error.name === 'AbortError') throw error;
+    throw relay.error || error;
+  } finally {
+    relay.close();
+  }
+}
+
+async function executeTurn({
+  cwd, threadId, prompt = '', images = [], model, effort, onEvent, signal, relay,
+  readOnly = false, ephemeral = false, codexHome, mode,
+}) {
+  const planning = mode === 'plan';
+  // Resumed conversations can still contain the prior plan-mode prompt.
+  // Explicitly restore default mode when continuing with an implementation.
+  const setMode = planning || Boolean(threadId);
+  if (planning) readOnly = true;
+  const sandbox = readOnly ? 'read-only' : 'workspace-write';
+  const policy = readOnly ? { type: 'readOnly', networkAccess: false } : {
+    type: 'workspaceWrite', writableRoots: [], networkAccess: false,
+    excludeTmpdirEnvVar: true, excludeSlashTmp: true,
+  };
+  const aborted = () => new DOMException('已停止生成。', 'AbortError');
+  if (signal?.aborted) throw aborted();
+  if (!isAbsolute(cwd) || images.some(path => !isAbsolute(path))) {
+    throw new Error('工作目录和图片需要使用绝对路径。');
+  }
+  const input = images.map(path => ({ type: 'localImage', path }));
+  if (prompt) input.unshift({ type: 'text', text: prompt, text_elements: [] });
+  if (!input.length) throw new Error('请输入消息或添加图片。');
+
+  // The provider configuration only names a per-turn loopback endpoint. No upstream
+  // credentials enter the CLI's command line, environment, session, or tool calls.
+  const args = ['app-server', '--listen', 'stdio://',
+    '-c', 'model_provider="panel"',
+    '-c', 'agents.max_threads=1', '-c', 'agents.max_depth=1',
+    '-c', 'model_providers.panel={name="Codex Web",wire_api="responses",base_url="' +
+      relay.url + '",env_key="CODEX_PANEL_SESSION",request_max_retries=1,stream_max_retries=1}',
+  ];
+  const child = spawn(process.env.CODEX_BIN || 'codex', args, {
+    cwd,
+    env: {
+      ...childEnv(), ...(codexHome ? { CODEX_HOME: codexHome } : {}), CODEX_PANEL_SESSION: relay.token,
+      NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
+    },
+    stdio: ['pipe', 'pipe', 'ignore'],
+    detached: true,
+  });
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const details = createTurnDetails(cwd, onEvent);
+  const answer = answerStream(onEvent, details);
+  const options = { cwd, model: model || undefined, approvalPolicy: 'never' };
+  let activeThread;
+  let turnId;
+  let failure;
+  let stopping = false;
+  let interruptTimer;
+  let terminateTimer;
+  let killTimer;
+
+  function send(message) {
+    if (child.stdin.writable) child.stdin.write(JSON.stringify(message) + '\n');
+  }
+
+  function killGroup(signalName) {
+    if (!child.pid) return;
+    try {
+      process.kill(-child.pid, signalName);
+    } catch {
+      // The process group may already have exited.
+      if (child.exitCode === null && child.signalCode === null) child.kill(signalName);
+    }
+  }
+
+  function finish(error, interrupt = false) {
+    if (stopping) return;
+    stopping = true;
+    failure = error;
+    if (interrupt && turnId && child.stdin.writable) {
+      send({ id: 4, method: 'turn/interrupt', params: { threadId: activeThread, turnId } });
+      interruptTimer = setTimeout(() => child.stdin.end(), 1500);
+    } else {
+      child.stdin.end();
+    }
+    // EOF gives app-server time to persist the thread before the next process resumes it.
+    terminateTimer = setTimeout(() => killGroup('SIGTERM'), 2500);
+    killTimer = setTimeout(() => killGroup('SIGKILL'), 4000);
+  }
+
+  function response({ id, result, error }) {
+    if (error) {
+      if (id === 2 && threadId) return finish(new Error('无法恢复这段 Codex 对话，请检查会话是否可用。'));
+      return finish(turnError(error.data));
+    }
+    if (id === 1) {
+      send({ method: 'initialized', params: {} });
+      send({
+        id: 2,
+        method: threadId ? 'thread/resume' : 'thread/start',
+        params: {
+          ...options,
+          ...(threadId ? { threadId, excludeTurns: true } : { ephemeral }),
+          sandbox,
+          modelProvider: 'panel',
+          config: {
+            sandbox_workspace_write: {
+              network_access: false, writable_roots: [],
+              exclude_tmpdir_env_var: true, exclude_slash_tmp: true,
+            },
+          },
+        },
+      });
+    } else if (id === 2) {
+      activeThread = result.thread?.id;
+      if (!activeThread || (threadId && activeThread !== threadId)) {
+        return finish(new Error('Codex 会话标识无效。'));
+      }
+      if (result.approvalPolicy !== 'never' || result.sandbox?.type !== policy.type ||
+          result.sandbox.networkAccess !== false) {
+        return finish(new Error('无法应用所选的 Codex 执行权限。'));
+      }
+      onEvent({ type: 'thread', threadId: activeThread });
+      if (stopping) return;
+      send({
+        id: 3,
+        method: 'turn/start',
+        params: {
+          ...options, threadId: activeThread, input, effort: effort || undefined,
+          collaborationMode: setMode ? {
+            mode: planning ? 'plan' : 'default',
+            settings: { model, reasoning_effort: effort || null, developer_instructions: null },
+          } : undefined,
+          sandboxPolicy: policy,
+        },
+      });
+    } else if (id === 3) {
+      turnId = result.turn.id;
+      clearTimeout(startTimer);
+    }
+  }
+
+  function notification({ method, params }) {
+    if (!activeThread || !params) return;
+    if (params.threadId !== activeThread) {
+      if (turnId) details.childEvent(method, params, activeThread);
+      return;
+    }
+    if (method === 'turn/started') turnId ??= params.turn.id;
+    if (!turnId || (params.turnId || params.turn?.id) !== turnId) return;
+    if (method === 'item/started' && isToolItem(params.item)) answer.beforeTool();
+    details.turnEvent(method, params);
+    switch (method) {
+      case 'item/plan/delta':
+      case 'item/agentMessage/delta':
+        answer.append(params.itemId, params.delta);
+        break;
+      case 'item/started':
+      case 'item/completed':
+        answer.itemText(params.item, method === 'item/completed');
+        break;
+      case 'error':
+        if (params.willRetry) onEvent({ type: 'status', text: '正在重新连接 Codex' });
+        else failure = turnError(params.error);
+        break;
+      case 'turn/completed':
+        if (params.turn.status === 'interrupted') return finish(aborted());
+        if (params.turn.status !== 'completed') return finish(failure || turnError(params.turn.error));
+        for (const item of params.turn.items || []) answer.itemText(item, true);
+        finish();
+    }
+  }
+
+  const abort = () => finish(aborted(), true);
+  const disconnect = () => finish(new Error('Codex 连接意外中断。'));
+  const startTimer = setTimeout(() => finish(new Error('Codex 启动超时。'), true), 60_000);
+  const turnTimer = setTimeout(() => finish(new Error('本轮处理超时，已停止生成。'), true), 30 * 60_000);
+  signal?.addEventListener('abort', abort, { once: true });
+  child.on('error', () => finish(new Error('无法启动 Codex，请检查服务配置。')));
+  child.stdin.on('error', disconnect);
+  lines.on('error', disconnect);
+  lines.on('line', line => {
+    if (!line) return;
+    try {
+      const message = JSON.parse(line);
+      if (stopping) {
+        if (message.method === 'turn/completed' && message.params?.turn?.id === turnId) {
+          clearTimeout(interruptTimer);
+          child.stdin.end();
+        }
+        return;
+      }
+      if (message.id == null) notification(message);
+      else if (message.method) send(denyRequest(message));
+      else response(message);
+    } catch {
+      finish(new Error('无法处理 Codex 的响应。'), true);
+    }
+  });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  const capabilities = setMode ? { experimentalApi: true } : undefined;
+  send({ id: 1, method: 'initialize', params: { clientInfo, capabilities } });
+  await closed;
+  signal?.removeEventListener('abort', abort);
+  for (const timer of [startTimer, turnTimer, interruptTimer, terminateTimer, killTimer]) clearTimeout(timer);
+  lines.close();
+  details.finish(!!failure || !stopping);
+  if (failure) throw failure;
+  if (!stopping) throw new Error('Codex 在完成回复前退出。');
+}

@@ -1,0 +1,26 @@
+chat.example.com {
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; script-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'"
+		Permissions-Policy "camera=(self), microphone=(self), geolocation=()"
+	}
+
+	handle /api/* {
+		request_body {
+			max_size 10MB
+		}
+		reverse_proxy 127.0.0.1:18151 {
+			header_up X-Real-IP {remote_host}
+			flush_interval -1
+		}
+	}
+
+	handle {
+		root * /opt/hoshicodex/current/dist
+		header Cache-Control "no-cache"
+		encode gzip
+		file_server
+	}
+}

@@ -1,0 +1,17 @@
+{
+  "name": "HoshiCodex",
+  "short_name": "HoshiCodex",
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#000000",
+  "background_color": "#000000",
+  "icons": [
+    { "src": "/codex-192.png", "type": "image/png", "sizes": "192x192" },
+    { "src": "/codex-512.png", "type": "image/png", "sizes": "512x512", "purpose": "any maskable" },
+    {
+      "src": "/icon.svg",
+      "type": "image/svg+xml",
+      "sizes": "any"
+    }
+  ]
+}

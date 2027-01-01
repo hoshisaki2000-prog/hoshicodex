@@ -1,0 +1,56 @@
+#command-list {
+  position: fixed;
+  z-index: 15;
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 21px;
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px 0 #ffffff17, 0 9px 36px #10192d1a, 0 2px 6px #10192d0b;
+  -webkit-backdrop-filter: blur(30px) saturate(150%);
+  backdrop-filter: blur(30px) saturate(150%);
+  padding: 6px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+#command-list .slash-item {
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 12px;
+  border-radius: 14px;
+  font-size: 15px;
+  font-weight: 510;
+  gap: 11px;
+  justify-content: flex-start;
+  user-select: none;
+}
+.slash-item svg { width: 18px; height: 18px; color: var(--muted); }
+.slash-item span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.slash-item span + svg { width: 15px; color: var(--accent); }
+.slash-item code {
+  margin-left: auto;
+  font: 13px ui-monospace, Menlo, Consolas, monospace;
+  color: var(--muted);
+}
+.slash-item[aria-selected=true] { background: var(--tint); }
+.slash-item[aria-selected=true] :is(code,svg) { color: var(--accent); }
+#add-menu .add-command { min-height: 47px; padding-block: 6px; border-radius: 17px; }
+#add-menu .add-command .command-mark { height: 34px; width: 34px; flex: 0 0 auto; }
+#quick-commands::after {
+  content: '/';
+  font: 15px ui-monospace, Menlo, Consolas, monospace;
+  color: var(--muted);
+  margin-left: auto;
+  margin-right: 5px;
+}
+@media (hover:hover) {
+  .slash-item:not([aria-selected=true]):hover { background: var(--hover); }
+}
+@media (prefers-reduced-motion:no-preference) {
+  :root:not(.no-motion) #command-list { animation: command-appear .16s var(--ease); }
+}
+@keyframes command-appear { from { opacity: .25; transform: scale(.985); } }
+@media (max-width:359px) {
+  #command-list .slash-item { gap: 7px; padding-inline: 8px; }
+  .slash-item code { font-size: 12px; }
+}

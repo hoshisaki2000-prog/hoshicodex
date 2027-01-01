@@ -1,0 +1,8 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+# Ubuntu 24.04 restricts unprivileged user namespaces. Allow the service
+# to create the namespaces used by bubblewrap and the Codex sandbox.
+profile hoshicodex flags=(unconfined) {
+    userns,
+}

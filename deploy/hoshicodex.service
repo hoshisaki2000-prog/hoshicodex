@@ -1,0 +1,37 @@
+[Unit]
+Description=HoshiCodex personal workspace
+Wants=network-online.target
+After=network-online.target apparmor.service
+
+[Service]
+User=hoshicodex
+Group=hoshicodex
+WorkingDirectory=/opt/hoshicodex/current
+StateDirectory=hoshicodex
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/hoshicodex
+Environment=CODEX_HOME=/var/lib/hoshicodex/.codex
+Environment=CODEX_BIN=/opt/hoshicodex/current/deploy/codex-run
+Environment=PATH=/opt/hoshicodex/current/node/bin:/usr/bin:/bin
+Environment=SHELL=/bin/bash
+EnvironmentFile=/etc/hoshicodex/panel.env
+LoadCredential=provider-master:/etc/hoshicodex/provider-master
+LoadCredential=password-hash:/etc/hoshicodex/password-hash
+ExecStartPre=/usr/bin/mkdir -p /var/lib/hoshicodex/state/images /var/lib/hoshicodex/.codex /var/lib/hoshicodex/workspace
+ExecStartPre=/usr/bin/env --chdir=/var/lib/hoshicodex/workspace /opt/hoshicodex/current/deploy/codex-run --version
+ExecStart=/opt/hoshicodex/current/node/bin/node server.mjs
+UMask=0077
+Restart=on-failure
+RestartSec=4
+TimeoutStopSec=15
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+InaccessiblePaths=/etc/hoshicodex
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

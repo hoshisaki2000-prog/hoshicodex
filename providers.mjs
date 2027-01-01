@@ -1,0 +1,508 @@
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { BlockList, isIP } from 'node:net';
+import { networkInterfaces } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { runTurn } from './codex-bridge.mjs';
+import { handleChat } from './chat-adapter.mjs';
+
+const blocked = new BlockList();
+for (const [prefix, bits] of [
+  ['0.0.0.0',8], ['10.0.0.0',8], ['100.64.0.0',10], ['127.0.0.0',8],
+  ['169.254.0.0',16], ['172.16.0.0',12], ['192.0.0.0',24], ['192.0.2.0',24],
+  ['192.88.99.0',24], ['192.168.0.0',16], ['198.18.0.0',15], ['198.51.100.0',24],
+  ['203.0.113.0',24], ['224.0.0.0',3], ['168.63.129.16',32],
+]) blocked.addSubnet(prefix, bits);
+for (const [prefix, bits] of [['2001::',23], ['2001:db8::',32], ['2002::',16], ['3fff::',20]]) {
+  blocked.addSubnet(prefix, bits, 'ipv6');
+}
+for (const addresses of Object.values(networkInterfaces())) {
+  for (const { address, family } of addresses) {
+    blocked.addAddress(address, family.toLowerCase());
+  }
+}
+
+class ProviderError extends Error {}
+
+function normalizeUrl(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new ProviderError('请输入完整的 HTTPS 接口地址。');
+  }
+  if (typeof value !== 'string' || value.length > 1024 || url.protocol !== 'https:' ||
+      url.username || url.password || url.search || url.hash || url.port === '0' ||
+      !/^\/[a-zA-Z0-9._~+@/-]*$/.test(url.pathname)) {
+    throw new ProviderError('接口地址须使用 HTTPS，且不能包含凭据、查询参数或片段。');
+  }
+  const path = url.pathname.replace(/\/+$/, '').replace(/\/(responses|chat\/completions|models)$/, '');
+  return url.origin + (path || '/v1');
+}
+
+// Check every address, then pin the actual connection to the chosen answer.
+// Keep the original HTTPS name for certificate verification, SNI and Host.
+async function resolveTarget(baseUrl) {
+  const url = new URL(baseUrl);
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  let timer;
+  let records;
+  try {
+    records = await Promise.race([
+      lookup(host, { all: true, order: 'ipv4first' }),
+      new Promise((_, reject) => { timer = setTimeout(reject, 8000); }),
+    ]);
+  } catch {
+    throw new ProviderError('无法解析接口域名，请检查地址。');
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!records?.length || records.some(({address, family}) => family === 6
+      ? !/^[23]/.test(address) || blocked.check(address, 'ipv6')
+      : blocked.check(address, 'ipv4'))) {
+    throw new ProviderError('仅支持公网 HTTPS 接口，不能使用本机、内网或保留地址。');
+  }
+  return { url, host, address: records[0].address };
+}
+
+function upstreamError(status) {
+  if (status >= 300 && status < 400) return new ProviderError('接口返回跳转，请填写最终地址。');
+  if (status === 401) return new ProviderError('认证失败，请检查密钥。');
+  if (status === 403) return new ProviderError('提供商拒绝访问，请检查模型和接口权限。');
+  if (status === 402) return new ProviderError('账户余额不足，请检查提供商的计费设置。');
+  if (status === 404) return new ProviderError('接口或模型不存在，请核对地址、协议与模型。');
+  if (status === 429) return new ProviderError('提供商请求受限，请稍后重试或检查额度。');
+  if (status === 400 || status === 422) return new ProviderError('请求格式不受支持，请检查模型和接口协议。');
+  return new ProviderError('提供商暂时不可用，请稍后重试。');
+}
+
+function requestProvider(target, key, path, body, signal, headers = {}) {
+  const { url, host, address } = target;
+  return new Promise((resolve, reject) => {
+    const data = body ? Buffer.from(JSON.stringify(body)) : undefined;
+    const req = httpsRequest({
+      hostname: address,
+      servername: isIP(host) ? '' : host,
+      port: url.port || 443,
+      path: url.pathname.replace(/\/$/, '') + path,
+      method: data ? 'POST' : 'GET',
+      agent: false, signal,
+      headers: {
+        ...headers,
+        host: url.host,
+        authorization: 'Bearer ' + key,
+        'accept-encoding': 'identity',
+        ...(data ? {'content-type':'application/json','content-length':data.length} : {}),
+      },
+    }, async response => {
+      clearTimeout(connectTimer);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        const error = upstreamError(response.statusCode);
+        if ([400,422].includes(response.statusCode) && body?.reasoning_effort) {
+          try {
+            const detail = await parseBody(response, 65536);
+            const message = detail?.error?.message || '';
+            error.effortUnsupported = detail?.error?.param === 'reasoning_effort' ||
+              /reasoning_effort/i.test(message);
+          } catch { /* Treat unrecognized errors as terminal. */ }
+        }
+        response.destroy();
+        reject(error);
+      } else {
+        resolve(response);
+      }
+    });
+    const connectTimer = setTimeout(() => req.destroy(new Error('timeout')), data ? 90_000 : 15_000);
+    req.setTimeout(120_000, () => req.destroy(new Error('timeout')));
+    req.on('error', () => {
+      clearTimeout(connectTimer);
+      reject(new ProviderError('无法连接提供商，请检查接口地址或稍后重试。'));
+    });
+    req.end(data);
+  });
+}
+
+async function parseBody(stream, maxBytes) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of stream) {
+    size += chunk.length;
+    if (size > maxBytes) throw new ProviderError('请求或响应过大。');
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new ProviderError('接口未返回有效数据，请检查接口地址和协议。');
+  }
+}
+
+async function modelsFor(target, key) {
+  const response = await requestProvider(target, key, '/models', null, AbortSignal.timeout(20000));
+  const result = await parseBody(response, 4 * 1024 * 1024);
+  const items = Array.isArray(result) ? result : result?.data;
+  if (!Array.isArray(items)) throw new ProviderError('接口未返回模型列表，请手动填写模型。');
+  const models = new Set();
+  for (const item of items) {
+    const name = typeof item === 'string' ? item : item?.id;
+    if (validModel(name) && !name.includes(key)) models.add(name);
+  }
+  if (!models.size) throw new ProviderError('未找到可用模型，请手动填写模型。');
+  return {models: [...models].slice(0, 4000)};
+}
+
+function validModel(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 180 &&
+    !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function forwardedHeaders(headers) {
+  const allowed = ['user-agent', 'originator', 'accept', 'openai-beta', 'version',
+    'session-id', 'thread-id', 'conversation-id', 'session_id', 'conversation_id',
+    'x-client-request-id', 'x-openai-internal-codex-responses-lite'];
+  return Object.fromEntries(Object.entries(headers).filter(([name]) =>
+    allowed.includes(name) || name.startsWith('x-codex-')));
+}
+
+// Never pass accidentally echoed authorization values into Codex logs or messages.
+// Retain a possible key prefix when an upstream packet splits the token in two.
+async function* redact(stream, secret) {
+  stream.setEncoding('utf8');
+  let tail = '';
+  for await (const chunk of stream) {
+    const text = (tail + chunk).replaceAll(secret, '[redacted]');
+    let marker = text.indexOf(secret[0], Math.max(0, text.length - secret.length + 1));
+    while (marker >= 0 && !secret.startsWith(text.slice(marker))) {
+      marker = text.indexOf(secret[0], marker + 1);
+    }
+    tail = marker < 0 ? '' : text.slice(marker);
+    yield text.slice(0, text.length - tail.length);
+  }
+  if (tail) yield tail;
+}
+
+// A probe accepts text and reasoning only, even if the remote endpoint
+// attempts to call a tool.
+async function* probeEvents(stream) {
+  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  let length = 0;
+  for await (const line of lines) {
+    length += line.length;
+    if (length > 2 * 1024 * 1024) throw new ProviderError('连接测试响应过大。');
+    if (line.startsWith('data:')) {
+      const payload = line.slice(5).trim();
+      if (payload && payload !== '[DONE]') {
+        const event = JSON.parse(payload);
+        const items = [event.item, ...(event.response?.output || [])].filter(Boolean);
+        if (items.some(item => !['message', 'reasoning'].includes(item.type))) {
+          throw new ProviderError('测试请求只接受文本回复。');
+        }
+      }
+    }
+    yield line + '\n';
+  }
+}
+
+// Every turn has its own localhost listener and an unguessable short-lived token.
+// Stop outstanding upstream requests when the turn ends or the client disconnects.
+async function openRelay(profile, secret, signal, probe, instructions) {
+  const target = await resolveTarget(profile.baseUrl);
+  const token = randomBytes(32).toString('hex');
+  const lifetime = new AbortController();
+  const server = createServer((req, res) => {
+    if (req.method !== 'POST' || req.headers.authorization !== 'Bearer ' + token ||
+        !['/v1/responses','/v1/responses/compact'].includes(req.url)) {
+      res.writeHead(404).end();
+      return;
+    }
+    const disconnect = new AbortController();
+    res.once('close', () => disconnect.abort());
+    const signals = [lifetime.signal, disconnect.signal];
+    if (signal) signals.push(signal);
+    const stop = AbortSignal.any(signals);
+    async function relay() {
+      const body = await parseBody(req, 48 * 1024 * 1024);
+      body.model = profile.model;
+      if (probe && instructions) {
+        body.tools = [];
+        body.instructions = instructions;
+      }
+      // The CLI stores initial developer instructions in its transcript. Apply
+      // the current preference to this turn only, including resumed threads.
+      if (!probe && instructions?.trim() && Array.isArray(body.input)) {
+        const lastUser = body.input.findLastIndex(item => item.role === 'user');
+        body.input.splice(lastUser < 0 ? body.input.length : lastUser, 0, {
+          type: 'message', role: 'developer',
+          content: [{type: 'input_text', text: instructions.trim()}],
+        });
+      }
+      const headers = forwardedHeaders(req.headers);
+      const post = (path, value) => requestProvider(target, secret, path, value, stop, headers);
+      if (profile.protocol === 'chat') {
+        if (req.url !== '/v1/responses') throw new ProviderError('此模型暂不支持压缩上下文，请新建对话。');
+        await handleChat({ body, res, probe, request: async payload => {
+          try {
+            return await chatRequest(payload);
+          } catch (error) {
+            if (!error.effortUnsupported || !payload.reasoning_effort) throw error;
+            delete payload.reasoning_effort;
+            return chatRequest(payload);
+          }
+        }});
+        return;
+      }
+      async function chatRequest(payload) {
+        const upstream = await post('/chat/completions', payload);
+        const text = Readable.from(redact(upstream, secret), { objectMode: false });
+        text.statusCode = upstream.statusCode;
+        return text;
+      }
+      const upstream = await post(req.url.slice(3), body);
+      const resultHeaders = {
+        'content-type': (upstream.headers['content-type'] || 'text/event-stream').replaceAll(secret,'[redacted]'),
+      };
+      for (const [k,v] of Object.entries(upstream.headers)) {
+        if ((k.startsWith('x-codex-') || k === 'x-request-id') && !String(v).includes(secret)) {
+          resultHeaders[k] = v;
+        }
+      }
+      res.writeHead(upstream.statusCode, resultHeaders);
+      const text = Readable.from(redact(upstream, secret), { objectMode: false });
+      await pipeline(probe ? probeEvents(text) : text, res);
+    }
+    relay().catch(error => {
+      if (disconnect.signal.aborted || res.writableEnded) return;
+      handle.error = error instanceof ProviderError ? error : new ProviderError('接收模型回复失败，请稍后重试。');
+      if (res.headersSent) return res.destroy();
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({error:{message:handle.error.message,type:'api_error'}}));
+    });
+  });
+  const handle = {
+    token,
+    close() {
+      lifetime.abort();
+      server.close();
+      server.closeAllConnections();
+    },
+  };
+  await new Promise((resolve,reject) => {
+    server.once('error',reject);
+    server.listen(0,'127.0.0.1',resolve);
+  });
+  handle.url = 'http://127.0.0.1:' + server.address().port + '/v1';
+  return handle;
+}
+
+function secretStore() {
+  const masterFile = process.env.PANEL_MASTER_FILE ||
+    (process.env.CREDENTIALS_DIRECTORY && join(process.env.CREDENTIALS_DIRECTORY, 'provider-master'));
+  if (!masterFile) throw new Error('缺少 provider-master 凭据，请先完成安装或指定 PANEL_MASTER_FILE。');
+  const master = readFileSync(masterFile);
+  if (master.length !== 32) throw new Error('配置密钥格式不正确。');
+  return {
+    encrypt(id, baseUrl, key) {
+      const iv = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', master, iv);
+      cipher.setAAD(Buffer.from(id + '\0' + baseUrl));
+      const data = Buffer.concat([cipher.update(key, 'utf8'),cipher.final()]);
+      return Buffer.concat([iv,cipher.getAuthTag(),data]);
+    },
+    read(profile) {
+      if (!profile.ciphertext) throw new ProviderError('请编辑此提供商并重新填写 API 密钥。');
+      const data = Buffer.from(profile.ciphertext);
+      const decipher = createDecipheriv('aes-256-gcm',master,data.subarray(0,12));
+      decipher.setAAD(Buffer.from(profile.id + '\0' + profile.baseUrl));
+      decipher.setAuthTag(data.subarray(12,28));
+      return Buffer.concat([decipher.update(data.subarray(28)),decipher.final()]).toString('utf8');
+    },
+  };
+}
+
+export function createProviders(db, ApiError) {
+  const keys = secretStore();
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS providers (" +
+    "id TEXT PRIMARY KEY, name TEXT NOT NULL, baseUrl TEXT NOT NULL, protocol TEXT NOT NULL," +
+    "model TEXT NOT NULL, ciphertext BLOB, keyHint TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0);" +
+    "CREATE UNIQUE INDEX IF NOT EXISTS one_active_provider ON providers(active) WHERE active=1;"
+  );
+  const mask = key => '•••• ' + key.slice(-4);
+  // Older externally provisioned profiles have no encrypted key. Keep their
+  // metadata editable, but require a new key before routing any conversations.
+  const active = db.prepare('SELECT * FROM providers WHERE active=1 AND ciphertext IS NOT NULL');
+  const find = db.prepare('SELECT * FROM providers WHERE id=?');
+  const list = db.prepare(`SELECT id,name,baseUrl,protocol,model,
+    CASE WHEN ciphertext IS NOT NULL THEN keyHint END AS keyHint,active FROM providers ORDER BY rowid`);
+  function snapshot() {
+    const rows = list.all();
+    return {
+      activeId: rows.find(row => row.active && row.keyHint)?.id ?? null,
+      providers: rows.map(({active, ...profile}) => profile),
+    };
+  }
+  function existing(id) {
+    const profile = typeof id === 'string' ? find.get(id) : null;
+    if (!profile) throw new ApiError(404,'找不到此提供商，请刷新设置。');
+    return profile;
+  }
+  function draft(body, action) {
+    const previous = body.id ? existing(body.id) : null;
+    const id = previous?.id || randomUUID();
+    const text = value => typeof value === 'string' ? value.trim() : '';
+    const name = text(body.name ?? previous?.name);
+    const protocol = body.protocol ?? previous?.protocol ?? 'responses';
+    const model = text(body.model ?? previous?.model);
+    const baseUrl = normalizeUrl(text(body.baseUrl ?? previous?.baseUrl));
+    const input = text(body.apiKey);
+    if (!['responses','chat'].includes(protocol)) throw new ApiError(400,'请选择支持的接口协议。');
+    if (action === 'save' && (!name || name.length > 64 || /[\u0000-\u001f]/.test(name))) {
+      throw new ApiError(400,'提供商名称需要包含一至六十四个字符。');
+    }
+    if (action !== 'models' && !validModel(model)) throw new ApiError(400,'请填写有效的模型名称。');
+    if (!input && (!previous || baseUrl !== previous.baseUrl)) {
+      throw new ApiError(400,previous ? '接口地址已更改，请重新输入密钥。' : '请输入密钥。');
+    }
+    const key = input || keys.read(previous);
+    if (!/^[\x21-\x7e]{8,4096}$/.test(key)) throw new ApiError(400,'密钥长度或格式有误。');
+    if ([model,name,baseUrl].some(field => field.includes(key))) {
+      throw new ApiError(400,'请仅在密钥栏填写密钥。');
+    }
+    return {profile:{id,name,baseUrl,protocol,model},key};
+  }
+
+  const disable = db.prepare('UPDATE providers SET active=0 WHERE active=1');
+  const enable = db.prepare('UPDATE providers SET active=1 WHERE id=?');
+  function select(id) {
+    disable.run();
+    enable.run(id);
+  }
+  function change(operation) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      operation();
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    return snapshot();
+  }
+  const upsert = db.prepare(
+    'INSERT INTO providers (id,name,baseUrl,protocol,model,ciphertext,keyHint) VALUES (?,?,?,?,?,?,?) ' +
+    'ON CONFLICT(id) DO UPDATE SET name=excluded.name, baseUrl=excluded.baseUrl, protocol=excluded.protocol, ' +
+    'model=excluded.model,ciphertext=excluded.ciphertext,keyHint=excluded.keyHint'
+  );
+  function save({ profile, key }, activate) {
+    const {id,name,baseUrl,protocol,model} = profile;
+    const encrypted = keys.encrypt(id,baseUrl,key);
+    return change(() => {
+      upsert.run(id,name,baseUrl,protocol,model,encrypted,mask(key));
+      if (activate !== false) select(id);
+    });
+  }
+
+  function runtime(profile, secret, probe = false) {
+    const {id,name,baseUrl,protocol,model} = profile;
+    return {
+      id,name,baseUrl,protocol,model,
+      openRelay: (signal, instructions) => openRelay(profile, secret, signal, probe, instructions),
+      openTextRelay: (signal, instructions) => openRelay(profile, secret, signal, true, instructions),
+    };
+  }
+
+  let testing = false;
+  async function test(profile, key) {
+    if (testing) throw new ApiError(409,'另一个连接测试仍在进行中。');
+    testing = true;
+    const start = Date.now();
+    const signal = AbortSignal.timeout(55000);
+    let answered = false;
+    let temp;
+    try {
+      // Connection probes have a temporary session and an empty project.
+      const home = join(process.env.HOME, 'checks');
+      mkdirSync(home, { recursive:true, mode:0o700 });
+      temp = mkdtempSync(join(home, 'check-'));
+      const cwd = join(temp, 'project');
+      mkdirSync(cwd, { mode:0o700 });
+      await runTurn({
+        cwd, codexHome: temp,
+        provider: runtime(profile,key,true),
+        ephemeral: true, readOnly: true, prompt: 'Reply only OK. Do not use any tools, files or commands.',
+        onEvent: event => { if (event.type === 'delta' && event.text?.trim()) answered = true; },
+        signal,
+      });
+      if (!answered) throw new ProviderError('接口已连接，但未收到模型回复。');
+      return {ok:true, latencyMs:Date.now()-start, model:profile.model};
+    } catch (error) {
+      if (error instanceof ProviderError) throw error;
+      throw new ApiError(502,signal.aborted ? '连接超时，请稍后再试。' : '模型未返回有效回复，请检查接口协议和模型。');
+    } finally {
+      testing = false;
+      if (temp) rmSync(temp,{recursive:true,force:true});
+    }
+  }
+
+  async function handle(method, path, body = {}) {
+    try {
+      if (method === 'GET' && path === '/api/providers') return snapshot();
+      if (method === 'POST' && path === '/api/providers') {
+        const {profile} = draft(body,'save');
+        await resolveTarget(profile.baseUrl);
+        // Re-read after the DNS lookup so deletion or replacement cannot revive an old secret.
+        return save(draft(body,'save'),body.activate);
+      }
+      if (method === 'POST' && path === '/api/providers/activate') {
+        const profile = existing(body.id);
+        const {id} = profile;
+        const key = keys.read(profile);
+        if (body.model !== undefined) {
+          if (!validModel(body.model) || !body.model.trim()) throw new ApiError(400,'请先选择模型。');
+          if (body.model.includes(key)) throw new ApiError(400,'请仅在密钥栏填写密钥。');
+        }
+        return change(() => {
+          if (body.model !== undefined) {
+            db.prepare('UPDATE providers SET model=? WHERE id=?').run(body.model.trim(),id);
+          }
+          select(id);
+        });
+      }
+      if (method === 'DELETE' && path.startsWith('/api/providers/')) {
+        const profile = existing(path.slice('/api/providers/'.length));
+        return change(() => {
+          db.prepare('DELETE FROM providers WHERE id=?').run(profile.id);
+        });
+      }
+      if (method === 'POST' && path === '/api/providers/models') {
+        const {profile,key} = draft(body,'models');
+        return await modelsFor(await resolveTarget(profile.baseUrl),key);
+      }
+      if (method === 'POST' && path === '/api/providers/test') {
+        const {profile,key} = draft(body,'test');
+        return await test(profile,key);
+      }
+      throw new ApiError(404,'提供商接口不存在。');
+    } catch (error) {
+      if (error instanceof ProviderError) throw new ApiError(400,error.message);
+      throw error;
+    }
+  }
+  return {
+    handle,
+    configured() {
+      return Boolean(active.get());
+    },
+    current() {
+      const row = active.get();
+      if (!row) throw new ApiError(409,'请先在设置中添加并启用 API 提供商。');
+      return runtime(row,keys.read(row));
+    },
+  };
+}

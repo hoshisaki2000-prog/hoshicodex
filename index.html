@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="HoshiCodex">
+  <meta name="robots" content="noindex,nofollow">
+  <title>HoshiCodex</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/codex-180.png">
+  <link rel="manifest" href="/app.webmanifest">
+  <link rel="stylesheet" href="/style.css?v=270101dot">
+  <script type="module" src="/app.js?v=270101dot"></script>
+</head>
+<body>
+  <section id="gate" hidden>
+    <canvas class="silk" aria-hidden="true"></canvas>
+    <button class="icon" id="login-theme" aria-label="切换外观" title="切换外观"><i data-i="moon"></i></button>
+    <div class="login-box">
+      <img class="login-mark" src="/icon.svg" alt="">
+      <h1>HoshiCodex</h1>
+      <p data-host></p>
+      <form id="login">
+        <input autocomplete="username" value="codex" type="hidden">
+        <label class="password">
+          <i data-i="lock"></i>
+          <input type="password" id="pass" autocomplete="current-password" placeholder="输入访问密码" aria-label="访问密码" required>
+          <button type="button" class="icon" id="reveal" aria-label="显示密码"><i data-i="eye"></i></button>
+        </label>
+        <button class="primary" id="enter">登录 <i data-i="arrowRight"></i></button>
+        <div id="login-error" role="alert"></div>
+      </form>
+    </div>
+  </section>
+  <div id="app" hidden>
+    <div id="scrim"></div>
+    <aside id="side">
+      <div class="side-head">
+        <a class="brand" href="#/" aria-label="HoshiCodex 首页"><img src="/icon.svg" alt="">HoshiCodex</a>
+        <button class="icon" data-action="panel" title="收起侧栏" aria-label="收起侧栏"><i data-i="sidebar"></i></button>
+      </div>
+      <nav>
+        <button data-action="new"><i data-i="write"></i>新任务<kbd>⌘ ⇧ O</kbd></button>
+        <button data-action="dot"><i class="orb" aria-hidden="true"></i>Dot<span class="dot-count" hidden></span></button>
+        <button data-action="search"><i data-i="search"></i>搜索任务<kbd>⌘ K</kbd></button>
+        <button data-action="files"><i data-i="folder"></i>工作区文件</button>
+        <button data-action="providers"><i data-i="cable"></i>API 提供商</button>
+      </nav>
+      <div id="recent" class="list"></div>
+      <footer>
+        <button data-action="archive"><i data-i="archive"></i>已归档</button>
+        <button data-action="settings" class="account">
+          <span class="avatar"><i data-i="settings"></i></span>
+          <span>设置<small id="active-name"></small></span><i data-i="right"></i>
+        </button>
+      </footer>
+    </aside>
+    <main>
+      <canvas class="silk" aria-hidden="true"></canvas>
+      <div id="dot-alert" hidden>
+        <button data-action="dot"><i class="orb" aria-hidden="true"></i><span><b>Dot</b><span id="dot-alert-text"></span></span></button>
+        <button class="icon" aria-label="稍后查看" id="dot-dismiss"><i data-i="x"></i></button>
+      </div>
+      <section id="dot-page" hidden aria-label="与 Dot 对话">
+        <div class="dot-header">
+          <button type="button" class="icon" id="dot-back" aria-label="返回"><i data-i="back"></i></button>
+          <button type="button" id="dot-identity" aria-label="Dot 偏好"><i class="orb" aria-hidden="true"></i>Dot</button>
+          <button type="button" class="icon" id="dot-settings" aria-label="Dot 设置"><i data-i="sliders"></i></button>
+        </div>
+        <div id="dot-scroll">
+          <div class="dot-column">
+            <section id="dot-intro">
+              <i class="orb" aria-hidden="true"></i>
+              <h1>你好，我是 Dot</h1>
+              <p></p>
+            </section>
+            <button type="button" id="dot-older" hidden>查看更早消息</button>
+            <div id="dot-messages" role="log" aria-label="Dot 消息"></div>
+          </div>
+        </div>
+        <button class="icon" id="dot-jump" aria-label="查看最新消息" hidden><i data-i="down"></i></button>
+      </section>
+      <header>
+        <div class="inbox-title">
+          <button data-action="panel" aria-label="打开侧栏"><img src="/icon.svg" alt="">Codex<i data-i="chevron"></i></button>
+          <button data-action="connection" class="host-line" aria-label="工作区连接"><i class="live-dot"></i><span data-host></span></button>
+        </div>
+        <button id="navbtn" class="icon" aria-label="展开侧栏" data-action="panel"><i data-i="sidebar"></i></button>
+        <button id="mobile-nav" class="icon" aria-label="菜单" data-action="panel"><i data-i="menu"></i></button>
+        <div class="crumb"><i data-i="terminal"></i>工作区<i data-i="right"></i></div>
+        <button type="button" class="page-title" aria-label="切换任务" data-action="switch" aria-haspopup="dialog">
+          <span class="title-line"><span id="title">Codex</span><i data-i="chevron"></i></span>
+          <small class="host-line"><i class="live-dot"></i><span data-host></span></small>
+        </button>
+        <div class="head-actions">
+          <button class="icon open-files" data-action="files" aria-label="工作区文件" title="工作区文件"><i data-i="folder"></i></button>
+          <button class="icon" id="live" data-action="activity" aria-label="任务活动" title="任务活动"><i data-i="pulse"></i></button>
+          <button class="icon" id="head-action" data-action="search" aria-label="搜索任务"><i data-i="search"></i></button>
+          <button class="icon" id="write-task" data-action="new" aria-label="新任务"><i data-i="write"></i></button>
+          <button class="icon" id="gear" data-action="settings" title="设置" aria-label="设置"><i data-i="settings"></i></button>
+        </div>
+      </header>
+      <div id="scroll">
+        <section id="welcome" class="column">
+          <div class="greeting">
+            <img src="/icon.svg" alt="">
+            <h1>今天想做点什么？</h1>
+            <button data-action="connection" class="host-line" aria-label="连接详情"><i class="live-dot"></i><span data-host></span><i data-i="right"></i></button>
+          </div>
+          <div id="center-slot"></div>
+          <div id="starters">
+            <button data-mode-pick="plan"><i data-i="plan"></i><span>方案模式</span><i data-i="diagonal"></i></button>
+            <button data-mode-pick="goal"><i data-i="goal"></i><span>追求目标</span><i data-i="diagonal"></i></button>
+            <button data-mode-pick="team"><i data-i="team"></i><span>多智能体</span><i data-i="diagonal"></i></button>
+          </div>
+        </section>
+        <div id="mobile-home">
+          <div class="filters" role="group" aria-label="筛选任务">
+            <button data-filter="all" class="selected">全部任务</button>
+            <button data-filter="running">进行中</button>
+            <button data-filter="pinned">已置顶</button>
+            <button data-filter="archived">已归档</button>
+          </div>
+          <div id="pull" hidden><i data-i="refresh"></i></div>
+          <button id="dot-inbox" data-action="dot" hidden>
+            <i class="orb" aria-hidden="true"></i>
+            <span><b>Dot</b><span id="dot-preview"></span></span>
+            <i data-i="right"></i>
+          </button>
+          <div id="tasks" class="list"></div>
+        </div>
+        <div id="running-tasks" class="column" hidden></div>
+        <article class="column" id="messages" hidden></article>
+      </div>
+      <section id="dock" class="column">
+        <div id="dot-compose" hidden>
+          <div id="dot-suggestions">
+            <button type="button" id="dot-topic"><i data-i="spark"></i>找个话题</button>
+            <button type="button" id="dot-context"><i data-i="message"></i>聊聊任务</button>
+            <button type="button" id="dot-memory"><i data-i="memory"></i>记忆</button>
+          </div>
+          <form id="dot-form">
+            <textarea rows="1" id="dot-input" placeholder="和 Dot 聊聊…" aria-label="给 Dot 发消息" maxlength="8000"></textarea>
+            <button class="icon" id="dot-send" aria-label="发送给 Dot" disabled><i data-i="up"></i></button>
+          </form>
+        </div>
+        <button id="jump" class="icon" aria-label="回到最新消息" hidden><i data-i="down"></i></button>
+        <div id="turn-info" hidden>
+          <button id="waiting" hidden></button>
+          <button id="usage" hidden></button>
+        </div>
+        <form id="composer">
+          <div class="editor-title">
+            <button type="button" class="icon" data-action="collapse" aria-label="收起编辑器"><i data-i="chevron"></i></button>
+            <strong>新任务</strong>
+            <button type="button" data-action="modes">模式<i data-i="chevron"></i></button>
+          </div>
+          <button type="button" id="mode-chip" title="退出当前模式" hidden></button>
+          <div id="images"></div>
+          <div id="documents"></div>
+          <textarea id="prompt" rows="1" aria-label="给 Codex 发送消息" placeholder="向 Codex 提问或描述任务" maxlength="100000"></textarea>
+          <button type="button" class="icon" id="expand-prompt" data-action="expand" aria-label="全屏编辑"><i data-i="expand"></i></button>
+          <div class="tools">
+            <button type="button" class="icon" id="attach" title="添加与工具" aria-label="添加与工具" aria-haspopup="dialog"><i data-i="plus"></i></button>
+            <input id="upload" type="file" accept="image/*" multiple hidden>
+            <input id="camera" type="file" accept="image/*" capture="environment" hidden>
+            <input id="pick-file" type="file" multiple hidden>
+            <button type="button" class="model" data-action="model" aria-label="提供商与模型"><span id="model-name"></span><i data-i="chevron"></i></button>
+            <button type="button" class="effort" data-action="effort" aria-label="推理强度"><i data-i="brain"></i><span id="effort"></span><i data-i="chevron"></i></button>
+            <button type="button" class="permission" data-action="permission" aria-label="工作区权限"><i data-i="shield"></i><span id="permission-label"></span></button>
+            <button type="button" class="icon" id="dictate" aria-label="语音输入" title="语音输入" hidden><i data-i="mic"></i></button>
+            <button id="send" class="icon" type="submit" disabled aria-label="发送"><i data-i="up"></i></button>
+          </div>
+        </form>
+        <div id="phone-bar" role="navigation" aria-label="工作区导航">
+          <button data-action="back" aria-label="任务首页"><i data-i="home"></i></button>
+          <button data-action="dot" aria-label="Dot"><i class="orb" aria-hidden="true"></i><span class="dot-count" hidden></span></button>
+          <button data-action="files" aria-label="工作区文件"><i data-i="folder"></i></button>
+          <button data-action="settings" aria-label="设置"><i data-i="settings"></i></button>
+        </div>
+      </section>
+    </main>
+  </div>
+  <dialog id="add-menu" aria-label="添加与工具"></dialog>
+  <dialog id="dialog" aria-labelledby="sheet-title">
+    <div class="sheet-head"><h2 id="sheet-title"></h2><button class="icon" aria-label="关闭" id="close"><i data-i="x"></i></button></div>
+    <div id="sheet"></div>
+  </dialog>
+  <dialog id="settings" aria-label="设置">
+    <div class="prefs-nav">
+      <div class="nav-title"><h2>设置</h2><button class="icon" id="nav-close" aria-label="关闭设置"><i data-i="x"></i></button></div>
+      <button data-tab="connection"><i data-i="monitor"></i>工作区连接</button>
+      <button data-tab="providers"><i data-i="cable"></i>API 提供商</button>
+      <button data-tab="editor"><i data-i="sliders"></i>编写器与任务</button>
+      <button data-tab="behavior"><i data-i="brain"></i>对话与权限</button>
+      <button data-tab="appearance"><i data-i="palette"></i>外观与操作</button>
+      <button data-tab="security"><i data-i="shield"></i>账户与安全</button>
+      <button id="leave"><i data-i="logout"></i>退出登录</button>
+    </div>
+    <div class="prefs-right">
+      <div class="prefs-head">
+        <button class="icon" id="prefs-back" aria-label="返回"><i data-i="back"></i></button>
+        <h2 id="prefs-title">API 提供商</h2>
+        <button class="icon" id="prefs-close" aria-label="关闭设置"><i data-i="x"></i></button>
+      </div>
+      <div id="prefs-content"></div>
+      <div id="prefs-status" role="status" hidden></div>
+    </div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>
