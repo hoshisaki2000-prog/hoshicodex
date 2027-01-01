@@ -164,7 +164,7 @@ export function createDot({ $, el, button, icon, action, api, report, toast, mob
     open();
     fit();
     controls();
-    input.focus();
+    input.focus({ preventScroll: true });
   }
   function chooseTask() {
     openSheet('选择要聊的任务');
@@ -203,7 +203,7 @@ export function createDot({ $, el, button, icon, action, api, report, toast, mob
           input.value = prior.text;
           fit();
           controls();
-          input.focus();
+          input.focus({ preventScroll: true });
         } else toast('请在输入框重新编辑后发送。');
       });
       retry.append(row.status === 'stopped' ? '已停止 · 重试' : '重试');

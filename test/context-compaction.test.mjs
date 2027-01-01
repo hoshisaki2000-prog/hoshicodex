@@ -1,0 +1,216 @@
+import assert from 'node:assert/strict';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { runTurn } from '../codex-bridge.mjs';
+import { upstreamError } from '../providers.mjs';
+
+process.env.NODE_ENV = 'test';
+const completed = (text = 'Context recovered') => ({ method: 'turn/completed', params: { turn: { status: 'completed',
+  items: [{ id: 'final', type: 'agentMessage', phase: 'final_answer', text }] } } });
+const compacted = { method: 'turn/completed', params: { turn: { status: 'completed', items: [] } } };
+const contextError = { method: 'error', params: { willRetry: false, error: { codexErrorInfo: 'contextWindowExceeded' } } };
+const contextFailed = { method: 'turn/completed', params: { turn: { status: 'failed', error: { codexErrorInfo: 'contextWindowExceeded' }, items: [] } } };
+
+async function fixture(t, respond, options = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'hoshicodex-context-'));
+  const previous = process.env.CODEX_BIN;
+  const controller = new AbortController();
+  const events = [], requests = [];
+  const statusWaiters = [];
+  let following, followReady;
+  let settled = false;
+  const relay = { token: 'offline-token', close() {} };
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const value = JSON.parse(Buffer.concat(chunks));
+    if (req.url === '/v1/continue') { following = res; followReady?.(); return; }
+    requests.push(value);
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(await respond(value, requests, relay)));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  relay.url = 'http://127.0.0.1:' + server.address().port + '/v1';
+  process.env.CODEX_BIN = join(home, 'offline-codex');
+  cpSync(join(import.meta.dirname, 'fixtures/context-codex.mjs'), process.env.CODEX_BIN);
+  chmodSync(process.env.CODEX_BIN, 0o700);
+  writeFileSync(join(home, 'context-scenario'), options.scenario || 'normal');
+  const done = runTurn({ home, cwd: home, threadId: 'existing-thread', prompt: 'Original unexecuted request',
+    provider: { model: 'managed-model', openRelay: async () => relay }, readOnly: true,
+    effort: 'ultra', fastMode: true, signal: controller.signal, ...options,
+    onEvent(event) { events.push(event); for (const resolve of statusWaiters.splice(0)) resolve(); },
+  });
+  done.then(() => { settled = true; }, () => { settled = true; });
+  t.after(async () => {
+    controller.abort();
+    await done.catch(() => {});
+    if (previous === undefined) delete process.env.CODEX_BIN; else process.env.CODEX_BIN = previous;
+    server.close(); server.closeAllConnections();
+    rmSync(home, { recursive: true, force: true });
+  });
+  return { done, events, requests, relay, controller, settled: () => settled,
+    rpc: () => readFileSync(join(home, 'context-rpc.jsonl'), 'utf8').trim().split('\n').map(JSON.parse),
+    async status(pattern) { while (!events.some(event => event.type === 'status' && pattern.test(event.text))) await new Promise(resolve => statusWaiters.push(resolve)); },
+    async continue(messages) {
+      if (!following) await new Promise(resolve => { followReady = resolve; });
+      following.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(messages));
+      following = undefined;
+    },
+  };
+}
+
+test('recognizes context length failures without forwarding upstream content', () => {
+  for (const status of [400, 413, 422]) {
+    const error = upstreamError(status, { error: { code: 'context_length_exceeded', message: 'private content' } });
+    assert.equal(error.contextWindowExceeded, true);
+    assert.doesNotMatch(error.message, /private/);
+  }
+  assert.equal(upstreamError(401, { error: { code: 'context_length_exceeded' } }).contextWindowExceeded, undefined);
+});
+
+for (const kind of ['native-cli', 'relay-context']) {
+  test(kind + ' context failures compact once and resume with the same model and permissions', async t => {
+    const f = await fixture(t, (request, requests, relay) => {
+      if (request.compact) return [compacted];
+      if (requests.length === 1) {
+        if (kind === 'relay-context') relay.error = Object.assign(new Error('context'), { contextWindowExceeded: true });
+        return kind === 'native-cli' ? [contextError, contextFailed] : [{ ...contextFailed, params: { turn: { status: 'failed', items: [] } } }];
+      }
+      return [completed()];
+    });
+    await f.done;
+    assert.deepEqual(f.requests.map(request => request.compact), [false, true, false]);
+    const first = f.requests[0].params, resumed = f.requests[2].params;
+    for (const field of ['model', 'sandboxPolicy', 'effort', 'serviceTier', 'threadId']) assert.deepEqual(resumed[field], first[field]);
+    assert.match(resumed.input[0].text, /不要重复已完成/);
+    assert.equal(f.rpc().filter(value => value.method === 'thread/compact/start').length, 1);
+  });
+}
+
+for (const scenario of ['normal', 'standalone', 'standalone-late']) {
+  test('nearly full persisted usage compacts before submitting new work (' + scenario + ')', async t => {
+    const f = await fixture(t, request => request.compact ? scenario === 'standalone'
+      ? [{ method: 'thread/compacted', withoutTurn: true }] : scenario === 'standalone-late'
+        ? [{ method: 'thread/compacted' }, { method: 'turn/started', params: { turn: {} } }, compacted] : [compacted] : [completed()], {
+      scenario, contextUsage: { used: 85_000, limit: 100_000 },
+    });
+    await f.done;
+    assert.deepEqual(f.requests.map(request => request.compact), [true, false]);
+    assert.equal(f.requests[1].params.input[0].text, 'Original unexecuted request');
+    const config = f.rpc().find(value => value.method === 'thread/resume').params.config;
+    assert.equal(config.model_auto_compact_token_limit, 85_000);
+    assert.equal(f.events.some(event => event.text === '上下文即将用满，正在提前压缩'), true);
+  });
+}
+
+test('unknown windows, low usage, new threads and ephemeral checks do not trigger precompaction', async t => {
+  for (const options of [{ contextUsage: { used: 90_000 } }, { contextUsage: { used: 84, limit: 100 } },
+    { threadId: undefined, contextUsage: { used: 90, limit: 100 } }, { ephemeral: true, contextUsage: { used: 90, limit: 100 } }]) {
+    const f = await fixture(t, () => [completed()], options);
+    await f.done;
+    assert.equal(f.requests.some(request => request.compact), false);
+  }
+});
+
+test('a failed recovery cannot loop back into another compaction', async t => {
+  const f = await fixture(t, request => request.compact ? [compacted] : [contextError, contextFailed]);
+  await assert.rejects(f.done);
+  assert.deepEqual(f.requests.map(request => request.compact), [false, true, false]);
+});
+
+test('a context error directly rejecting turn/start recovers without waiting for turn/completed', async t => {
+  const f = await fixture(t, request => request.compact ? [compacted] : [completed()], { scenario: 'rpc-context' });
+  await f.done;
+  assert.deepEqual(f.requests.map(request => request.compact), [true, false]);
+  assert.equal(f.requests[1].params.input[0].text, 'Original unexecuted request');
+  assert.equal(f.rpc().filter(value => value.method === 'turn/start').length, 2);
+});
+
+test('automatic compaction has a hard deadline even while metadata continues', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await fixture(t, () => [{ method: 'item/started', params: { item: { id: 'auto', type: 'contextCompaction' } } },
+    { method: 'thread/tokenUsage/updated', params: { tokenUsage: { last: { totalTokens: 99 }, modelContextWindow: 100 } } }]);
+  const rejected = assert.rejects(f.done, /上下文压缩超时/);
+  await f.status(/正在压缩/);
+  t.mock.timers.tick(119_999);
+  assert.equal(f.settled(), false);
+  t.mock.timers.tick(1);
+  await rejected;
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.rpc().some(value => value.method === 'thread/compact/start'), false);
+});
+
+test('completed automatic compaction permits long tools without replaying the current turn', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const item = { id: 'auto', type: 'contextCompaction' };
+  const f = await fixture(t, () => [{ method: 'item/started', params: { item } },
+    { method: 'item/completed', params: { item } },
+    { method: 'item/started', params: { item: { id: 'tool', type: 'commandExecution', command: 'sleep 180', status: 'inProgress' } } }]);
+  await f.status(/上下文已压缩/);
+  t.mock.timers.tick(180_000);
+  assert.equal(f.settled(), false);
+  await f.continue([completed()]);
+  await f.done;
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.rpc().filter(value => value.method === 'turn/start').length, 1);
+});
+
+test('canceling a proactive compaction never submits the unexecuted prompt', async t => {
+  const f = await fixture(t, () => [], { contextUsage: { used: 90, limit: 100 } });
+  const rejected = assert.rejects(f.done, { name: 'AbortError' });
+  await f.status(/提前压缩/);
+  f.controller.abort();
+  await rejected;
+  assert.equal(f.rpc().filter(value => value.method === 'turn/start').length, 0);
+});
+
+test('the installed CLI precompacts a resumed thread before receiving its new prompt', { timeout: 30000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'hoshicodex-real-precompact-'));
+  mkdirSync(join(home, '.codex'));
+  const previous = process.env.CODEX_BIN;
+  const requests = [], events = [];
+  let phase = 'initial', threadId;
+  const relay = { token: 'offline-token', close() {} };
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    requests.push({ phase, body });
+    const item = { id: 'msg_' + requests.length, type: 'message', role: 'assistant', status: 'completed',
+      content: [{ type: 'output_text', text: 'Offline summary and result', annotations: [] }] };
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (const event of [
+      { type: 'response.created', response: { id: 'resp_' + requests.length, status: 'in_progress', output: [] } },
+      { type: 'response.output_item.added', output_index: 0, item: { ...item, status: 'in_progress', content: [] } },
+      { type: 'response.output_item.done', output_index: 0, item },
+      { type: 'response.completed', response: { id: 'resp_' + requests.length, status: 'completed', output: [item] } },
+    ]) res.write('event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n');
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  relay.url = 'http://127.0.0.1:' + server.address().port + '/v1';
+  process.env.CODEX_BIN = join(import.meta.dirname, '../node_modules/@openai/codex/bin/codex.js');
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_BIN; else process.env.CODEX_BIN = previous;
+    server.close(); server.closeAllConnections();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const turn = { home, cwd: home, provider: { model: 'offline-test-model', openRelay: async () => relay },
+    readOnly: true, signal: t.signal, onEvent(event) {
+      events.push(event);
+      if (event.type === 'thread') threadId = event.threadId;
+      if (event.type === 'status' && event.text.includes('提前压缩')) phase = 'compacting';
+      if (event.type === 'status' && event.text.includes('上下文已压缩')) phase = 'continued';
+    } };
+  await runTurn({ ...turn, prompt: 'First offline request' });
+  assert.ok(threadId);
+  await runTurn({ ...turn, threadId, prompt: 'NEW ORIGINAL USER PROMPT', contextUsage: { used: 85_000, limit: 100_000 } });
+  assert.equal(requests.filter(request => request.phase === 'compacting').length, 1);
+  const continued = requests.filter(request => request.phase === 'continued');
+  assert.equal(continued.length, 1);
+  assert.match(JSON.stringify(continued[0].body.input), /NEW ORIGINAL USER PROMPT/);
+  assert.doesNotMatch(JSON.stringify(requests.filter(request => request.phase === 'compacting')), /NEW ORIGINAL USER PROMPT/);
+  assert.ok(events.some(event => event.text === '上下文已压缩，正在继续'));
+});

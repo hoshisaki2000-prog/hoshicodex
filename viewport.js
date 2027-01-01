@@ -38,6 +38,7 @@ export function watchViewport({ win = window, doc = win.document,
   let width = 0;
   let previous;
   let frame;
+  let frameTimeout;
   let disposed = false;
 
   function update() {
@@ -52,6 +53,18 @@ export function watchViewport({ win = window, doc = win.document,
       visualHeight: visual?.height, visualTop: visual?.offsetTop, scale: visual?.scale,
       focused: editable(doc.activeElement), touch: win.navigator?.maxTouchPoints > 0 || coarse?.matches,
     });
+    // iOS may independently scroll the root to reveal a focused control, even
+    // with overflow:hidden. That scroll must not be added to visualViewport's
+    // keyboard offset. Keep scrolling inside the conversation/editor/sheets.
+    // This also runs for unchanged dimensions: a late focus scroll does not
+    // necessarily trigger another viewport resize.
+    const scroller = doc.scrollingElement || root;
+    if (!next.zoomed && (win.navigator?.maxTouchPoints > 0 || coarse?.matches) &&
+      (win.scrollX || win.scrollY || scroller.scrollTop || scroller.scrollLeft)) {
+      win.scrollTo?.({ left: 0, top: 0, behavior: 'instant' });
+      scroller.scrollTop = 0;
+      scroller.scrollLeft = 0;
+    }
     if (previous && Object.keys(next).every(key => next[key] === previous[key])) return next;
     const follow = beforeChange();
     root.style.setProperty('--layout-height', next.layoutHeight + 'px');
@@ -65,7 +78,17 @@ export function watchViewport({ win = window, doc = win.document,
 
   function schedule() {
     if (disposed || frame !== undefined) return;
-    frame = win.requestAnimationFrame(() => { frame = undefined; update(); });
+    function apply() {
+      if (disposed || frame === undefined) return;
+      win.cancelAnimationFrame(frame);
+      win.clearTimeout(frameTimeout);
+      frame = frameTimeout = undefined;
+      update();
+    }
+    frame = win.requestAnimationFrame(apply);
+    // WebKit can pause animation frames during a keyboard transition. A
+    // viewport event must still move the composer above the keyboard then.
+    frameTimeout = win.setTimeout(apply, 80);
   }
   function settle() {
     if (disposed) return;
@@ -84,6 +107,7 @@ export function watchViewport({ win = window, doc = win.document,
     listeners.push(() => target.removeEventListener(type, callback));
   }
   listen(win, 'resize', settle);
+  listen(win, 'scroll', schedule);
   listen(win, 'orientationchange', () => { baseline = 0; width = 0; settle(); });
   listen(win, 'pageshow', settle);
   listen(win, 'focus', settle);
@@ -101,5 +125,6 @@ export function watchViewport({ win = window, doc = win.document,
     for (const timer of timers) win.clearTimeout(timer);
     timers.clear();
     if (frame !== undefined) win.cancelAnimationFrame(frame);
+    if (frameTimeout !== undefined) win.clearTimeout(frameTimeout);
   } };
 }

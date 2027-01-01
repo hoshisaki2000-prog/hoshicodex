@@ -39,9 +39,11 @@
 @supports (height: 100dvh) { :root { --layout-height: 100dvh; } }
 :root.keyboard { --bottom: 0px; }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-html { height: 100%; overflow: hidden; }
+html { height: 100%; overflow: hidden; overscroll-behavior: none; }
 body, h1, h2, h3, p { margin: 0; }
-body { height: var(--layout-height); overflow: hidden; overscroll-behavior: none; }
+/* Only the conversation and sheets scroll. Safari can otherwise scroll the
+   document to a focused textarea after its keyboard has resized the app. */
+body { position: fixed; inset: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; }
 button, input, textarea { font: inherit; color: inherit; border: 0; background: none; padding: 0; margin: 0; }
 button, a { cursor: pointer; touch-action: manipulation; text-decoration: none; color: inherit; }
 button { display: inline-flex; gap: 9px; align-items: center; justify-content: center; user-select: none; transition: background .15s, color .15s, opacity .15s; }
@@ -63,7 +65,7 @@ svg { flex-shrink: 0; width: 19px; height: 19px; stroke-width: 1.8; }
 .primary:disabled { opacity: .55; }
 #enter { margin-top: 14px; }
 #login-error { color: var(--danger); font-size: 14px; margin: 12px 0; }
-#app { position: relative; top: var(--view-top); display: flex; height: var(--view-height); overflow: hidden; }
+#app { position: absolute; inset-inline: 0; top: var(--view-top); display: flex; height: var(--view-height); overflow: hidden; }
 #side { width: 268px; padding: var(--top) 12px var(--bottom); display: flex; flex-direction: column; background: var(--side); border-right: 1px solid var(--line); }
 #scrim, #mobile-home, #mobile-nav, #navbtn { display: none; }
 .side-head { display: flex; align-items: center; justify-content: space-between; padding: 0 0 0 9px; height: 67px; flex-shrink: 0; }
@@ -99,7 +101,7 @@ kbd { font: 12px Inter,sans-serif; margin-left: auto; color: var(--soft); }
 .account small { display: block; color: var(--muted); font-size: 12px; letter-spacing: .1px; }
 .avatar { position: relative; display: grid; place-items: center; width: 35px; height: 35px; border-radius: 50%; background: #e2edfa; color: #355d8c; }
 .account>svg { margin-left: auto; color: var(--muted); }
-main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
 main header { display: flex; align-items: center; gap: 10px; padding: var(--top) 22px 0; height: calc(64px + var(--top)); flex: 0 0 auto; }
 #title { font-size: 16px; font-weight: 540; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .head-actions { display: flex; gap: 5px; margin-left: auto; }

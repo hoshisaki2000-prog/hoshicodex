@@ -58,6 +58,18 @@ test('real model progress resets the idle limit without publishing reasoning', a
   assert.equal(stream.destroyed, true);
 });
 
+test('repeated response status metadata cannot keep a stalled stream alive', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stream = new PassThrough();
+  const done = assert.rejects(collect(modelLines(stream)), /长时间未返回有效进度/);
+  await setImmediate();
+  t.mock.timers.tick(299_000);
+  stream.write(frame({ type: 'response.in_progress' }));
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  await done;
+});
+
 test('recovery signals include hidden reasoning but exclude transport and response metadata', async () => {
   const metadata = [': heartbeat\n\n', frame({ type: 'heartbeat' }), frame({ type: 'response.created' }),
     frame({ type: 'response.in_progress' }), frame({ choices: [{ delta: { role: 'assistant' } }] })];

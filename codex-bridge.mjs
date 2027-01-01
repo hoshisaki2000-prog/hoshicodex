@@ -10,6 +10,17 @@ import { runTextTurn } from './text-runner.mjs';
 
 const clientInfo = { name: 'hoshicodex', title: 'HoshiCodex', version };
 class ReconnectTimeoutError extends Error {}
+class ContextCompactionError extends Error {}
+
+function validContextUsage(value) {
+  return Number.isSafeInteger(value?.used) && value.used >= 0 &&
+    Number.isSafeInteger(value?.limit) && value.limit > 0;
+}
+
+function contextFailure(error) {
+  return error?.codexErrorInfo === 'contextWindowExceeded' || error?.contextWindowExceeded ||
+    error?.sessionTurnLimitExceeded;
+}
 const modeInstructions = new Map([
   ['plan', '本轮只读。先检查现有情况，再给出可执行的方案、具体步骤和验证方法。请在最终回复中列出需要用户决定的问题。'],
   ['goal', '把本轮用户请求作为目标。明确完成条件，在授权范围内按步骤执行并核验结果，说明已完成项及仍存在的阻碍。目标仅限本轮。'],
@@ -149,7 +160,7 @@ async function runWithAccess({ provider, ...turn }, rootAccess) {
   try {
     await executeTurn({ ...turn, model: provider.model, relay, rootAccess });
   } catch (error) {
-    if (error.name === 'AbortError' || error instanceof ReconnectTimeoutError) throw error;
+    if (error.name === 'AbortError' || error instanceof ReconnectTimeoutError || error instanceof ContextCompactionError) throw error;
     throw relay.error || error;
   } finally {
     relay.close();
@@ -159,9 +170,10 @@ async function runWithAccess({ provider, ...turn }, rootAccess) {
 async function executeTurn({
   cwd, threadId, prompt = '', images = [], model, effort, fastMode, onEvent, signal, relay,
   readOnly = false, ephemeral = false, codexHome, mode, messages = [], home = process.env.HOME,
-  rootAccess,
+  rootAccess, contextUsage,
 }) {
   const planning = mode === 'plan';
+  const manageContext = Boolean(threadId) && !ephemeral && validContextUsage(contextUsage);
   // Resumed conversations can still contain the prior plan-mode prompt.
   // Explicitly restore default mode when continuing with an implementation.
   const setMode = planning || Boolean(threadId);
@@ -228,10 +240,14 @@ async function executeTurn({
   let turnId;
   let failure;
   let stopping = false;
-  let compacting = false;
+  let compacting;
+  let automaticCompaction;
+  const retiredTurns = new Set();
   let recovered = false;
   let compactTimer;
+  let startTimer;
   let reconnectTimer;
+  let upstreamRetrying = false;
   let interruptTimer;
   let terminateTimer;
   let killTimer;
@@ -288,6 +304,8 @@ async function executeTurn({
   }
 
   function startTurn(id, turnInput) {
+    clearTimeout(startTimer);
+    startTimer = setTimeout(() => finish(new Error('Codex 启动超时。'), true), 60_000);
     send({
       id, method: 'turn/start',
       params: {
@@ -302,10 +320,56 @@ async function executeTurn({
     });
   }
 
+  function compactDeadline() {
+    // A hard deadline for this phase: heartbeats, retries and token metadata
+    // must not extend an automatic or manually requested compaction forever.
+    if (!compactTimer) compactTimer = setTimeout(() => finish(new ContextCompactionError(
+      '上下文压缩超时，已停止本轮。已完成的操作会保留，请稍后重试或新建对话。'), true), 120_000);
+  }
+
+  function beginCompaction(reason, beforePrompt = false) {
+    if (stopping || recovered || compacting) return false;
+    recovered = true;
+    compacting = { beforePrompt, turnId: undefined, acknowledged: false, completed: false };
+    failure = undefined;
+    relay.error = undefined;
+    reconnected(false);
+    clearTimeout(startTimer);
+    if (turnId) retiredTurns.add(turnId);
+    turnId = undefined;
+    onEvent({ type: 'status', text: reason });
+    compactDeadline();
+    send({ id: 5, method: 'thread/compact/start', params: { threadId: activeThread } });
+    return true;
+  }
+
+  function completeCompaction() {
+    if (!compacting || stopping) return;
+    const { beforePrompt, turnId: completedTurn } = compacting;
+    if (completedTurn) retiredTurns.add(completedTurn);
+    compacting = undefined;
+    automaticCompaction = undefined;
+    clearTimeout(compactTimer);
+    compactTimer = undefined;
+    failure = undefined;
+    relay.error = undefined;
+    reconnected(false);
+    turnId = undefined;
+    details.turnEvent('thread/compacted', { threadId: activeThread });
+    onEvent({ type: 'status', text: '上下文已压缩，正在继续' });
+    startTurn(6, beforePrompt ? input : [{ type: 'text',
+      text: '上下文已压缩。请从中断处继续完成用户上一条请求，保留已经完成的操作。不要重复已完成的工具操作。', text_elements: [] }]);
+  }
+
   function response({ id, result, error }) {
     if (error) {
       if (id === 2 && threadId) return finish(new Error('无法恢复这段 Codex 对话，请检查会话是否可用。'));
-      if (id === 5) return finish(new Error('上下文压缩失败，请稍后重试或新建对话。'));
+      if (id === 5) return finish(new ContextCompactionError('上下文压缩失败，请稍后重试或新建对话。'));
+      if ((id === 3 || id === 6) && !recovered && (contextFailure(error.data) || contextFailure(relay.error))) {
+        // A rejected turn/start never accepted the new prompt. Submit that
+        // original input after compaction, rather than a generic continuation.
+        if (beginCompaction('对话上下文已满，正在压缩后继续', true)) return;
+      }
       return finish(turnError(error.data));
     }
     if (id === 1) {
@@ -319,6 +383,7 @@ async function executeTurn({
           sandbox,
           modelProvider: 'panel',
           config: {
+            ...(manageContext ? { model_auto_compact_token_limit: Math.floor(contextUsage.limit * 0.85) } : {}),
             sandbox_workspace_write: {
               network_access: false, writable_roots: [],
               exclude_tmpdir_env_var: true, exclude_slash_tmp: true,
@@ -337,10 +402,17 @@ async function executeTurn({
       }
       onEvent({ type: 'thread', threadId: activeThread });
       if (stopping) return;
+      if (manageContext && contextUsage.used >= contextUsage.limit * 0.85) {
+        beginCompaction('上下文即将用满，正在提前压缩', true);
+        return;
+      }
       startTurn(3, input);
     } else if (id === 3 || id === 6) {
       turnId = result.turn.id;
       clearTimeout(startTimer);
+    } else if (id === 5 && compacting) {
+      compacting.acknowledged = true;
+      if (compacting.completed && !compacting.turnId) completeCompaction();
     }
   }
 
@@ -350,8 +422,53 @@ async function executeTurn({
       if (turnId) details.childEvent(method, params, activeThread);
       return;
     }
-    if (method === 'turn/started') turnId ??= params.turn.id;
+    const notificationTurn = params.turnId || params.turn?.id;
+    if (notificationTurn && retiredTurns.has(notificationTurn)) return;
+    if (method === 'thread/compacted') {
+      if (compacting) {
+        compacting.completed = true;
+        if (!compacting.turnId && params.turnId) retiredTurns.add(params.turnId);
+        if (compacting.acknowledged && !compacting.turnId) completeCompaction();
+      } else if (automaticCompaction) {
+        automaticCompaction = undefined;
+        clearTimeout(compactTimer);
+        compactTimer = undefined;
+        details.turnEvent(method, params);
+        onEvent({ type: 'status', text: '上下文已压缩，正在继续' });
+      }
+      return;
+    }
+    if (method === 'thread/tokenUsage/updated') {
+      // Compatible app-server wrappers may omit turnId on this thread-scoped
+      // notification. Never accept another thread's usage or retired turns.
+      if (!compacting && !automaticCompaction && (!params.turnId || params.turnId === turnId)) details.turnEvent(method, params);
+      return;
+    }
+    if (method === 'turn/started') {
+      if (retiredTurns.has(params.turn.id)) return;
+      if (compacting) compacting.turnId ??= params.turn.id;
+      turnId ??= params.turn.id;
+    }
+    // A few compatible wrappers report completion without a started event.
+    if (compacting && method === 'turn/completed' && !compacting.turnId) {
+      compacting.turnId = params.turn.id;
+      turnId = params.turn.id;
+    }
     if (!turnId || (params.turnId || params.turn?.id) !== turnId) return;
+    if (params.item?.type === 'contextCompaction') {
+      if (method === 'item/started') {
+        if (!compacting) {
+          automaticCompaction = params.item.id;
+          onEvent({ type: 'status', text: '上下文即将用满，正在压缩' });
+        }
+        compactDeadline();
+      } else if (method === 'item/completed' && !compacting && automaticCompaction) {
+        automaticCompaction = undefined;
+        clearTimeout(compactTimer);
+        compactTimer = undefined;
+        onEvent({ type: 'status', text: '上下文已压缩，正在继续' });
+      }
+    }
     // This deadline covers only a broken model connection. Metadata, repeated
     // retry notices and unrelated child threads cannot keep it alive. Actual
     // model/tool progress ends it, so long commands keep their normal limits.
@@ -374,34 +491,23 @@ async function executeTurn({
             reconnectTimer = setTimeout(() => finish(new ReconnectTimeoutError(
               '重新连接 Codex 超时，已停止本轮。已完成的操作会保留，请稍后重试。'), true), 120_000);
           }
-        } else failure = turnError(params.error);
+        } else {
+          failure = turnError(params.error);
+          if (contextFailure(params.error)) failure.contextWindowExceeded = true;
+        }
         break;
       case 'turn/completed':
         if (params.turn.status === 'interrupted') return finish(aborted());
         if (params.turn.status !== 'completed') {
-          if (!recovered && relay.error?.sessionTurnLimitExceeded) {
-            recovered = true;
-            compacting = true;
-            failure = undefined;
-            relay.error = undefined;
-            reconnected(false);
-            turnId = undefined;
-            onEvent({ type: 'status', text: '会话已达回复上限，正在压缩上下文' });
-            compactTimer = setTimeout(() => finish(new Error('上下文压缩超时，请稍后重试或新建对话。'), true), 120_000);
-            send({ id: 5, method: 'thread/compact/start', params: { threadId: activeThread } });
-            return;
+          if (compacting) return finish(new ContextCompactionError('上下文压缩失败，请稍后重试或新建对话。'));
+          if (!recovered && (contextFailure(relay.error) || contextFailure(failure) || contextFailure(params.turn.error))) {
+            if (beginCompaction(relay.error?.sessionTurnLimitExceeded
+              ? '会话已达回复上限，正在压缩上下文' : '对话上下文已满，正在压缩后继续')) return;
           }
           return finish(failure || turnError(params.turn.error));
         }
         if (compacting) {
-          clearTimeout(compactTimer);
-          compacting = false;
-          failure = undefined;
-          relay.error = undefined;
-          reconnected(false);
-          turnId = undefined;
-          onEvent({ type: 'status', text: '上下文已压缩，正在继续' });
-          startTurn(6, [{ type: 'text', text: '上下文已压缩。请从中断处继续完成用户上一条请求，保留已经完成的操作。', text_elements: [] }]);
+          completeCompaction();
           return;
         }
         for (const item of params.turn.items || []) answer.itemText(item, true);
@@ -411,13 +517,27 @@ async function executeTurn({
 
   const abort = () => finish(aborted(), true);
   const relayFailure = () => finish(relay.error || new Error('模型连接中断，请稍后重试。'), true);
-  const relayProgress = () => { if (!stopping) reconnected(); };
+  const relayProgress = () => {
+    if (stopping) return;
+    reconnected();
+    if (upstreamRetrying) {
+      upstreamRetrying = false;
+      onEvent({ type: 'status', text: '上游连接已恢复，正在继续处理' });
+    }
+  };
+  const relayRetry = event => {
+    if (stopping) return;
+    upstreamRetrying = true;
+    const attempt = event.detail?.attempt === 3 ? '三' : '二';
+    onEvent({ type: 'status', text: '上游暂时不可用，正在进行第' + attempt + '次尝试，共三次' });
+  };
   const disconnect = () => finish(new Error('Codex 连接意外中断。'));
-  const startTimer = setTimeout(() => finish(new Error('Codex 启动超时。'), true), 60_000);
+  startTimer = setTimeout(() => finish(new Error('Codex 启动超时。'), true), 60_000);
   const turnTimer = setTimeout(() => finish(new Error('本轮处理超时，已停止生成。'), true), 30 * 60_000);
   signal?.addEventListener('abort', abort, { once: true });
   relay.failureSignal?.addEventListener('abort', relayFailure, { once: true });
   relay.progressEvents?.addEventListener('progress', relayProgress);
+  relay.retryEvents?.addEventListener('retry', relayRetry);
   child.on('error', () => finish(new Error('无法启动 Codex，请检查服务配置。')));
   child.stdin.on('error', disconnect);
   lines.on('error', disconnect);
@@ -447,6 +567,7 @@ async function executeTurn({
   signal?.removeEventListener('abort', abort);
   relay.failureSignal?.removeEventListener('abort', relayFailure);
   relay.progressEvents?.removeEventListener('progress', relayProgress);
+  relay.retryEvents?.removeEventListener('retry', relayRetry);
   for (const timer of [startTimer, turnTimer, compactTimer, reconnectTimer, interruptTimer, terminateTimer, killTimer]) clearTimeout(timer);
   lines.close();
   details.finish(!!failure || !stopping);

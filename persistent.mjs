@@ -31,6 +31,7 @@ export async function runPersistent(runTask, turn, pauseReason) {
   const { signal, onEvent } = turn;
   const recent = [];
   let threadId = turn.threadId;
+  let contextUsage = turn.contextUsage;
   let transcript = '';
   let previous = {};
   let prompt = turn.prompt;
@@ -60,11 +61,12 @@ export async function runPersistent(runTask, turn, pauseReason) {
       messages = [...turn.messages, { role: 'user', text: turn.prompt }, { role: 'assistant', text: transcript }];
     }
     await runTask({
-      ...turn, threadId, prompt, messages, images: round === 1 ? turn.images : [],
+      ...turn, threadId, contextUsage, prompt, messages, images: round === 1 ? turn.images : [],
       instructions: turn.instructions + '\n\n' + instructions(prefix),
       onEvent(event) {
         if (event.type === 'thread') threadId = event.threadId;
         if (event.type === 'details') {
+          contextUsage = event.details.usage;
           details = mergeRounds(previous, event.details);
           onEvent({ type: 'details', details });
         } else if (event.type === 'delta') {

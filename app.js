@@ -316,7 +316,7 @@ function expandEditor(newTask = !chat) {
     app.classList.add('writing');
     layoutComposer();
   }
-  input.focus();
+  input.focus({ preventScroll: true });
 }
 function collapseEditor() {
   app.classList.remove('writing');
@@ -1144,7 +1144,7 @@ function promptActions(message) {
       tools.reset({ mode:message.mode, files:[...(message.files || [])] });
       renderImages();
       resizeInput();
-      input.focus();
+      input.focus({ preventScroll: true });
       input.setSelectionRange(input.value.length,input.value.length);
     }
     if (!input.value && !uploads.length && !tools.files.length) return edit();
@@ -1500,7 +1500,7 @@ async function submit(text, images, clear = true, files = tools.files, mode = to
   } finally {
     sending = false;
     syncSend();
-    if ((!mobile.matches || !prefs.local.dismissKeyboard) && signedIn && version === navVersion) input.focus();
+    if ((!mobile.matches || !prefs.local.dismissKeyboard) && signedIn && version === navVersion) input.focus({ preventScroll: true });
   }
 }
 composer.onsubmit = async e => {

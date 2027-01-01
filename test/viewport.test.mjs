@@ -78,11 +78,14 @@ function fixture() {
     contains(name) { return this.values.has(name); },
     remove(name) { this.values.delete(name); },
   } };
-  const doc = Object.assign(new Target(), { documentElement: root, activeElement: null, visibilityState: 'visible', hidden: false });
+  const doc = Object.assign(new Target(), { documentElement: root, scrollingElement: root,
+    activeElement: null, visibilityState: 'visible', hidden: false });
   const visualViewport = Object.assign(new Target(), { height: 844, width: 390, offsetTop: 0, scale: 1 });
   const frames = new Map(), timers = new Map();
   let next = 0;
   const win = Object.assign(new Target(), { document: doc, visualViewport, innerWidth: 390, innerHeight: 844,
+    scrollX: 0, scrollY: 0,
+    scrollTo({ left, top }) { this.scrollX = left; this.scrollY = top; root.scrollTop = top; root.scrollLeft = left; },
     navigator: { maxTouchPoints: 5 },
     matchMedia: query => ({ matches: query.includes('coarse'), addEventListener() {}, removeEventListener() {} }),
     requestAnimationFrame(callback) { const id = ++next; frames.set(id, callback); return id; },
@@ -142,6 +145,62 @@ test('readonly controls and non-text inputs do not activate keyboard fitting', t
     viewport.update(); f.flush();
     assert.equal(f.keyboard(), false);
     assert.equal(f.height(), '844px');
+  }
+});
+
+test('late iOS focus scrolling is corrected even without another viewport resize', t => {
+  const f = fixture();
+  const viewport = watchViewport({ win: f.win, doc: f.doc });
+  t.after(() => viewport.dispose());
+  f.doc.activeElement = f.input();
+  f.visualViewport.height = 500;
+  f.visualViewport.offsetTop = 80;
+  f.visualViewport.emit('resize'); f.flush();
+  assert.equal(f.height(), '500px');
+  assert.equal(f.top(), '80px');
+  f.win.scrollY = f.root.scrollTop = 344;
+  f.win.emit('scroll'); f.flush();
+  assert.equal(f.win.scrollY, 0);
+  assert.equal(f.root.scrollTop, 0);
+  assert.equal(f.top(), '80px');
+  f.doc.activeElement = null;
+  f.visualViewport.height = 844;
+  f.win.scrollY = f.root.scrollTop = 180;
+  f.doc.emit('focusout'); f.flush();
+  assert.equal(f.win.scrollY, 0);
+  assert.equal(f.height(), '844px');
+  assert.equal(f.top(), '0px');
+});
+
+test('root scroll correction preserves native pinch zoom panning', t => {
+  const f = fixture();
+  const viewport = watchViewport({ win: f.win, doc: f.doc });
+  t.after(() => viewport.dispose());
+  f.visualViewport.scale = 1.5;
+  f.visualViewport.height = 400;
+  f.win.scrollY = f.root.scrollTop = 100;
+  f.win.emit('scroll'); f.flush();
+  assert.equal(f.win.scrollY, 100);
+  assert.equal(f.root.scrollTop, 100);
+});
+
+test('keyboard viewport updates when WebKit pauses animation frames during its transition', t => {
+  const f = fixture();
+  const viewport = watchViewport({ win: f.win, doc: f.doc });
+  t.after(() => viewport.dispose());
+  f.doc.activeElement = f.input();
+  for (const [height, top] of [[664, 10], [514, 65], [484, 0]]) {
+    f.visualViewport.height = height;
+    f.visualViewport.offsetTop = top;
+    f.visualViewport.emit('resize');
+    // Deliberately do not deliver the requested animation frame. Real browser
+    // timers still run while WebKit suspends painting for its keyboard.
+    const callbacks = [...f.timers.values()]; f.timers.clear();
+    for (const callback of callbacks) callback();
+    assert.equal(f.height(), height + 'px');
+    assert.equal(f.top(), top + 'px');
+    assert.equal(f.frames.size, 0, 'timeout cancels the stale animation frame');
+    assert.equal(f.keyboard(), true);
   }
 });
 

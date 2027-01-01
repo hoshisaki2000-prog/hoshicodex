@@ -19,7 +19,8 @@
   isolation: isolate;
 }
 #gate {
-  position: relative;
+  position: absolute;
+  inset-inline: 0;
   top: var(--view-top);
   height: var(--view-height);
   display: flex;
@@ -283,7 +284,7 @@ main>.silk, .inbox-title, #phone-bar, #write-task, #expand-prompt, .editor-title
   #app.writing .tools { width: 100%; padding-top: 12px; border-top: 1px solid var(--edge); }
   .keyboard #dock, .keyboard #app.writing #composer { padding-bottom: 7px; }
   .keyboard #dock.browsing #phone-bar { display: none; }
-  .keyboard #dialog {
+  .keyboard :is(#dialog,#settings) {
     max-height: calc(var(--view-height) - 16px); top: var(--view-top);
     bottom: calc(var(--layout-height) - var(--view-height) - var(--view-top));
   }
