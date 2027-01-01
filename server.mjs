@@ -9,6 +9,7 @@ import { createWorkspace } from './workspace.mjs';
 import { runTurn } from './codex-bridge.mjs';
 import { createUpdates, version } from './updates.mjs';
 import { sandboxStatus } from './codex-sandbox.mjs';
+import { adminExecution, adminRuntime, runAdminTurn } from './admin-runner.mjs';
 
 process.umask(0o077);
 function panelOrigin(value) {
@@ -61,9 +62,14 @@ function spaceFor(user) {
     space = createWorkspace({ home: join(dataHome, user.home), providers, ApiError, origin,
       authenticated: key => accounts.authenticate(key)?.id === user.id,
       updates, initialPolicy: initialTaskPolicy(), isAdmin: admin,
-      runTask: admin && runner?.runTurn && sandboxStatus().available ? runner.runTurn : runTurn,
-      execution: admin ? runner?.execution : undefined,
-      runtime: sandboxStatus,
+      runTask: admin ? async ({ sessionKey, ...turn }) => {
+        const current = accounts.authenticate(sessionKey);
+        if (current?.id !== user.id || current.role !== 'admin') throw new Error('管理员登录状态已失效，请重新登录。');
+        return runner?.runTurn ? runner.runTurn(turn) : runAdminTurn({ ...turn, sessionKey });
+      } : runTurn,
+      execution: admin ? () => runner?.execution || adminExecution() : undefined,
+      runtime: admin ? runner?.runtime || (runner?.runTurn
+        ? () => ({ available: true, mode: 'custom', message: '服务器自定义管理员执行器。' }) : adminRuntime) : sandboxStatus,
     });
     workspaces.set(user.id, space);
   }

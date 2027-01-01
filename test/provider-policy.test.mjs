@@ -94,6 +94,41 @@ test('a relay preserves semantic timeouts after pipeline closes the client strea
   await done;
 });
 
+for (const protocol of ['responses', 'chat']) {
+  test(protocol + ' relay reports private model progress without forwarding its content in recovery signals', async t => {
+    const upstream = new PassThrough();
+    t.after(() => upstream.destroy());
+    upstream.write(': connected\n\n');
+    const { providers } = await fixture(t, protocol, () => null, () => upstream);
+    const relay = await providers.current().openRelay(t.signal, 'test');
+    t.after(() => relay.close());
+    let progress = 0;
+    relay.progressEvents.addEventListener('progress', event => {
+      assert.deepEqual(Object.keys(event), []);
+      progress++;
+    });
+    const response = await fetch(relay.url + '/responses', {
+      method: 'POST', headers: { authorization: 'Bearer ' + relay.token },
+      body: JSON.stringify({ input: 'hello', stream: true }),
+    });
+    const done = response.text();
+    upstream.write(': heartbeat\n\ndata: {"type":"heartbeat"}\n\n');
+    await setImmediate();
+    assert.equal(progress, 0);
+    const event = protocol === 'responses'
+      ? { type: 'response.reasoning.delta', delta: 'private-model-reasoning' }
+      : { choices: [{ delta: { reasoning_content: 'private-model-reasoning' } }] };
+    upstream.write('data: ' + JSON.stringify(event) + '\n\n');
+    await setImmediate();
+    assert.equal(progress, 1);
+    upstream.write('data: ' + JSON.stringify(protocol === 'responses'
+      ? { type: 'response.completed', response: { status: 'completed', output: [] } }
+      : { choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }) + '\n\n');
+    await done;
+    assert.ok(progress >= 1);
+  });
+}
+
 for (const protocol of ['responses','chat']) {
   const effortOf = body => protocol === 'chat' ? body.reasoning_effort : body.reasoning?.effort;
   test(protocol + ' applies task settings to CLI and text turns, without affecting Dot', async t => {

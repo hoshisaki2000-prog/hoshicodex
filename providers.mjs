@@ -282,6 +282,8 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
   const token = randomBytes(32).toString('hex');
   const lifetime = new AbortController();
   const failure = new AbortController();
+  const progressEvents = new EventTarget();
+  const onProgress = () => progressEvents.dispatchEvent(new Event('progress'));
   const server = createServer((req, res) => {
     if (req.method !== 'POST' || req.headers.authorization !== 'Bearer ' + token ||
         !['/v1/responses','/v1/responses/compact'].includes(req.url)) {
@@ -323,7 +325,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
       const post = (path, value) => requestProvider(target, secret, path, value, stop, headers);
       if (profile.protocol === 'chat') {
         if (req.url !== '/v1/responses') throw new ProviderError('此模型暂不支持压缩上下文，请新建对话。');
-        return send(body, stop, () => handleChat({ body, res, probe, request: chatRequest }));
+        return send(body, stop, () => handleChat({ body, res, probe, request: chatRequest, onProgress }));
       }
       async function chatRequest(payload) {
         const upstream = await post('/chat/completions', payload);
@@ -347,7 +349,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
       }
       res.writeHead(upstream.statusCode, resultHeaders);
       const source = !compact && resultHeaders['content-type'].includes('text/event-stream')
-        ? Readable.from(responseStream(upstream), { objectMode: false }) : upstream;
+        ? Readable.from(responseStream(upstream, { onProgress }), { objectMode: false }) : upstream;
       const text = Readable.from(redact(source, secret), { objectMode: false });
       await pipeline(probe ? probeEvents(text) : text, res);
     }
@@ -370,7 +372,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send) {
     });
   });
   const handle = {
-    token, failureSignal: failure.signal,
+    token, failureSignal: failure.signal, progressEvents,
     close() {
       lifetime.abort();
       server.close();

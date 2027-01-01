@@ -3,7 +3,7 @@
 // request, never to a tool or a whole workspace task.
 export class ModelStreamError extends Error {}
 
-export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 1024 * 1024 } = {}) {
+export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 1024 * 1024, onProgress } = {}) {
   let timer;
   let size = 0;
   let pending = '';
@@ -25,6 +25,13 @@ export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 10
         const event = JSON.parse(payload);
         if (event && !['ping', 'heartbeat', 'keepalive'].includes(event.type) &&
             (event.type || event.choices || event.error)) progress();
+        // Report only a content-free signal. Hidden reasoning is meaningful
+        // progress even when the CLI has no public notification to forward.
+        const responseProgress = /^response\.(?:output_|content_part\.|function_call_arguments\.|custom_tool_call_input\.|reasoning|refusal\.|completed$)/.test(event?.type);
+        const chatProgress = Array.isArray(event?.choices) && event.choices.some(choice =>
+          choice.finish_reason || choice.delta?.content || choice.delta?.reasoning_content ||
+          choice.delta?.reasoning || choice.delta?.tool_calls?.length);
+        if (responseProgress || chatProgress) onProgress?.();
       } catch { /* The protocol reader reports invalid payloads. */ }
     }
     return value;

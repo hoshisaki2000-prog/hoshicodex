@@ -51,6 +51,9 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   if (!db.prepare('PRAGMA table_info(chats)').all().some(column => column.name === 'changeSummary')) {
     db.exec('ALTER TABLE chats ADD COLUMN changeSummary TEXT');
   }
+  if (!db.prepare('PRAGMA table_info(chats)').all().some(column => column.name === 'execution')) {
+    db.exec('ALTER TABLE chats ADD COLUMN execution TEXT');
+  }
   // A restart can leave the last persisted snapshot midway through a tool call.
   for (const row of db.prepare("SELECT id, mode, createdAt, details FROM messages WHERE status = 'running'").all()) {
     const details = JSON.parse(row.details || '{}');
@@ -79,7 +82,16 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   let closing = false;
   let active = true;
 
-  const publicPreferences = values => ({ ...values, workspace, execution, runtime: runtime?.(), modelManaged: !isAdmin });
+  function turnRuntime(options) {
+    const current = runtime?.();
+    // A read-only administrator uses the member sandbox (or text fallback),
+    // even on a machine where the independent root executor is available.
+    return isAdmin && options.readOnly && current?.mode === 'admin-root'
+      ? { ...current.sandbox, adminRoot: current.adminRoot } : current;
+  }
+  const publicPreferences = values => ({ ...values, workspace,
+    execution: typeof execution === 'function' ? execution() : execution,
+    runtime: turnRuntime(values), modelManaged: !isAdmin });
   const defaults = { readOnly: false, instructions: '', effort: 'medium', fastMode: false };
   const readValue = name => db.prepare('SELECT value FROM preferences WHERE name=?').get(name)?.value;
   const saveValue = (name, value) => db.prepare('INSERT OR REPLACE INTO preferences VALUES (?,?)').run(name,value);
@@ -369,7 +381,11 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     }
   }
 
-  function send(body) {
+  function send(body, key) {
+    if (['root', 'admin', 'isAdmin', 'role', 'uid', 'userId', 'execution', 'adminRoot', 'rootAccess',
+      'sessionKey', 'adminAuth', 'adminSocket', 'socketPath'].some(field => Object.hasOwn(body, field))) {
+      throw new ApiError(403, '执行权限由服务器验证的账号角色决定。');
+    }
     const options = preferences();
     const { requestId, chatId, prompt = '', images = [], files = [], effort = options.effort, fastMode = options.fastMode,
       mode = 'default', followUp } = body;
@@ -407,7 +423,8 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     }
     Object.assign(options, { effort, fastMode, mode });
     if (mode === 'plan') options.readOnly = true;
-    if (runtime?.().mode === 'text-only') {
+    if (isAdmin) options.sessionKey = key;
+    if (turnRuntime(options)?.mode === 'text-only') {
       if (Array.isArray(images) && images.length) throw new ApiError(400, '纯对话兼容模式暂不支持图片，请发送文字或文本附件。');
       if (['goal','team'].includes(mode)) throw new ApiError(400, '纯对话兼容模式不支持执行或多智能体任务。');
     }
@@ -431,23 +448,26 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     options.provider = providers.current({ ...policy, onPolicyNotice: text => job.onEvent({ type: 'notice', text }) });
     const id = chat?.id || randomUUID();
     // Read only this account's current chat, before inserting the new prompt.
-    // Always retire the CLI thread after a text turn so returning to a capable
-    // host cannot silently resume a stale CLI conversation.
-    const textOnly = runtime?.().mode === 'text-only';
+    // Root CLI sessions are kept by the root worker, separately from sandbox
+    // sessions. Carry scoped panel history when crossing execution boundaries.
+    const currentRuntime = turnRuntime(options);
+    const context = currentRuntime?.mode === 'text-only' ? 'text-only'
+      : isAdmin && !options.readOnly && currentRuntime?.mode === 'admin-root' ? 'admin-root' : 'sandbox';
+    const textOnly = context === 'text-only';
     const history = chat ? db.prepare(`SELECT role, text, files FROM messages
       WHERE chatId = ? AND status = 'done' AND role IN ('user','assistant')
       ORDER BY rowid DESC LIMIT 24`).all(id).reverse().map(row => ({
         role: row.role, text: promptWithFiles(row.text, JSON.parse(row.files || '[]')),
       })) : [];
-    if (textOnly) {
-      db.prepare('UPDATE chats SET threadId = NULL WHERE id = ?').run(id);
+    if (textOnly || (chat?.execution || 'sandbox') !== context) {
       chat = chat ? { ...chat, threadId: null } : chat;
     }
     const createdAt = Date.now();
     const message = {
       id: randomUUID(), role: 'assistant', text: '', images: [], files: [], status: 'running',
       mode: options.mode, details: { policy },
-      activity: textOnly ? '纯对话模式：正在连接模型' : '正在连接 Codex', createdAt, model: options.provider.model, provider: options.provider.name,
+      activity: textOnly ? '纯对话模式：正在连接模型' : context === 'admin-root' ? '正在连接管理员执行服务' : '正在连接 Codex',
+      createdAt, model: options.provider.model, provider: options.provider.name,
     };
     if (options.mode === 'persistent') message.details.persistence = { round: 1, state: 'running' };
     const paths = [];
@@ -456,9 +476,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       if (!chat) {
         const source = prompt.trim() || files[0]?.name || '图片对话';
         const title = Array.from(source.replace(/\s+/gu, ' ')).slice(0, 24).join('');
-        db.prepare('INSERT INTO chats (id, title, updatedAt) VALUES (?, ?, ?)').run(id, title, createdAt);
+        db.prepare('INSERT INTO chats (id, title, updatedAt, execution) VALUES (?, ?, ?, ?)').run(id, title, createdAt, context);
       } else {
-        db.prepare('UPDATE chats SET updatedAt = ?, archived = 0 WHERE id = ?').run(createdAt, id);
+        db.prepare('UPDATE chats SET updatedAt = ?, archived = 0, execution = ?, threadId = ? WHERE id = ?')
+          .run(createdAt, context, chat.threadId || null, id);
       }
       for (const file of images) {
         const path = join(uploads, file.name);
@@ -626,7 +647,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       const params = new URL(req.url, origin).searchParams;
       return download(res, params.get('path'));
     }
-    if (method === 'POST' && path === '/api/send') return json(res, send(body));
+    if (method === 'POST' && path === '/api/send') return json(res, send(body, key));
     if (method === 'GET' && path.startsWith('/api/images/')) {
       const name = path.slice('/api/images/'.length);
       const file = imageName.test(name) && db.prepare('SELECT mime FROM images WHERE name = ?').get(name);

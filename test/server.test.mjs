@@ -51,6 +51,7 @@ async function fixture(t, { legacy = false, production = false, blockedSandbox =
       PANEL_ORIGIN: 'https://127.0.0.1:' + port, PANEL_PORT: String(port), CODEX_BIN: bin,
       PANEL_RUNNER_MODULE: '', PANEL_MASTER_FILE: '', PANEL_HASH_FILE: '', PANEL_SETUP_TOKEN_FILE: '',
       PANEL_MULTI_USER_SANDBOX: '',
+      PANEL_ADMIN_SOCKET: join(home, 'absent-admin.sock'),
     }, stdio: ['ignore', 'ignore', 'pipe'] });
     // Consume stderr without printing application logs or test credentials.
     processChild.stderr.resume();
@@ -212,6 +213,18 @@ test('fresh server setup, shared model policy and member isolation', async t => 
     assert.equal((await alice.request('preferences')).data.fastMode, true);
     // Keep the account-isolation assertions below scoped to their own chat.
     for (const chat of (await alice.request('chats')).data.chats) await alice.request('chats/' + chat.id, {}, 'DELETE');
+  });
+  await t.test('members cannot request administrator execution or inject session credentials', async () => {
+    const member = (await alice.request('preferences')).data;
+    const owner = (await admin.request('preferences')).data;
+    assert.equal(member.execution, undefined);
+    assert.equal(member.runtime.adminRoot, undefined);
+    assert.equal(owner.runtime.adminRoot.available, false);
+    for (const extra of [{ root: true }, { role: 'admin' }, { isAdmin: true }, { uid: 0 },
+      { execution: 'root' }, { rootAccess: { sessionKey: 'forged' } }, { sessionKey: 'forged' }]) {
+      const response = await alice.request('send', { requestId: randomUUID(), prompt: 'injected permissions', ...extra });
+      assert.equal(response.status, 403);
+    }
   });
   await t.test('chat history, IDs, search, images, workspace files and CLI context are private', async () => {
     const sent = await alice.request('send', { requestId: randomUUID(), prompt: 'alice-private-message',
