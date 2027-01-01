@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { runTurn } from './codex-bridge.mjs';
 import { createProviders } from './providers.mjs';
 import { createDot } from './dot.mjs';
+import { createUpdates, version } from './updates.mjs';
 
 process.umask(0o077);
 function panelOrigin(value) {
@@ -105,10 +106,16 @@ class ApiError extends Error {
 }
 
 const providers = createProviders(db, ApiError);
+// A site-specific runner lives outside versioned releases. Probes and Dot
+// always use the bundled read-only CLI bridge.
+const runner = process.env.PANEL_RUNNER_MODULE ? await import(process.env.PANEL_RUNNER_MODULE) : null;
+const runTask = runner?.runTurn || runTurn;
+const publicPreferences = values => ({...values, workspace, execution: runner?.execution});
 const defaults = { effort: 'medium', readOnly: false, instructions: '' };
 const readValue = name => db.prepare('SELECT value FROM preferences WHERE name=?').get(name)?.value;
 const saveValue = (name, value) => db.prepare('INSERT OR REPLACE INTO preferences VALUES (?,?)').run(name,value);
-const dot = createDot({ db, providers, ApiError, uuid, readValue, saveValue, authenticated });
+const updates = createUpdates(ApiError, () => jobs.size > 0 || dot.busy || providers.testing);
+const dot = createDot({ db, providers, ApiError, uuid, readValue, saveValue, authenticated, updating:updates.locked });
 const preferences = () => ({ ...defaults, ...JSON.parse(readValue('preferences') || '{}') });
 
 function patchPreferences(patch) {
@@ -424,7 +431,7 @@ async function generate(job, { id, threadId }, prompt, images, options) {
   try {
     const progress = '需要使用工具时，请在首次操作前通过 commentary 用一句话向用户说明正在做什么。多步骤任务每完成一个关键阶段，简短说明实际发现和下一步。只描述公开的操作和结果，避免泄露凭据、原始日志或内部推理。最终答复使用 final_answer。简单问答直接回答。';
     options.instructions = [progress, options.instructions].filter(Boolean).join('\n\n');
-    await runTurn({
+    await runTask({
       cwd: workspace, threadId, prompt, images, ...options,
       signal: controller.signal, onEvent,
     });
@@ -655,7 +662,7 @@ async function handle(req, res) {
   const method = req.method;
   const token = req.headers.cookie?.match(/(?:^|;\s*)__Host-codex_session=([a-f0-9]{64})(?:;|$)/)?.[1];
   const key = digest(token || '');
-  if (method === 'GET' && path === '/api/me') return json(res, { authenticated: authenticated(key) });
+  if (method === 'GET' && path === '/api/me') return json(res, { authenticated: authenticated(key), version });
   const signingIn = method === 'POST' && path === '/api/login';
   if (!signingIn && !authenticated(key)) throw new ApiError(401, '请先登录。');
   let body;
@@ -672,6 +679,17 @@ async function handle(req, res) {
     if (signingIn) return login(req, res, key, body.password);
     if (!authenticated(key)) throw new ApiError(401, '请重新登录。');
   }
+  if (path === '/api/updates' && method === 'GET') return json(res, updates.state());
+  if (path === '/api/updates/check' && method === 'GET') {
+    const latest = await updates.check();
+    return json(res, { ...updates.state(), latest });
+  }
+  if (path === '/api/updates/install' && method === 'POST') {
+    return json(res, await updates.install(body.version, () => authenticated(key) && !closing), 202);
+  }
+  if (method === 'POST' && ['/api/send','/api/dot/send','/api/providers/test'].includes(path) && updates.locked()) {
+    throw new ApiError(409,'正在更新面板，请在更新完成后重试。');
+  }
   if (method === 'POST' && path === '/api/logout') {
     db.prepare('DELETE FROM sessions WHERE digest = ?').run(key);
     setSession(res, '');
@@ -684,8 +702,8 @@ async function handle(req, res) {
   if (path === '/api/providers' || path.startsWith('/api/providers/')) {
     return json(res, await providers.handle(method, path, body));
   }
-  if (path === '/api/preferences' && method === 'GET') return json(res, preferences());
-  if (path === '/api/preferences' && method === 'PATCH') return json(res, patchPreferences(body));
+  if (path === '/api/preferences' && method === 'GET') return json(res, publicPreferences(preferences()));
+  if (path === '/api/preferences' && method === 'PATCH') return json(res, publicPreferences(patchPreferences(body)));
   if (path === '/api/password' && method === 'POST') {
     changePassword(key, body);
     return json(res, { ok: true });

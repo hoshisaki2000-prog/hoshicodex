@@ -1,8 +1,11 @@
 import { build } from 'esbuild';
-import { mkdir, copyFile } from 'node:fs/promises';
+import { mkdir, copyFile, readFile, writeFile } from 'node:fs/promises';
 
 await mkdir('dist', { recursive: true });
-for (const name of ['index.html', 'icon.svg', 'app.webmanifest', 'codex-180.png', 'codex-192.png', 'codex-512.png']) {
+const {version} = JSON.parse(await readFile('package.json','utf8'));
+const html = await readFile('index.html','utf8');
+await writeFile('dist/index.html',html.replaceAll('__VERSION__',version));
+for (const name of ['icon.svg', 'app.webmanifest', 'codex-180.png', 'codex-192.png', 'codex-512.png']) {
   await copyFile(name, 'dist/' + name);
 }
 await build({

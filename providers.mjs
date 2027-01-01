@@ -496,6 +496,7 @@ export function createProviders(db, ApiError) {
   }
   return {
     handle,
+    get testing() { return testing; },
     configured() {
       return Boolean(active.get());
     },

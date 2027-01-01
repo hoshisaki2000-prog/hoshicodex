@@ -1,4 +1,6 @@
-const names = {connection:'工作区连接', providers:'API 提供商', editor:'编写器与任务', behavior:'对话与权限', appearance:'外观与操作', security:'账户与安全'};
+import { createUpdates } from './update-ui.js';
+
+const names = {connection:'工作区连接', providers:'API 提供商', editor:'编写器与任务', behavior:'对话与权限', appearance:'外观与操作', security:'账户与安全', updates:'检查更新'};
 const effortNames = {low:'低', medium:'中', high:'高'};
 const themeNames = {light:'浅色',dark:'深色',system:'跟随系统'};
 const protocols = {responses:'Responses',chat:'Chat Completions'};
@@ -17,6 +19,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   const notice = $('#prefs-status');
   const back = $('#prefs-back');
   const nav = panel.querySelector('.prefs-nav');
+  const updates = createUpdates({api, btn, el, icon, content, nav});
   const profile = el('button','prefs-profile');
   const modelSummary = el('small','','正在加载模型…');
   const overviewValues = {};
@@ -86,19 +89,19 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   $('#login-theme').onclick = () => saveLocal({theme:document.documentElement.dataset.theme === 'light' ? 'dark' : 'light'});
 
   function executionLabel() {
-    return server.readOnly ? '只读' : '可编辑工作区文件';
+    return server.readOnly ? '只读' : server.execution?.label || '可编辑工作区文件';
   }
   function updateToolbar() {
     modelSummary.textContent = active ? active.name + ' · ' + formatModel(active.model) : '添加 API 提供商';
     profile.title = active ? '更换模型' : '管理 API 提供商';
-    overviewValues.behavior.textContent = server.readOnly ? '只读' : '可编辑';
+    overviewValues.behavior.textContent = server.readOnly ? '只读' : server.execution?.label || '可编辑';
     $('#model-name').textContent = active ? formatModel(active.model) : '配置 API';
     $('.model').title = active ? active.name + ' · ' + active.model : '添加 API 提供商';
     $('#active-name').textContent = active?.name || '未配置提供商';
     $('#effort').textContent = effortNames[server.effort];
     $('.effort').title = '推理强度 · ' + effortNames[server.effort];
     $('.permission').title = executionLabel();
-    $('#permission-label').textContent = server.readOnly ? '只读' : '可编辑';
+    $('#permission-label').textContent = overviewValues.behavior.textContent;
     $('.permission svg').replaceWith(icon(server.readOnly ? 'readonly' : 'shield'));
     $('.permission').classList.toggle('readonly',server.readOnly);
   }
@@ -237,6 +240,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   const savePreferences = patch => mutate('preferences',patch,'PATCH');
 
   function header(title, subpage = false) {
+    updates.close();
     const returning = !page || (editing && !subpage);
     if (subpage && !editing) listPosition = content.scrollTop;
     generation++;
@@ -291,6 +295,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   };
   panel.onclose = () => {
     if (panel.open) return;
+    updates.close();
     generation++;
     content.replaceChildren();
     notice.hidden = true;
@@ -659,8 +664,8 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   function behavior() {
     group('任务默认值',
       row('推理强度','越高通常需要越长时间',segment(effortNames,server.effort,effort => savePreferences({effort}))),
-      row('执行权限','仅限面板工作目录',
-        segment({write:'可编辑',read:'只读'},server.readOnly ? 'read' : 'write',value => savePreferences({readOnly:value==='read'})))
+      row('执行权限',server.execution?.description || '仅限面板工作目录',
+        segment({write:server.execution?.label || '可编辑',read:'只读'},server.readOnly ? 'read' : 'write',value => savePreferences({readOnly:value==='read'})))
     );
     content.append(el('h3','group-title','自定义指令'));
     const field = el('textarea','instructions');
@@ -783,15 +788,17 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   }
   function permissionMenu() {
     openSheet('执行权限');
+    if (server.execution) $('#sheet').append(el('p','note',server.execution.description));
     for (const readOnly of [false,true]) {
-      option(readOnly ? 'readonly' : 'shield',readOnly ? '只读' : '可编辑工作区文件',async () => {
+      option(readOnly ? 'readonly' : 'shield',readOnly ? '只读' : server.execution?.label || '可编辑工作区文件',async () => {
         await savePreferences({readOnly});
         $('#dialog').close();
       },server.readOnly === readOnly ? icon('check') : '');
     }
   }
-  const views = {connection,providers:providerList,editor,behavior,appearance,security};
+  const views = {connection,providers:providerList,editor,behavior,appearance,security,updates:updates.open};
   return {open, reset, load, sync, modelMenu, effortMenu, permissionMenu, formatModel,
+    get workspace() { return server.workspace; },
     get readOnly() { return server.readOnly; },
     get local() { return local; }, get active() { return active; }};
 }

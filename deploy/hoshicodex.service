@@ -12,6 +12,7 @@ StateDirectoryMode=0700
 Environment=HOME=/var/lib/hoshicodex
 Environment=CODEX_HOME=/var/lib/hoshicodex/.codex
 Environment=CODEX_BIN=/opt/hoshicodex/current/deploy/codex-run
+Environment=PANEL_UPDATE_SOCKET=/run/hoshicodex-update.sock
 Environment=PATH=/opt/hoshicodex/current/node/bin:/usr/bin:/bin
 Environment=SHELL=/bin/bash
 EnvironmentFile=/etc/hoshicodex/panel.env

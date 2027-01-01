@@ -18,7 +18,7 @@
 
 ```bash
 sudo apt update
-sudo apt install -y git curl ca-certificates xz-utils bubblewrap caddy
+sudo apt install -y git curl ca-certificates xz-utils bubblewrap caddy python3 openssl
 git clone https://github.com/hoshisaki2000-prog/hoshicodex.git
 cd hoshicodex
 sudo bash deploy/install.sh chat.example.com
@@ -82,6 +82,12 @@ sudo systemctl reload nginx
 
 ## 更新与备份
 
+进入「设置 → 检查更新」，面板会查询 GitHub Releases 最新正式版，显示版本号、发布时间和更新说明。等任务及 Dot 回复结束，点击「立即更新」并确认。安装时服务会短暂重启，保留对话、模型配置和工作区。更新完成后保存草稿，点「刷新页面」。
+
+服务端通过独立的 systemd 套接字安装更新。它只接受版本号，从本仓库获取正式发布包和签名，校验 SHA-256 和 Ed25519 签名。切换后若新服务无法通过健康检查，会自动恢复上一版程序。应用更新保留服务器本地的运行时、更新服务和站点配置。
+
+从 v0.2.0 升级时，先安装 Python 3 和 OpenSSL 3，再按下方手动更新步骤运行一次安装脚本，以启用「检查更新」。运行环境或 Codex CLI 版本变化时也需手动更新。
+
 | 路径 | 用途 |
 | --- | --- |
 | `/etc/hoshicodex/` | 面板来源地址、初始登录密码哈希和提供商加密主密钥 |
@@ -114,7 +120,8 @@ sudo journalctl -u hoshicodex -n 50 --no-pager
 curl -fsS http://127.0.0.1:18151/api/me
 ```
 
-- 健康的服务会向未登录请求返回 `{"authenticated":false}`。若本机正常而网页返回 502，核对反向代理的目标和服务端口。
+- 健康的服务会向未登录请求返回 `authenticated: false` 和版本号。若本机正常而网页返回 502，核对反向代理的目标和服务端口。
+- 无法在线更新时，检查 `systemctl status hoshicodex-update.socket`，并确认服务器可以访问 GitHub API 和发布附件下载域名。签名不匹配时安装会中止。
 - 登录时提示来源无效，检查访问域名和 `/etc/hoshicodex/panel.env` 中的 `PANEL_ORIGIN` 是否一致。面板使用 HTTPS 安全 Cookie。
 - 遇到 `bwrap` 或 user namespace 启动错误，确认宿主机允许创建非特权用户命名空间。部分受限容器会禁用这项功能。Ubuntu 24.04 开启相关限制时，安装脚本会加载面板专用的 AppArmor 配置。
 - 获取模型失败时，核对 API 地址和协议。部分兼容接口需要手动填写模型 ID。只支持公网 HTTPS 提供商，本机和内网地址会被拒绝。

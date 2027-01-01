@@ -16,7 +16,7 @@ label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
 [[ $domain =~ ^($label\.)+[a-z]{2,63}$ && ${#domain} -le 253 ]] ||
     die '请填写小写域名，如 chat.example.com，省略 https:// 与路径。'
 [[ -d /run/systemd/system ]] || die '此安装脚本需要 systemd。'
-for cmd in curl xz bwrap runuser flock; do
+for cmd in curl xz bwrap runuser flock python3 openssl; do
     command -v "$cmd" >/dev/null || die "缺少 $cmd，请先安装 README 中列出的依赖。"
 done
 
@@ -108,9 +108,15 @@ switch_release() {
     mv -Tf "$tmp/link" "$base/current"
 }
 switch_release "$release"
-printf 'PANEL_ORIGIN=https://%s\n' "$domain" > "$conf/panel.env"
+if [[ -f $conf/panel.env ]]; then
+    sed -i '/^PANEL_ORIGIN=/d' "$conf/panel.env"
+fi
+printf 'PANEL_ORIGIN=https://%s\n' "$domain" >> "$conf/panel.env"
 install -m 0644 "$tmp/unit" "$unit"
+install -m 0644 deploy/update.py deploy/release.pub "$base/"
+install -m 0644 deploy/hoshicodex-update.socket deploy/hoshicodex-update@.service /etc/systemd/system/
 systemctl daemon-reload
+systemctl enable --now hoshicodex-update.socket
 systemctl enable hoshicodex.service
 
 healthy() {

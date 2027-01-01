@@ -239,7 +239,7 @@ async function enter() {
   app.hidden = false;
   fitViewport();
   dot.connect();
-  await Promise.all([prefs.load(), navigate(), refresh()]);
+  await Promise.all([prefs.load().then(navigate), refresh()]);
 }
 function home(focus = false) {
   app.classList.remove('open');
@@ -999,7 +999,7 @@ function markdown(source) {
   box.append(safe);
   for (const link of box.querySelectorAll('a')) {
     const href = link.getAttribute('href') || '';
-    const prefix = '/var/lib/hoshicodex/workspace/';
+    const prefix = (prefs.workspace || '/var/lib/hoshicodex/workspace') + '/';
     if (href.startsWith(prefix) || href.startsWith('sandbox:' + prefix)) {
       link.href = '/api/file?path=' + encodeURIComponent(href.split(prefix)[1]);
       link.download = '';

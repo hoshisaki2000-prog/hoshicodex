@@ -2,8 +2,9 @@ import { spawn } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
 import { createTurnDetails, isToolItem } from './turn-details.mjs';
+import { version } from './updates.mjs';
 
-const clientInfo = { name: 'hoshicodex', title: 'HoshiCodex', version: '0.2.0' };
+const clientInfo = { name: 'hoshicodex', title: 'HoshiCodex', version };
 const modeInstructions = new Map([
   ['plan', '本轮只读。先检查现有情况，再给出可执行的方案、具体步骤和验证方法。请在最终回复中列出需要用户决定的问题。'],
   ['goal', '把本轮用户请求作为目标。明确完成条件，在授权范围内按步骤执行并核验结果，说明已完成项及仍存在的阻碍。目标仅限本轮。'],

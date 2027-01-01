@@ -6,7 +6,7 @@ const beijing = 8 * 3600000;
 const localDay = now => Math.floor((now + beijing) / dayMs);
 const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
 
-export function createDot({ db, providers, ApiError, uuid, readValue, saveValue, authenticated }) {
+export function createDot({ db, providers, ApiError, uuid, readValue, saveValue, authenticated, updating }) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS dot_messages (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, kind TEXT NOT NULL,
@@ -167,7 +167,7 @@ export function createDot({ db, providers, ApiError, uuid, readValue, saveValue,
   }
   function checkTime() {
     const now = Date.now();
-    if (job || settings.pausedUntil > now || !providers.configured()) return;
+    if (job || settings.pausedUntil > now || !providers.configured() || updating()) return;
     const day = localDay(now);
     const [hour,minute] = settings.time.split(':').map(Number);
     const scheduled = day * dayMs - beijing + (hour*60 + minute)*60000;
@@ -274,5 +274,5 @@ export function createDot({ db, providers, ApiError, uuid, readValue, saveValue,
     revision++;
     notify();
   }
-  return { handle, subscribe, onTask, close, onDelete };
+  return { handle, subscribe, onTask, close, onDelete, get busy() { return Boolean(job); } };
 }
