@@ -1371,7 +1371,9 @@ function makeMessage(m, index) {
     return row;
   }
   const controls = el('div','message-controls');
-  if (m.status === 'stopped' && !m.details.persistence) controls.append(el('span','','已停止'));
+  if (m.status === 'stopped' && !m.details.persistence) {
+    controls.append(el('span','',m.details.interruption === 'restart' ? '服务重启，已保留进度' : '已停止'));
+  }
   if (m.text) {
     const copy = button('copy','复制回复',() => copyText(copy,m.text));
     controls.append(copy);

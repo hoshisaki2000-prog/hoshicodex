@@ -10,6 +10,7 @@ import { createDot } from './dot.mjs';
 import { json } from './http.mjs';
 import { runPersistent } from './persistent.mjs';
 import { contextModes, hasFailedCompaction } from './context-policy.mjs';
+import { openSse, sendSse, endSse } from './sse.mjs';
 
 export const efforts = ['low', 'medium', 'high', 'xhigh', 'ultra'];
 
@@ -58,6 +59,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   // A restart can leave the last persisted snapshot midway through a tool call.
   for (const row of db.prepare("SELECT id, mode, createdAt, details FROM messages WHERE status = 'running'").all()) {
     const details = JSON.parse(row.details || '{}');
+    details.interruption = 'restart';
     if (row.mode === 'persistent') {
       details.persistence = { round: details.persistence?.round || 1, state: 'stopped', note: '服务重启，已保留进度。' };
     }
@@ -264,22 +266,18 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   function stream(res, chatId, key) {
     const job = jobs.get(chatId);
     const latest = latestMessage(chatId);
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'X-Accel-Buffering': 'no',
-      'Cache-Control': 'no-cache, no-store, no-transform',
-    });
-    if (latest) res.write(packet(latest));
-    if (!job) return res.end();
-    job.listeners.set(res, key);
-    const heartbeat = setInterval(() => {
-      if (!authenticated(key)) return res.end();
-      if (!res.writableNeedDrain) res.write('event: heartbeat\ndata: ' + JSON.stringify(liveState(job)) + '\n\n');
-    }, 4000);
-    res.once('close', () => {
+    let heartbeat;
+    if (!openSse(res, () => {
       clearInterval(heartbeat);
-      job.listeners.delete(res);
-    });
+      job?.listeners.delete(res);
+    })) return;
+    if (latest && !sendSse(res, packet(latest))) return;
+    if (!job) return endSse(res);
+    job.listeners.set(res, key);
+    heartbeat = setInterval(() => {
+      if (!authenticated(key)) return endSse(res);
+      sendSse(res, 'event: heartbeat\ndata: ' + JSON.stringify(liveState(job)) + '\n\n');
+    }, 4000);
   }
 
   function packet(message, hasNext = false) {
@@ -296,9 +294,9 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     if (!job.listeners.size) return;
     const snapshot = packet(liveMessage(job), hasNext);
     for (const [res, key] of job.listeners) {
-      if (!authenticated(key)) res.end();
-      else if (job.message.status !== 'running') res.end(snapshot);
-      else if (!res.writableNeedDrain) res.write(snapshot);
+      if (!authenticated(key)) endSse(res);
+      else if (job.message.status !== 'running') endSse(res, snapshot);
+      else sendSse(res, snapshot);
     }
   }
 
@@ -434,7 +432,8 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       clearTimeout(timer);
       if (message.details.persistence && message.status !== 'done') {
         const state = message.status === 'stopped' ? 'stopped' : 'failed';
-        message.details.persistence = { round: message.details.persistence.round, state };
+        message.details.persistence = { round: message.details.persistence.round, state,
+          ...(message.details.interruption === 'restart' ? { note: '服务重启，已保留进度。' } : {}) };
       }
       finishTurn(id, job);
     }
@@ -596,7 +595,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     jobs.set(id, job);
     job.finished = generate(job, chat || { id }, promptWithFiles(prompt, files), paths, options, history).catch(() => {
       if (jobs.get(id) === job) jobs.delete(id);
-      for (const res of job.listeners.keys()) res.end();
+      for (const res of job.listeners.keys()) endSse(res);
       console.error('保存对话失败。');
     });
     return { id };
@@ -806,7 +805,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
 
   async function close() {
     closing = true;
-    for (const job of jobs.values()) job.controller.abort();
+    for (const job of jobs.values()) {
+      job.message.details.interruption = 'restart';
+      job.controller.abort();
+    }
     await dot.close();
     await Promise.all([...jobs.values()].map(job => job.finished));
     db.close();
@@ -815,7 +817,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     active = false;
     for (const job of jobs.values()) {
       job.queue.length = 0;
-      for (const res of job.listeners.keys()) res.end();
+      for (const res of job.listeners.keys()) endSse(res);
       job.controller.abort();
     }
     await dot.stop();
