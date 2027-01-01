@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { EventEmitter } from 'node:events';
+import { setImmediate as settle } from 'node:timers/promises';
 import { createDot } from '../dot.mjs';
 import { dotPreview } from '../dot-preview.mjs';
 import { ApiError } from '../http.mjs';
@@ -9,17 +11,21 @@ import { ApiError } from '../http.mjs';
 const start = Date.parse('2027-01-01T10:00:00+08:00'); // Friday in Beijing.
 const oneMinute = 60_000;
 
-function fixture(t) {
+function fixture(t, { streamReply } = {}) {
   const db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys=ON; CREATE TABLE chats (id TEXT PRIMARY KEY, title TEXT, archived INTEGER DEFAULT 0);');
   const preferences = new Map([['dot.preferences',JSON.stringify({memory:'legacy'})]]);
   const tasks = [];
   const state = { enabled:true, updating:false, configured:false, calls:0 };
   const args = {
-    db, ApiError, uuid:/^[a-f0-9-]{36}$/,
+    db, ApiError, uuid:/^[a-f0-9-]{36}$/, streamReply,
     providers:{
       configured: () => state.configured,
-      current() { state.calls++; throw new Error('test provider unavailable'); },
+      current() {
+        state.calls++;
+        if (streamReply) return {};
+        throw new Error('test provider unavailable');
+      },
     },
     readValue:key => preferences.get(key), saveValue:(key,value) => preferences.set(key,value),
     authenticated:key => key === 'current', enabled:() => state.enabled, updating:() => state.updating,
@@ -39,8 +45,125 @@ function fixture(t) {
     invoke, page, tasks, state, db,
     async restart() { await dot.close(); dot = createDot(args); },
     onTask(chat,message) { dot.onTask(chat,message); },
+    subscribe(response,key = 'current') { dot.subscribe(response,key); },
   };
 }
+
+class Subscriber extends EventEmitter {
+  packets = [];
+  writableLength = 0;
+  writableEnded = false;
+  writeHead() { return this; }
+  write(packet) {
+    if (this.failWrite) throw new Error('private-network-error');
+    this.packets.push(packet);
+    return true;
+  }
+  end() {
+    if (this.failEnd) throw new Error('private-network-end-error');
+    this.writableEnded = true;
+    this.emit('close');
+  }
+  destroy() { this.destroyed = true; this.emit('close'); }
+}
+
+test('Dot contains failed subscribers during streamed replies and keeps healthy subscribers running', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const f = fixture(t, { streamReply: async ({onText}) => {
+    onText('正在整理任务。');
+    await pending;
+    return '请确认要交给 Codex 的任务。';
+  } });
+  f.state.configured = true;
+  const bad = new Subscriber();
+  const healthy = new Subscriber();
+  f.subscribe(bad);
+  f.subscribe(healthy);
+  f.invoke('/send',{requestId:randomUUID(),prompt:'整理开发任务'});
+  const seq = f.page().busy;
+  bad.failWrite = bad.failEnd = true;
+  try {
+    assert.doesNotThrow(() => t.mock.timers.tick(90));
+    assert.ok(healthy.packets.some(packet => packet.includes('正在整理任务。')));
+    assert.equal(f.page().busy,seq);
+    assert.equal(f.db.prepare('SELECT text FROM dot_messages WHERE seq=?').get(seq).text,'正在整理任务。');
+    assert.doesNotThrow(() => bad.emit('error',new Error('private-socket-error')));
+  } finally { finish(); }
+  await settle();
+  assert.equal(f.page().busy,null);
+  assert.equal(f.page().messages.at(-1).status,'done');
+  assert.ok(healthy.packets.some(packet => packet.includes('请确认要交给 Codex 的任务。')));
+  assert.doesNotMatch(JSON.stringify(f.page()),/private-/);
+});
+
+test('a Dot transport error stays retryable without being mislabeled as a user stop', async t => {
+  let attempts = 0;
+  const f = fixture(t, { streamReply: async () => {
+    if (++attempts === 1) throw new DOMException('private-timeout-detail','TimeoutError');
+    return '已恢复，可以继续讨论。';
+  } });
+  f.state.configured = true;
+  f.invoke('/send',{requestId:randomUUID(),prompt:'整理开发任务'});
+  await settle();
+  assert.equal(f.page().messages.at(-1).status,'error');
+  assert.equal(f.page().busy,null);
+  assert.doesNotMatch(JSON.stringify(f.page()),/private-timeout-detail/);
+  f.invoke('/send',{requestId:randomUUID(),prompt:'继续整理开发任务'});
+  await settle();
+  assert.equal(f.page().messages.at(-1).status,'done');
+  assert.equal(attempts,2);
+});
+
+test('Dot preserves partial text after an upstream disconnect without exposing diagnostics', async t => {
+  const f = fixture(t, { streamReply: async ({onText}) => {
+    onText('任务的第一步已经整理好了。');
+    throw new Error('private-upstream-disconnect');
+  } });
+  f.state.configured = true;
+  f.invoke('/send',{requestId:randomUUID(),prompt:'整理开发任务'});
+  await settle();
+  const reply = f.page().messages.at(-1);
+  assert.equal(reply.status,'error');
+  assert.match(reply.text,/^任务的第一步已经整理好了。\n\n暂时没能连上模型。/);
+  assert.equal(f.page().busy,null);
+  assert.doesNotMatch(JSON.stringify(f.page()),/private-upstream-disconnect/);
+});
+
+test('Dot explains service restart interruptions while preserving partial replies outside its model context', async t => {
+  let sentMessages;
+  const f = fixture(t, { streamReply: async ({messages}) => {
+    sentMessages = messages;
+    return '可以接着整理任务。';
+  } });
+  f.db.prepare(`INSERT INTO dot_messages(role,kind,text,createdAt,status)
+    VALUES ('assistant','reply',?,?,'running')`).run('已收到的部分回复。',Date.now());
+  await f.restart();
+  const interrupted = f.page().messages.at(-1);
+  assert.equal(interrupted.status,'stopped');
+  assert.match(interrupted.text,/^已收到的部分回复。\n\n服务重启/);
+  f.state.configured = true;
+  f.invoke('/send',{requestId:randomUUID(),prompt:'继续整理任务'});
+  await settle();
+  assert.doesNotMatch(JSON.stringify(sentMessages),/服务重启|已收到的部分回复/);
+  assert.equal(f.page().messages.at(-1).status,'done');
+});
+
+test('Dot preserves an in-flight partial reply with a restart explanation on graceful shutdown', async t => {
+  const f = fixture(t, { streamReply: async ({signal,onText}) => {
+    onText('已收到的部分回复。');
+    await new Promise((resolve,reject) => signal.addEventListener('abort',() =>
+      reject(new DOMException('stopped','AbortError')),{once:true}));
+  } });
+  f.state.configured = true;
+  f.invoke('/send',{requestId:randomUUID(),prompt:'整理开发任务'});
+  await f.restart();
+  const interrupted = f.page().messages.at(-1);
+  assert.equal(interrupted.status,'stopped');
+  assert.match(interrupted.text,/^已收到的部分回复。\n\n服务重启/);
+  assert.equal(interrupted.text.match(/服务重启/g).length,1);
+});
 
 test('Dot keeps prior memory on partial saves and filters task notifications by status', t => {
   const {invoke,page,onTask,db} = fixture(t);

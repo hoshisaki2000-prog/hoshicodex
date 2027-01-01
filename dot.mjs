@@ -1,5 +1,6 @@
 import { streamDot } from './dot-model.mjs';
 import { dotPreview } from './dot-preview.mjs';
+import { openSse, sendSse, endSse } from './sse.mjs';
 
 const defaults = {
   daily: true, time: '09:00', weekdays: false, follow: true, issuesOnly: false,
@@ -18,6 +19,8 @@ const localDay = now => Math.floor((now + beijing) / dayMs);
 const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
 const weekday = now => (localDay(now) + 4) % 7;
 const weekend = now => [0,6].includes(weekday(now));
+const restartNotice = '服务重启，Dot 回复已中断。已保留收到的内容，请重试接续。';
+const interruptedText = text => [text.trimEnd(),restartNotice].filter(Boolean).join('\n\n');
 
 function nextReminder(reminder, now) {
   const step = reminder.repeat === 'weekly' ? dayMs * 7 : dayMs;
@@ -28,7 +31,7 @@ function nextReminder(reminder, now) {
 }
 
 export function createDot({ home, db, providers, ApiError, uuid, readValue, saveValue, authenticated,
-  sendTask, updating, enabled = () => true }) {
+  sendTask, updating, enabled = () => true, streamReply = streamDot }) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS dot_messages (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, kind TEXT NOT NULL,
@@ -36,7 +39,6 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
       chatId TEXT REFERENCES chats(id) ON DELETE CASCADE,
       status TEXT NOT NULL DEFAULT 'done'
     );
-    UPDATE dot_messages SET status = 'stopped' WHERE status = 'running';
     CREATE TABLE IF NOT EXISTS dot_reminders (
       id TEXT PRIMARY KEY, text TEXT NOT NULL, nextAt INTEGER NOT NULL, repeat TEXT NOT NULL
     );
@@ -44,6 +46,9 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
   const insert = db.prepare(`INSERT INTO dot_messages(role,kind,text,createdAt,requestId,chatId,status)
     VALUES (?,?,?,?,?,?,?)`);
   const update = db.prepare('UPDATE dot_messages SET text=?, status=? WHERE seq=?');
+  for (const row of db.prepare("SELECT seq,text FROM dot_messages WHERE status='running'").all()) {
+    update.run(interruptedText(row.text),'stopped',row.seq);
+  }
   const latest = db.prepare('SELECT max(seq) AS seq FROM dot_messages');
   const history = db.prepare(`SELECT seq,role,kind,text,createdAt,chatId,status FROM dot_messages
     WHERE seq < ? ORDER BY seq DESC LIMIT 51`);
@@ -90,22 +95,18 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
     return { ...summary(), messages, more:rows.length > 50, settings, reminders:reminders.all() };
   }
   function emit(res, data) {
-    if (!res.destroyed && !res.writableEnded) res.write('data: ' + JSON.stringify(data) + '\n\n');
+    sendSse(res,'data: ' + JSON.stringify(data) + '\n\n');
   }
   function notify(data = { state:summary() }) {
     for (const [res,key] of listeners) {
-      if (!authenticated(key) || res.writableLength > 256 * 1024) res.end();
+      if (!authenticated(key)) endSse(res);
       else emit(res,data);
     }
   }
   function subscribe(res, key) {
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-store, no-transform', 'X-Accel-Buffering':'no',
-    });
+    if (!openSse(res,() => listeners.delete(res))) return;
     listeners.set(res,key);
     emit(res,{ state:summary() });
-    res.once('close',() => listeners.delete(res));
   }
 
   function instructions() {
@@ -149,14 +150,17 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
     let status = 'done';
     const signal = turn.controller.signal;
     try {
-      turn.text = await streamDot({
+      turn.text = await streamReply({
         home, provider:providers.current(), instructions:instructions(), messages, signal,
         tasks:settings.taskContext ? recentTasks() : [],
         onText(text) {
           turn.text = text;
           timer ??= setTimeout(() => {
             timer = undefined;
-            notify({ seq:turn.seq, text:turn.text });
+            try {
+              update.run(turn.text,'running',turn.seq);
+              notify({ seq:turn.seq, text:turn.text });
+            } catch { console.error('Dot 保存或推送回复失败'); }
           },90);
         },
       });
@@ -167,10 +171,15 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
         db.prepare('DELETE FROM dot_messages WHERE seq=?').run(turn.seq);
       } else {
         status = 'error';
-        turn.text = '暂时没能连上模型。请稍后重试，或在设置中检查当前提供商。';
+        turn.text = [turn.text.trimEnd(),'暂时没能连上模型。请稍后重试，或在设置中检查当前提供商。']
+          .filter(Boolean).join('\n\n');
       }
     } finally {
       clearTimeout(timer);
+      if (signal.aborted && turn.stopReason === 'restart') {
+        status = 'stopped';
+        turn.text = interruptedText(turn.text);
+      }
       job = undefined;
       update.run(turn.text,status,turn.seq);
       notify();
@@ -258,8 +267,8 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
   function tick() {
     try {
       for (const [res,key] of listeners) {
-        if (!authenticated(key)) res.end();
-        else res.write('event: heartbeat\ndata: {}\n\n');
+        if (!authenticated(key)) endSse(res);
+        else sendSse(res,'event: heartbeat\ndata: {}\n\n');
       }
       checkTime();
     } catch { console.error('Dot 定时检查失败'); }
@@ -405,11 +414,14 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
   }
   async function close() {
     clearInterval(timer);
-    await stop();
+    await stop('restart');
   }
-  async function stop() {
-    for (const res of listeners.keys()) res.end();
-    job?.controller.abort();
+  async function stop(reason) {
+    for (const res of listeners.keys()) endSse(res);
+    if (job) {
+      job.stopReason = reason;
+      job.controller.abort();
+    }
     await job?.finished;
   }
   function onDelete() {
