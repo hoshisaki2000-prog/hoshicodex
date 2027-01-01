@@ -175,7 +175,6 @@ async function runWithAccess({ provider, ...turn }, rootAccess, legacyHostSocket
   try {
     await executeTurn({ ...turn, model: provider.model, sessionLimit: provider.sessionLimit, relay, rootAccess, legacyHostSocket });
   } catch (error) {
-    if (relay.error?.sessionTurnLimitExceeded && error.name !== 'AbortError') throw relay.error;
     if (error.name === 'AbortError' || error instanceof ReconnectTimeoutError || error instanceof ContextCompactionError) throw error;
     throw relay.error || error;
   } finally {
@@ -395,8 +394,37 @@ async function executeTurn({
   function compactDeadline() {
     // A hard deadline for this phase: heartbeats, retries and token metadata
     // must not extend an automatic or manually requested compaction forever.
-    if (!compactTimer) compactTimer = setTimeout(() => finish(new ContextCompactionError(
-      '上下文压缩超时，已停止本轮。已完成的操作会保留，请稍后重试或新建对话。'), true), 120_000);
+    if (!compactTimer) compactTimer = setTimeout(() => finish(compactionFailure(undefined,
+      '上下文压缩超时，已停止本轮。已完成的操作会保留，可以换新会话接续任务。'), true), 120_000);
+  }
+
+  function compactionFailure(nativeError, fallback) {
+    // Relay errors are already mapped to public messages. RPC messages and CLI
+    // stderr are not safe diagnostics, so only inspect their typed error data.
+    const cause = relay.error;
+    let message = fallback || '上下文压缩失败。已完成的操作会保留，可以换新会话接续任务。';
+    // A hard timeout or disconnected CLI is the terminal cause, even when an
+    // earlier recoverable upstream attempt left a diagnostic behind.
+    if (!fallback) {
+      if (cause?.sessionTurnLimitExceeded) {
+        message = '提供商已拒绝当前会话的压缩请求。已完成的操作会保留，请换新会话接续任务。';
+      } else if (cause?.contextWindowExceeded) {
+        message = '压缩请求也超过了模型的上下文长度。已完成的操作会保留，可以换新会话接续任务。';
+      } else if (cause?.message) {
+        message = '上下文压缩失败。' + cause.message;
+      } else if (contextFailure(nativeError) || contextFailure(failure)) {
+        message = '压缩请求也超过了模型的上下文长度。已完成的操作会保留，可以换新会话接续任务。';
+      } else if (nativeError?.codexErrorInfo) {
+        message = '上下文压缩失败。' + turnError(nativeError).message;
+      } else if (failure?.message) {
+        message = '上下文压缩失败。' + failure.message;
+      }
+    }
+    const error = new ContextCompactionError(message);
+    error.compactionFailure = true;
+    if (cause?.sessionTurnLimitExceeded) error.sessionTurnLimitExceeded = true;
+    if (cause?.compactionUnsupported) error.compactionUnsupported = true;
+    return error;
   }
 
   function contextRecoveryAvailable() {
@@ -459,7 +487,14 @@ async function executeTurn({
     }
     if (error) {
       if (id === 2 && threadId) return finish(new Error('无法恢复这段 Codex 对话，请检查会话是否可用。'));
-      if (id === 5) return finish(new ContextCompactionError('上下文压缩失败，请稍后重试或新建对话。'));
+      if (id === 5) {
+        const failed = compactionFailure(error.data);
+        if (error.code === -32601 && !relay.error) {
+          failed.message = '当前 Codex 执行器不支持主动压缩。已完成的操作会保留，可以换新会话接续任务。';
+          failed.compactionUnsupported = true;
+        }
+        return finish(failed);
+      }
       if ((id === 3 || id === 6) && contextRecoveryAvailable() && (contextFailure(error.data) || contextFailure(relay.error))) {
         // A rejected turn/start never accepted the new prompt. Submit that
         // original input after compaction, rather than a generic continuation.
@@ -551,6 +586,9 @@ async function executeTurn({
         if (compacting.acknowledged && !compacting.turnId) completeCompaction();
       } else if (automaticCompaction) {
         automaticCompaction = undefined;
+        failure = undefined;
+        relay.error = undefined;
+        reconnected(false);
         preemptiveRecoveryReady = false;
         relayContextUsage = undefined;
         syncContextState();
@@ -605,6 +643,9 @@ async function executeTurn({
         compactDeadline();
       } else if (method === 'item/completed' && !compacting && automaticCompaction) {
         automaticCompaction = undefined;
+        failure = undefined;
+        relay.error = undefined;
+        reconnected(false);
         preemptiveRecoveryReady = false;
         relayContextUsage = undefined;
         syncContextState();
@@ -656,7 +697,7 @@ async function executeTurn({
       case 'turn/completed':
         if (params.turn.status === 'interrupted') return finish(aborted());
         if (params.turn.status !== 'completed') {
-          if (compacting) return finish(new ContextCompactionError('上下文压缩失败，请稍后重试或新建对话。'));
+          if (compacting || automaticCompaction) return finish(compactionFailure(params.turn.error));
           if (contextRecoveryAvailable() && (contextFailure(relay.error) || contextFailure(failure) || contextFailure(params.turn.error))) {
             if (beginCompaction(relay.error?.nearCallLimit ? '接近单会话调用上限，正在提前整理'
               : relay.error?.preemptiveCompaction ? '上下文即将用满，正在提前压缩' : relay.error?.sessionTurnLimitExceeded
@@ -674,7 +715,8 @@ async function executeTurn({
   }
 
   const abort = () => finish(aborted(), true);
-  const relayFailure = () => finish(relay.error || new Error('模型连接中断，请稍后重试。'), true);
+  const relayFailure = () => finish(compacting || automaticCompaction ? compactionFailure()
+    : relay.error || new Error('模型连接中断，请稍后重试。'), true);
   const relayProgress = () => {
     if (stopping) return;
     clearTimeout(idleTimer);
@@ -699,7 +741,8 @@ async function executeTurn({
     const attempt = event.detail?.attempt === 3 ? '三' : '二';
     onEvent({ type: 'status', text: '上游暂时不可用，正在进行第' + attempt + '次尝试，共三次' });
   };
-  const disconnect = () => finish(new Error('Codex 连接意外中断。'));
+  const disconnect = () => finish(compacting || automaticCompaction ? compactionFailure(undefined,
+    '压缩时 Codex 连接中断。已完成的操作会保留，可以换新会话接续任务。') : new Error('Codex 连接意外中断。'));
   startTimer = setTimeout(() => finish(new Error('Codex 启动超时。'), true), 60_000);
   const turnTimer = setTimeout(() => finish(new Error('本轮处理超时，已停止生成。'), true), 30 * 60_000);
   signal?.addEventListener('abort', abort, { once: true });
@@ -746,5 +789,6 @@ async function executeTurn({
   lines.close();
   details.finish(!!failure || !stopping);
   if (failure) throw failure;
-  if (!stopping) throw new Error('Codex 在完成回复前退出。');
+  if (!stopping) throw compacting || automaticCompaction ? compactionFailure(undefined,
+    'Codex 在完成上下文压缩前退出。已完成的操作会保留，可以换新会话接续任务。') : new Error('Codex 在完成回复前退出。');
 }

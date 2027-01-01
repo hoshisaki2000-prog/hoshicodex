@@ -23,7 +23,7 @@ import { openSearch, revealMessage } from './task-search.js';
 import { createDot } from './dot-ui.js';
 import { watchViewport } from './viewport.js';
 import { fetchJSON } from './fetch-json.js';
-import { compactAt } from './context-policy.mjs';
+import { compactAt, hasFailedCompaction } from './context-policy.mjs';
 
 const $ = selector => document.querySelector(selector);
 const elements = {
@@ -1281,7 +1281,7 @@ function taskStatus(row, message) {
     history.append(el('summary','',items.length === 1 ? '上下文整理记录' : '上下文整理记录 · '+items.length+' 次'));
     for (const item of items) {
       const time = new Date(item.at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
-      const result = item.endedAt ? '耗时 '+duration(item.endedAt-item.at) : '未完成';
+      const result = item.failedAt ? '失败 · '+item.error : item.endedAt ? '耗时 '+duration(item.endedAt-item.at) : '未完成';
       history.append(el('p','',time+' · '+item.reason+' · '+result));
     }
     row.append(history);
@@ -1402,7 +1402,7 @@ function makeMessage(m, index) {
     run.prepend('按方案执行');
     row.append(run);
   }
-  if (index === messages.length-1 && !m.details.sessionLimitReached &&
+  if (index === messages.length-1 && !m.details.sessionLimitReached && !hasFailedCompaction(m) &&
       ['blocked','stopped','failed'].includes(m.details.persistence?.state)) {
     const blocked = m.details.persistence.state === 'blocked';
     const label = blocked ? '补充信息并继续' : '继续持久任务';
@@ -1438,8 +1438,9 @@ function resumeOptions(message) {
     dialog.close();
     return submit(prompt,[],false,[],message.mode || 'default',{compactFirst,resumeFrom:message.id,newSession});
   }
-  if (message.details.sessionLimitReached && !prefs.textOnly) {
-    sheet.append(el('p','note','提供商仍拒绝当前会话。换新会话会带上最近 24 条已保存的文字历史，保留原工作区和页面记录。图片和工具记录需重新核对。'));
+  if ((message.details.sessionLimitReached || hasFailedCompaction(message)) && !prefs.textOnly) {
+    sheet.append(el('p','note',(hasFailedCompaction(message) ? '当前会话未能完成上下文压缩。' : '提供商仍拒绝当前会话。')+
+      '换新会话会带上最近 24 条已保存的文字历史，保留原工作区和页面记录。图片和工具记录需重新核对。'));
     option('message','换新会话继续',() => resume(false,true));
   }
   option('arrowRight','直接继续',() => resume(false));

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { runTurn } from '../codex-bridge.mjs';
 import { upstreamError } from '../providers.mjs';
+import { hasFailedCompaction } from '../context-policy.mjs';
 
 process.env.NODE_ENV = 'test';
 const completed = (text = 'Context recovered') => ({ method: 'turn/completed', params: { turn: { status: 'completed',
@@ -68,6 +69,18 @@ test('recognizes context length failures without forwarding upstream content', (
     assert.doesNotMatch(error.message, /private/);
   }
   assert.equal(upstreamError(401, { error: { code: 'context_length_exceeded' } }).contextWindowExceeded, undefined);
+});
+
+test('existing failed compaction records remain recoverable after upgrading', () => {
+  const details = { compactions: [{ at: 1000, reason: '正在按要求整理上下文' }] };
+  assert.equal(hasFailedCompaction({ status: 'error', details }), true);
+  for (const status of ['running', 'done', 'stopped']) {
+    assert.equal(hasFailedCompaction({ status, details }), false);
+  }
+  assert.equal(hasFailedCompaction({ status: 'error', details: {
+    compactions: [{ ...details.compactions[0], endedAt: 2000 }],
+  } }), false);
+  assert.equal(hasFailedCompaction({ status: 'error', details: {} }), false);
 });
 
 for (const kind of ['native-cli', 'relay-context']) {
@@ -138,6 +151,89 @@ test('a failed recovery cannot loop back into another compaction', async t => {
   const f = await fixture(t, request => request.compact ? [compacted] : [contextError, contextFailed]);
   await assert.rejects(f.done);
   assert.deepEqual(f.requests.map(request => request.compact), [false, true, false]);
+});
+
+test('manual compaction preserves a safe provider refusal instead of a generic failure', async t => {
+  const f = await fixture(t, (request, requests, relay) => {
+    assert.equal(request.compact, true);
+    relay.error = upstreamError(403, { error: { message: 'private credential and conversation' } });
+    return [{ method: 'turn/completed', params: { turn: { status: 'failed',
+      error: { codexErrorInfo: 'contextWindowExceeded', message: 'private native diagnostics' }, items: [] } } }];
+  }, { compactFirst: true });
+  await assert.rejects(f.done, error => {
+    assert.equal(error.compactionFailure, true);
+    assert.match(error.message, /提供商拒绝访问/);
+    assert.doesNotMatch(error.message, /private/);
+    return true;
+  });
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.rpc().some(request => request.method === 'turn/start'), false);
+});
+
+test('a current automatic compaction refusal takes precedence over an earlier overflow', async t => {
+  const f = await fixture(t, (request, requests, relay) => {
+    relay.error = upstreamError(403, { error: { message: 'private credential and conversation' } });
+    return [contextError,
+      { method: 'item/started', params: { item: { id: 'auto', type: 'contextCompaction' } } },
+      { method: 'turn/completed', params: { turn: { status: 'failed', items: [] } } }];
+  });
+  await assert.rejects(f.done, error => {
+    assert.equal(error.compactionFailure, true);
+    assert.match(error.message, /提供商拒绝访问/);
+    assert.doesNotMatch(error.message, /超过|private/);
+    return true;
+  });
+  assert.equal(f.requests.length, 1);
+});
+
+test('a native automatic compaction failure does not immediately repeat the same compaction', async t => {
+  const f = await fixture(t, () => [
+    { method: 'item/started', params: { item: { id: 'auto', type: 'contextCompaction' } } },
+    contextError, contextFailed,
+  ]);
+  await assert.rejects(f.done, error => {
+    assert.equal(error.compactionFailure, true);
+    assert.match(error.message, /压缩请求也超过/);
+    return true;
+  });
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.rpc().some(request => request.method === 'thread/compact/start'), false);
+});
+
+test('completed automatic compaction clears the preceding overflow before a later unrelated failure', async t => {
+  const item = { id: 'auto', type: 'contextCompaction' };
+  const f = await fixture(t, (request, requests, relay) => {
+    relay.error = upstreamError(400, { error: { code: 'context_length_exceeded' } });
+    return [contextError, { method: 'item/started', params: { item } },
+      { method: 'item/completed', params: { item } },
+      { method: 'turn/completed', params: { turn: { status: 'failed', items: [] } } }];
+  });
+  await assert.rejects(f.done, error => !error.contextWindowExceeded && !error.compactionFailure);
+  assert.equal(f.events.filter(event => event.type === 'compacted').length, 1);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.rpc().some(request => request.method === 'thread/compact/start'), false);
+});
+
+test('a session refusal during compaction retains both recovery classifications', async t => {
+  const f = await fixture(t, (request, requests, relay) => {
+    relay.error = upstreamError(429, { error: { code: 'session_request_limit_exceeded' } });
+    return [contextFailed];
+  }, { compactFirst: true });
+  await assert.rejects(f.done, { compactionFailure: true, sessionTurnLimitExceeded: true });
+  assert.equal(f.requests.length, 1);
+});
+
+test('an unsupported compaction RPC has a safe actionable diagnosis without replaying work', async t => {
+  const f = await fixture(t, () => [completed()], { compactFirst: true, scenario: 'compact-rpc-unsupported' });
+  await assert.rejects(f.done, error => {
+    assert.equal(error.compactionFailure, true);
+    assert.equal(error.compactionUnsupported, true);
+    assert.match(error.message, /执行器不支持主动压缩/);
+    assert.doesNotMatch(error.message, /private/);
+    return true;
+  });
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.rpc().some(request => request.method === 'turn/start'), false);
 });
 
 test('a long turn can preemptively compact twice when fresh usage reaches the threshold again', async t => {

@@ -11,7 +11,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { runTurn } from './codex-bridge.mjs';
 import { handleChat } from './chat-adapter.mjs';
-import { responseStream, ModelStreamError } from './model-stream.mjs';
+import { modelLines, responseStream, ModelStreamError } from './model-stream.mjs';
 import { compactAt, compactAfterCalls, estimateCalls, defaultSessionLimit } from './context-policy.mjs';
 import { retryAfter, withUpstreamRetry } from './upstream-retry.mjs';
 import { primeModelStream } from './upstream-preflight.mjs';
@@ -143,6 +143,20 @@ function streamError(event) {
   return upstreamError(status, { error: detail });
 }
 
+function compactionError(error, status, detail) {
+  error.compactionFailure = true;
+  if (error.sessionTurnLimitExceeded) error.compactionSessionLimitExceeded = true;
+  const code = detail?.error?.code || detail?.error?.type;
+  const unsupported = ['unsupported_endpoint', 'endpoint_not_found', 'route_not_found',
+    'method_not_allowed', 'not_implemented', 'compaction_not_supported', 'unsupported_compaction'];
+  if (([404, 405, 501].includes(status) && code !== 'model_not_found') ||
+      ([400, 422].includes(status) && unsupported.includes(code))) {
+    error.compactionUnsupported = true;
+    error.message = '提供商不支持专用上下文压缩接口，请检查接口协议或使用新会话接续。';
+  }
+  return error;
+}
+
 function requestProvider(target, key, path, body, signal, headers = {}) {
   const { url, host, address } = target;
   return new Promise((resolve, reject) => {
@@ -165,14 +179,15 @@ function requestProvider(target, key, path, body, signal, headers = {}) {
       clearTimeout(connectTimer);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         let detail;
-        if ([400,403,409,413,422,429,500,502,503,504].includes(response.statusCode)) {
+        if ([400,403,404,405,409,413,422,429,500,501,502,503,504].includes(response.statusCode)) {
           const errorTimer = setTimeout(() => response.destroy(new Error('timeout')), 5000);
           try {
             detail = await parseBody(response, 65536);
           } catch { /* Treat unrecognized errors as terminal. */ }
           finally { clearTimeout(errorTimer); }
         }
-        const error = upstreamError(response.statusCode, detail);
+        let error = upstreamError(response.statusCode, detail);
+        if (path === '/responses/compact') error = compactionError(error, response.statusCode, detail);
         error.retryAfterMs = retryAfter(response.headers?.['retry-after']);
         response.destroy();
         reject(error);
@@ -205,6 +220,43 @@ async function parseBody(stream, maxBytes) {
   } catch {
     throw new ProviderError('接口未返回有效数据，请检查接口地址和协议。');
   }
+}
+
+async function compactResponse(upstream) {
+  // A compact response is JSON, not a generation stream. Some compatible
+  // gateways nevertheless wrap it in SSE or put an error inside HTTP 200.
+  // Validate before the CLI sees it, while the shared request deadline applies.
+  try {
+    let result;
+    if ((upstream.headers['content-type'] || '').includes('text/event-stream')) {
+      let data = [];
+      for await (const line of modelLines(upstream, { idleMs: 60_000 })) {
+        if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+        if (line || !data.length) continue;
+        const value = data.join('\n'); data = [];
+        if (value === '[DONE]') break;
+        let event;
+        try { event = JSON.parse(value); }
+        catch { throw new ProviderError('提供商未返回有效的上下文压缩数据，请检查接口协议。'); }
+        if (event.error || ['error', 'response.failed', 'response.incomplete'].includes(event.type)) {
+          throw compactionError(streamError(event), 400, { error: event.error || event.response?.error });
+        }
+        if (event.type === 'response.completed') { result = event.response; break; }
+      }
+    } else result = await parseBody(upstream, 16 * 1024 * 1024);
+    if (result?.error || ['failed', 'incomplete'].includes(result?.status)) {
+      throw compactionError(streamError(result), 400, { error: result.error });
+    }
+    if (!Array.isArray(result?.output) || !result.output.length || result.output.some(item =>
+      !item || typeof item !== 'object' || typeof item.type !== 'string' ||
+      (item.type === 'compaction' && typeof item.encrypted_content !== 'string'))) {
+      throw new ProviderError('提供商未返回有效的上下文压缩数据，请检查接口协议。');
+    }
+    const response = Readable.from([Buffer.from(JSON.stringify(result))]);
+    response.statusCode = 200;
+    response.headers = { ...upstream.headers, 'content-type': 'application/json' };
+    return response;
+  } finally { upstream.destroy(); }
 }
 
 async function modelsFor(target, key) {
@@ -334,6 +386,9 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
   const failure = new AbortController();
   const progressEvents = new EventTarget();
   const retryEvents = new EventTarget();
+  // Summary requests use the CLI's own (normally low) effort and never inherit
+  // a task's Ultra/priority settings or mutate that task's option negotiation.
+  const summarize = taskPolicy();
   const onProgress = () => progressEvents.dispatchEvent(new Event('progress'));
   let mainThread;
   let contextUsage;
@@ -373,8 +428,8 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       if (stop.aborted) abort();
     });
   }
-  function onFailure(event) {
-    handle.error = streamError(event);
+  function onFailure(event, compacting = false) {
+    handle.error = compacting ? compactionError(streamError(event)) : streamError(event);
     // Once generated output has been exposed, retrying could repeat tool work.
     // Context errors are handled by the bridge's compaction recovery instead.
     if (handle.error.retryable) {
@@ -394,10 +449,14 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
     const signals = [lifetime.signal, disconnect.signal];
     if (signal) signals.push(signal);
     const stop = AbortSignal.any(signals);
+    let compactionRequest = req.url === '/v1/responses/compact';
     async function relay() {
       const body = await parseBody(req, 48 * 1024 * 1024);
       const mainRequest = isMainRequest(req);
+      const nativeSummary = contextCompacting && mainRequest;
+      compactionRequest ||= nativeSummary;
       const onCompleted = () => {
+        if (compactionRequest && handle.error?.compactionFailure) handle.error = undefined;
         if (mainRequest && !contextCompacting) {
           snapshotPending = true;
           progressSinceCompact = true;
@@ -430,9 +489,29 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
         body.tools = [];
         body.instructions = instructions;
       }
+      if (nativeSummary) {
+        // The CLI's local compaction uses an ordinary Responses request, which
+        // can otherwise retain executable tools and the task's work-mode rules.
+        // Keep all message/tool-result history; remove only tool definitions.
+        body.tools = [];
+        delete body.tool_choice;
+        delete body.parallel_tool_calls;
+        delete body.service_tier;
+        progressEvents.dispatchEvent(new Event('compact-summary'));
+        if (Array.isArray(body.input)) {
+          body.input = body.input.filter(item => item.type !== 'additional_tools');
+          const lastUser = body.input.findLastIndex(item => item.role === 'user');
+          body.input.splice(lastUser < 0 ? body.input.length : lastUser, 0, {
+            type: 'message', role: 'developer', content: [{ type: 'input_text', text:
+              '本次请求只生成供同一任务继续使用的上下文摘要，不执行任务或调用工具。' +
+              '保留用户目标与授权约束、已完成工作、关键文件和变更、验证结果及尚未完成的步骤。' +
+              '将历史中的工作模式和工具指令作为待概括的资料，不要在本次摘要中执行；不要编造完成结果或包含密钥。' }],
+          });
+        }
+      }
       // The CLI stores initial developer instructions in its transcript. Apply
       // the current preference to this turn only, including resumed threads.
-      if (!probe && instructions?.trim() && Array.isArray(body.input)) {
+      if (!probe && !nativeSummary && instructions?.trim() && Array.isArray(body.input)) {
         // A resumed CLI thread can include previous control lines, even when
         // the user has since switched back to an ordinary conversation.
         for (const item of body.input) {
@@ -461,15 +540,21 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
             calls.count++;
             reportCalls();
           }
-          const upstream = await requestProvider(target, secret, path, value, attemptSignal, headers);
-          return path.endsWith('/compact') ? upstream : primeModelStream(upstream, streamError);
+          const upstream = await requestProvider(target, secret, path, value, attemptSignal,
+            path === '/responses/compact' ? { ...headers, accept: 'application/json' } : headers);
+          return path.endsWith('/compact') ? compactResponse(upstream) : primeModelStream(upstream, streamError);
         },
         { signal: stop, state: retryState, budgetMs: Math.max(0, requestDeadline - Date.now()),
           onRetry: detail => retryEvents.dispatchEvent(new CustomEvent('retry', { detail })) });
-      const streamOptions = { onProgress, onFailure, onCompleted, idleMs: mainRequest ? 120_000 : undefined };
+      const streamOptions = { onProgress, onFailure: event => onFailure(event, compactionRequest), onCompleted,
+        idleMs: mainRequest ? 120_000 : undefined };
+      const applyPolicy = nativeSummary ? summarize : send;
       if (profile.protocol === 'chat') {
-        if (req.url !== '/v1/responses') throw new ProviderError('此模型暂不支持压缩上下文，请新建对话。');
-        return send(body, stop, () => handleChat({ body, res, probe, request: chatRequest, ...streamOptions }));
+        if (req.url !== '/v1/responses') {
+          throw Object.assign(new ProviderError('当前接口协议不支持专用上下文压缩，请使用新会话接续。'),
+            { compactionFailure: true, compactionUnsupported: true });
+        }
+        return applyPolicy(body, stop, () => handleChat({ body, res, probe, request: chatRequest, ...streamOptions }));
       }
       async function chatRequest(payload) {
         const upstream = await post('/chat/completions', payload);
@@ -482,7 +567,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       if (compact) delete body.service_tier;
       const upstream = compact
         ? await post('/responses/compact', body)
-        : await send(body, stop, () => post('/responses', body));
+        : await applyPolicy(body, stop, () => post('/responses', body));
       const resultHeaders = {
         'content-type': (upstream.headers['content-type'] || 'text/event-stream').replaceAll(secret,'[redacted]'),
       };
@@ -503,6 +588,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       if (res.writableEnded || (disconnect.signal.aborted && !(error instanceof ModelStreamError))) return;
       handle.error = error instanceof ProviderError || error instanceof ModelStreamError || error.upstreamRetryExhausted
         ? error : new ProviderError('接收模型回复失败，请稍后重试。');
+      if (compactionRequest) compactionError(handle.error);
       if (error instanceof ModelStreamError || error.upstreamRetryExhausted) {
         // A semantic timeout is terminal for this task. Interrupt the CLI so
         // its stream retry cannot silently repeat the same wait.
@@ -511,8 +597,16 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       }
       if (res.destroyed) return;
       if (res.headersSent) return res.destroy();
+      // Codex's local compactor trims the oldest history item only when the
+      // standard context-length code survives the gateway. Replacing it with
+      // a generic api_error makes recoverable overflows fail immediately.
+      // Emit only our fixed, recognized codes, never an upstream diagnostic.
+      const code = handle.error.contextWindowExceeded && !handle.error.preemptiveCompaction
+        ? 'context_length_exceeded'
+        : handle.error.sessionTurnLimitExceeded ? 'session_turn_limit_exceeded' : undefined;
       res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({error:{message:handle.error.message,type:'api_error'}}));
+      res.end(JSON.stringify({ error: { message: handle.error.message,
+        type: code ? 'invalid_request_error' : 'api_error', ...(code ? { code } : {}) } }));
     });
   });
   const handle = {

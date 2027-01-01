@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createDot } from './dot.mjs';
 import { json } from './http.mjs';
 import { runPersistent } from './persistent.mjs';
-import { contextModes } from './context-policy.mjs';
+import { contextModes, hasFailedCompaction } from './context-policy.mjs';
 
 export const efforts = ['low', 'medium', 'high', 'xhigh', 'ultra'];
 
@@ -420,6 +420,14 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         if (error.sessionTurnLimitExceeded) message.details.sessionLimitReached = true;
         const safe = /^(?:Codex|[\u4e00-\u9fff，。 ])+$/.test(error.message);
         const reason = safe ? error.message : '生成回复失败，请重试。';
+        if (error.compactionFailure) {
+          message.details.compactionFailed = true;
+          const latest = message.details.compactions?.at(-1);
+          if (latest && !latest.endedAt) {
+            latest.failedAt = Date.now();
+            latest.error = reason;
+          }
+        }
         message.text += (message.text ? '\n\n' : '') + reason;
       }
     } finally {
@@ -466,7 +474,9 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         throw new ApiError(409, '任务或权限已变化，请重新确认后继续。');
       }
       if (body.newSession) {
-        if (!previous.details.sessionLimitReached) throw new ApiError(409, '当前任务未达到会话上限。');
+        if (!previous.details.sessionLimitReached && !hasFailedCompaction(previous)) {
+          throw new ApiError(409, '当前任务未达到会话上限或发生压缩失败。');
+        }
         options.newSession = true;
       }
     }

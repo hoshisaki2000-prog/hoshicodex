@@ -22,12 +22,15 @@ async function fixture(t, protocol, reject = () => null, respond) {
         const body = JSON.parse(bytes);
         requests.push(body);
         const failure = reject(body);
+        const compact = options.path.endsWith('/responses/compact');
         const result = protocol === 'chat'
           ? JSON.stringify({choices:[{ message:{ content:'ok' }, finish_reason:'stop' }]})
+          : compact ? JSON.stringify({ output: [{ type: 'message', role: 'assistant',
+              content: [{ type: 'output_text', text: 'Offline compacted context.' }] }] })
           : 'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n';
         const response = respond?.(body) || Readable.from([Buffer.from(failure ? JSON.stringify(failure) : result)]);
         response.statusCode = failure?.status || 200;
-        response.headers = { 'content-type':'text/event-stream' };
+        response.headers = { 'content-type': compact ? 'application/json' : 'text/event-stream' };
         callback(response);
         next();
       },
