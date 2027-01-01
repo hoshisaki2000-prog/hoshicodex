@@ -71,6 +71,24 @@ async function resolveTarget(baseUrl) {
   return { url, host, address: records[0].address };
 }
 
+// A retry is only safe on a validation error naming the rejected field.
+// Never pass an upstream diagnostic (it might echo the request) to the UI.
+function rejectedOption(detail) {
+  const message = typeof detail?.message === 'string' ? detail.message : '';
+  let param = detail?.param;
+  if (!param && /unsupported|not supported|not support|invalid value|unknown parameter|unrecognized|不支持/i.test(message)) {
+    param = message.match(/\b(service_tier|reasoning[._]effort|reasoning)\b/i)?.[1].toLowerCase();
+  }
+  if (param === 'service_tier') return 'priority';
+  if (param === 'reasoning') return 'reasoning';
+  if (param !== 'reasoning_effort' && param !== 'reasoning.effort') return;
+  if (['unknown_parameter','unsupported_parameter'].includes(detail.code) ||
+      /(?:unsupported|unknown|unrecognized) (?:request )?(?:parameter|field|argument)/i.test(message)) {
+    return 'reasoning';
+  }
+  return 'effort';
+}
+
 export function upstreamError(status, detail) {
   if ((status === 400 || status === 422) && detail?.error?.code === 'session_turn_limit_exceeded') {
     const error = new ProviderError('当前会话已达到提供商的回复次数上限，请压缩上下文后继续，或新建对话。');
@@ -83,7 +101,11 @@ export function upstreamError(status, detail) {
   if (status === 402) return new ProviderError('账户余额不足，请检查提供商的计费设置。');
   if (status === 404) return new ProviderError('接口或模型不存在，请核对地址、协议与模型。');
   if (status === 429) return new ProviderError('提供商请求受限，请稍后重试或检查额度。');
-  if (status === 400 || status === 422) return new ProviderError('请求格式不受支持，请检查模型和接口协议。');
+  if (status === 400 || status === 422) {
+    const error = new ProviderError('请求格式不受支持，请检查模型和接口协议。');
+    error.rejectedOption = rejectedOption(detail?.error);
+    return error;
+  }
   return new ProviderError('提供商暂时不可用，请稍后重试。');
 }
 
@@ -115,11 +137,6 @@ function requestProvider(target, key, path, body, signal, headers = {}) {
           } catch { /* Treat unrecognized errors as terminal. */ }
         }
         const error = upstreamError(response.statusCode, detail);
-        if ([400,422].includes(response.statusCode) && body?.reasoning_effort) {
-          const message = detail?.error?.message;
-          error.effortUnsupported = detail?.error?.param === 'reasoning_effort' ||
-            (typeof message === 'string' && /reasoning_effort/i.test(message));
-        }
         response.destroy();
         reject(error);
       } else {
@@ -217,9 +234,49 @@ async function* probeEvents(stream) {
   }
 }
 
+// The same task can issue many requests, including concurrent tool follow-ups.
+// Negotiate once for this task, never modifying the administrator's preferences.
+function taskPolicy({ effort, fastMode, onPolicyNotice } = {}) {
+  // Ultra controls collaboration locally. Its wire-level effort is xhigh.
+  const requested = effort === 'ultra' ? 'xhigh' : effort;
+  let selected = requested;
+  let priority = fastMode === true;
+  return async function send(body, signal, request) {
+    const original = requested || body.reasoning?.effort;
+    // Retries can only drop priority or step from xhigh to high to omitted.
+    for (;;) {
+      const attempted = selected === undefined ? original : selected;
+      if (attempted) body.reasoning = { ...body.reasoning, effort: attempted };
+      if (selected === null) delete body.reasoning;
+      if (priority) body.service_tier = 'priority';
+      else delete body.service_tier;
+      try {
+        return await request();
+      } catch (error) {
+        if (signal.aborted) throw error;
+        if (error.rejectedOption === 'priority' && body.service_tier) {
+          priority = false;
+        } else if (['effort','reasoning'].includes(error.rejectedOption) && attempted) {
+          // A parallel request may already have moved to a lower tier.
+          if (selected === undefined || selected === attempted) {
+            selected = error.rejectedOption === 'effort' && attempted === 'xhigh' ? 'high' : null;
+          }
+        } else throw error;
+        const notices = [];
+        if (fastMode && !priority) notices.push('提供商不支持快速模式，已改用普通速度。');
+        if (selected !== undefined && selected !== original) {
+          const label = selected === 'high' ? '高' : '模型默认档位';
+          notices.push('提供商不支持所选推理强度，已切换至' + label + '。');
+        }
+        onPolicyNotice?.(notices.join(''));
+      }
+    }
+  };
+}
+
 // Every turn has its own localhost listener and an unguessable short-lived token.
 // Stop outstanding upstream requests when the turn ends or the client disconnects.
-async function openRelay(profile, secret, signal, probe, instructions) {
+async function openRelay(profile, secret, signal, probe, instructions, send) {
   const target = await resolveTarget(profile.baseUrl);
   const token = randomBytes(32).toString('hex');
   const lifetime = new AbortController();
@@ -244,6 +301,16 @@ async function openRelay(profile, secret, signal, probe, instructions) {
       // The CLI stores initial developer instructions in its transcript. Apply
       // the current preference to this turn only, including resumed threads.
       if (!probe && instructions?.trim() && Array.isArray(body.input)) {
+        // A resumed CLI thread can include previous control lines, even when
+        // the user has since switched back to an ordinary conversation.
+        for (const item of body.input) {
+          if (item.role !== 'assistant' || !Array.isArray(item.content)) continue;
+          for (const part of item.content) {
+            if (typeof part.text === 'string') {
+              part.text = part.text.replace(/\n?\[\[HC-[a-f0-9]{10}:(?:done|continue|blocked)\]\]\s*$/, '');
+            }
+          }
+        }
         const lastUser = body.input.findLastIndex(item => item.role === 'user');
         body.input.splice(lastUser < 0 ? body.input.length : lastUser, 0, {
           type: 'message', role: 'developer',
@@ -254,16 +321,7 @@ async function openRelay(profile, secret, signal, probe, instructions) {
       const post = (path, value) => requestProvider(target, secret, path, value, stop, headers);
       if (profile.protocol === 'chat') {
         if (req.url !== '/v1/responses') throw new ProviderError('此模型暂不支持压缩上下文，请新建对话。');
-        await handleChat({ body, res, probe, request: async payload => {
-          try {
-            return await chatRequest(payload);
-          } catch (error) {
-            if (!error.effortUnsupported || !payload.reasoning_effort) throw error;
-            delete payload.reasoning_effort;
-            return chatRequest(payload);
-          }
-        }});
-        return;
+        return send(body, stop, () => handleChat({ body, res, probe, request: chatRequest }));
       }
       async function chatRequest(payload) {
         const upstream = await post('/chat/completions', payload);
@@ -271,7 +329,12 @@ async function openRelay(profile, secret, signal, probe, instructions) {
         text.statusCode = upstream.statusCode;
         return text;
       }
-      const upstream = await post(req.url.slice(3), body);
+      // The compact endpoint does not accept a service tier.
+      const compact = req.url === '/v1/responses/compact';
+      if (compact) delete body.service_tier;
+      const upstream = compact
+        ? await post('/responses/compact', body)
+        : await send(body, stop, () => post('/responses', body));
       const resultHeaders = {
         'content-type': (upstream.headers['content-type'] || 'text/event-stream').replaceAll(secret,'[redacted]'),
       };
@@ -416,12 +479,19 @@ export function createProviders(db, ApiError) {
     });
   }
 
-  function runtime(profile, secret, probe = false) {
+  function runtime(profile, secret, probe = false, policy) {
     const {id,name,baseUrl,protocol,model} = profile;
+    const send = taskPolicy(policy);
     return {
       id,name,baseUrl,protocol,model,
-      openRelay: (signal, instructions) => openRelay(profile, secret, signal, probe, instructions),
-      openTextRelay: (signal, instructions) => openRelay(profile, secret, signal, true, instructions),
+      isCurrent() {
+        const row = active.get();
+        return !probe && row?.id === id && row.baseUrl === baseUrl &&
+          row.protocol === protocol && row.model === model &&
+          Buffer.compare(row.ciphertext, profile.ciphertext) === 0;
+      },
+      openRelay: (signal, instructions) => openRelay(profile, secret, signal, probe, instructions, send),
+      openTextRelay: (signal, instructions) => openRelay(profile, secret, signal, true, instructions, send),
     };
   }
 
@@ -508,10 +578,10 @@ export function createProviders(db, ApiError) {
     configured() {
       return Boolean(active.get());
     },
-    current() {
+    current(policy) {
       const row = active.get();
       if (!row) throw new ApiError(409,'请先在设置中添加并启用 API 提供商。');
-      return runtime(row,keys.read(row));
+      return runtime(row,keys.read(row),false,policy);
     },
   };
 }

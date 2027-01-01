@@ -153,13 +153,22 @@ test('fresh server setup, shared model policy and member isolation', async t => 
     for (const [path, body, method] of [
       ['providers', {}, 'POST'], ['providers/activate', {}, 'POST'], ['providers/models', {}, 'POST'],
       ['providers/test', {}, 'POST'], ['providers/fake', {}, 'DELETE'],
-      ['preferences', { effort: 'high' }, 'PATCH'], ['admin/users', undefined, 'GET'],
+      ['preferences', { effort: 'high' }, 'PATCH'], ['preferences', { fastMode: true }, 'PATCH'],
+      ['admin/users', undefined, 'GET'],
       ['admin/settings', { registrationOpen: false }, 'PATCH'], ['updates', undefined, 'GET'],
       ['updates/check', undefined, 'GET'], ['updates/install', { version: '9.0.0' }, 'POST'],
     ]) assert.equal((await alice.request(path, body, method)).status, 403, path);
-    assert.equal((await admin.request('preferences', { effort: 'high' }, 'PATCH')).status, 200);
+    assert.equal((await admin.request('preferences')).data.fastMode, false);
+    for (const patch of [{ effort: 'xhigh', fastMode: 'yes' }, { effort: 'bogus', fastMode: true },
+      { effort: 'ultra', fastMode: true, readOnly: null }]) {
+      assert.equal((await admin.request('preferences', patch, 'PATCH')).status, 400);
+    }
+    assert.equal((await admin.request('preferences', { effort: 'xhigh' }, 'PATCH')).data.fastMode, false);
+    assert.equal((await admin.request('preferences', { fastMode: true }, 'PATCH')).data.effort, 'xhigh');
+    assert.equal((await admin.request('preferences', { effort: 'high' }, 'PATCH')).data.fastMode, true);
     assert.equal((await bob.request('preferences')).data.effort, 'high');
-    for (const override of [{ model: 'other' }, { apiKey: 'injected' }, { effort: 'low' }, { baseUrl: 'https://elsewhere.test/v1' }]) {
+    assert.equal((await bob.request('preferences')).data.fastMode, true);
+    for (const override of [{ model: 'other' }, { apiKey: 'injected' }, { effort: 'low' }, { fastMode: false }, { baseUrl: 'https://elsewhere.test/v1' }]) {
       assert.equal((await alice.request('send', { requestId: randomUUID(), prompt: 'hi', ...override })).status, 403);
     }
   });
@@ -329,6 +338,25 @@ test('a restricted container serves isolated text conversations without spawning
   assert.equal((await admin.request('chats/' + first.id)).status, 404);
   const separate = await send(alice, 'separate-chat');
   assert.doesNotMatch(separate.chat.messages.at(-1).text, /alice-private/);
+  await admin.request('preferences', { effort: 'ultra', fastMode: true }, 'PATCH');
+  const task = await send(alice, 'offline-persistent-task', { mode: 'persistent', files: [{ name: 'note.txt', text: 'sample' }] });
+  assert.equal(task.chat.messages.length, 2);
+  const reply = task.chat.messages.at(-1);
+  assert.deepEqual(reply.details.policy, { effort: 'ultra', fastMode: true });
+  assert.deepEqual(reply.details.persistence, { round: 2, state: 'completed' });
+  assert.equal(reply.text, 'first part\n\nsecond part');
+  const request = await alice.request('send', { requestId: randomUUID(), mode: 'persistent', prompt: 'offline-stop-task' });
+  const path = 'chats/' + request.data.id;
+  for (let i = 0; i < 100; i++) {
+    const snapshot = (await alice.request(path + '/progress')).data.message;
+    if (snapshot.details.persistence.state === 'waiting') break;
+    await pause(20);
+  }
+  assert.equal((await alice.request(path + '/stop', {})).status, 200);
+  const stopped = (await alice.request(path)).data.messages.at(-1);
+  assert.equal(stopped.status, 'stopped');
+  assert.deepEqual(stopped.details.persistence, { round: 1, state: 'stopped' });
+  assert.equal(stopped.text, 'first part');
   const aliceHome = (await alice.request('preferences')).data.workspace.replace(/\/workspace$/, '');
   const accountDb = new DatabaseSync(join(aliceHome, 'state', 'panel.sqlite'));
   accountDb.prepare('UPDATE chats SET threadId = ? WHERE id = ?').run('stale-cli-thread', first.id);

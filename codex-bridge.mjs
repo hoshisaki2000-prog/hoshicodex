@@ -142,7 +142,7 @@ export async function runTurn({provider, ...turn}) {
 }
 
 async function executeTurn({
-  cwd, threadId, prompt = '', images = [], model, effort, onEvent, signal, relay,
+  cwd, threadId, prompt = '', images = [], model, effort, fastMode, onEvent, signal, relay,
   readOnly = false, ephemeral = false, codexHome, mode, messages = [], home = process.env.HOME,
 }) {
   const planning = mode === 'plan';
@@ -250,6 +250,7 @@ async function executeTurn({
       id, method: 'turn/start',
       params: {
         ...options, threadId: activeThread, input: turnInput, effort: effort || undefined,
+        serviceTier: fastMode ? 'priority' : null,
         collaborationMode: setMode ? {
           mode: planning ? 'plan' : 'default',
           settings: { model, reasoning_effort: effort || null, developer_instructions: null },

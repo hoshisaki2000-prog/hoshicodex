@@ -271,3 +271,26 @@
   #settings .setting-row .segment { padding: 5px 8px; }
   #settings .form-buttons button, #settings .provider-actions button { padding-inline: 8px; font-size: 13px; }
 }
+
+/* The same five levels fit in the composer sheet and the settings card. */
+#settings .setting-row:has(.effort-levels) { flex-direction: column; align-items: stretch; }
+.effort-menu { margin: 4px 11px 0; }
+.effort-menu p { font-size: 13px; line-height: 1.55; color: var(--muted); margin: 11px 0 6px; }
+.effort-menu .setting-row { position: relative; }
+.effort-menu .row-label { flex: 1; font-size: 16px; }
+.effort-menu small { font-size: 13px; }
+.effort-menu .switch { flex-shrink: 0; }
+.effort-menu .switch::after { content: ''; position: absolute; inset: 0; }
+.effort-menu .switch[aria-checked=true] { background: var(--accent); }
+.effort-menu .setting-row:has([aria-checked=true]) svg { color: var(--accent); }
+.effort-levels { border-radius: 17px; }
+:is(#settings,#sheet) .effort-levels .segment {
+  min-width: 0; flex: 1; flex-direction: column; gap: 4px; padding: 8px 0;
+  font-size: 14px; font-weight: 500; line-height: 1.3; color: var(--muted); border-radius: 14px;
+}
+:is(#settings,#sheet) .effort-levels .segment[aria-pressed=true] {
+  background: var(--bg); color: var(--accent); box-shadow: 0 1px 5px #0001;
+}
+.effort-meter { display: flex; align-items: flex-end; gap: 2px; }
+.effort-meter i { width: 3px; border-radius: 2px; background: currentColor; }
+.effort-meter .dimmed { opacity: .24; }

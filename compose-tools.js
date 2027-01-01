@@ -1,6 +1,7 @@
 export const modes = {
   plan: { title: '方案模式', hint: '只读分析，先制定方案', placeholder: '描述你想先规划的任务' },
   goal: { title: '追求目标', hint: '本轮执行并验证结果', placeholder: '描述目标和验收标准' },
+  persistent: { title: '持久模式', hint: '连续调用直到完成。需确认或无进展时暂停，可随时停止。', placeholder: '描述要持续推进的任务和完成条件' },
   team: { title: '多智能体', hint: '邀请子智能体协作', placeholder: '描述需要分工协作的任务' },
 };
 
@@ -188,6 +189,7 @@ export function createTools({ textOnly = () => false, $, el, button, icon, openS
   const commands = [
     { key:'plan', title:modes.plan.title, icon:'plan', aliases:'计划 规划 只读' },
     { key:'goal', title:modes.goal.title, icon:'goal' },
+    { key:'persistent', title:modes.persistent.title, icon:'persistent', aliases:'持续 继续 长任务' },
     { key:'team', title:modes.team.title, icon:'team', aliases:'团队 协作' },
     { key:'default', title:'默认模式', icon:'message', aliases:'普通 对话' },
     { key:'model', title:'切换模型', icon:'cpu', aliases:'提供商' },
@@ -270,7 +272,7 @@ export function createTools({ textOnly = () => false, $, el, button, icon, openS
       return closeCommands();
     }
     // A space accepts a complete mode name. Keep any task text after it.
-    const typed = /^\/(plan|goal|team|default)[ \t]+/i.exec(input.value);
+    const typed = /^\/(plan|goal|persistent|team|default)[ \t]+/i.exec(input.value);
     if (typed && (input.selectionStart === typed[0].length || e.data === input.value)) {
       return pick({key:typed[1].toLowerCase()},typed[0]);
     }

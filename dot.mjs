@@ -203,6 +203,7 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
     if (!['done','error'].includes(message.status)) return;
     const title = chat.title.length > 36 ? chat.title.slice(0,36)+'…' : chat.title;
     const action = message.status === 'error' ? '遇到了问题。要不要一起看看卡在哪里？'
+      : message.details?.persistence?.state === 'blocked' ? '已暂停，打开对话查看进度。'
       : '已经完成。结果符合你的预期吗？';
     add('assistant',message.status === 'error' ? 'failure' : 'task','“' + title + '”' + action,{ chatId:chat.id });
     notify();

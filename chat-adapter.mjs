@@ -114,6 +114,7 @@ export function toChat(body, tools = decodeTools(body)) {
   }
   if (Number.isSafeInteger(body.max_output_tokens)) payload.max_tokens = body.max_output_tokens;
   if (body.reasoning?.effort) payload.reasoning_effort = body.reasoning.effort;
+  if (body.service_tier === 'priority') payload.service_tier = 'priority';
   return payload;
 }
 

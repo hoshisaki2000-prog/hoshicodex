@@ -9,7 +9,7 @@ import {
   Image as Photo, Paperclip, Puzzle, ListChecks, Goal, UsersRound, AudioLines, Mic,
   Volume2, FlaskConical, ListTodo, FileText, ListEnd, FileDiff, MessageSquare,
   GitBranch, ThumbsUp, ThumbsDown, Share2, Quote, Maximize2, WrapText, House, CirclePause, Inbox,
-  Sparkles, NotebookPen, Bell, MessagesSquare
+  Sparkles, NotebookPen, Bell, MessagesSquare, Infinity as InfinityIcon, Zap
 } from 'lucide';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
@@ -36,7 +36,8 @@ const elements = {
   list: ListFilter, done: CircleCheck, monitor: Monitor, refresh: RefreshCw,
   error: CircleAlert, duplicate: CopyPlus, history: History, readonly: ShieldBan,
   sliders: SlidersHorizontal, camera: Camera, photo: Photo, paperclip: Paperclip, plugin: Puzzle,
-  plan: ListTodo, goal: Goal, team: UsersRound, pulse: AudioLines, mic: Mic, sound: Volume2,
+  plan: ListTodo, goal: Goal, persistent: InfinityIcon, fast: Zap, team: UsersRound,
+  pulse: AudioLines, mic: Mic, sound: Volume2,
   flask: FlaskConical, checkList: ListChecks, textFile: FileText, queue: ListEnd,
   diff: FileDiff, message: MessageSquare, branch: GitBranch,
   good: ThumbsUp, bad: ThumbsDown, share: Share2, quote: Quote, expand: Maximize2, wrap: WrapText,
@@ -87,7 +88,7 @@ const decorateTask = bindTaskSwipe({
 const details = createDetails({ $, el, icon, button, openSheet, markdown });
 const tools = createTools({ textOnly: () => prefs.textOnly, $, el, button, icon, openSheet, option, toast, input, resizeInput, addImages,
   runAction: name => actions[name]() });
-const prefs = createSettings({ $, el, icon, api, openSheet, option, toast, report,
+const prefs = createSettings({ $, el, icon, api, openSheet, option, toast, report, tools,
   logout: async () => { await api('logout', {}); showLogin(); },
   onTheme: local => {
     redraw();
@@ -530,7 +531,7 @@ function watch(id) {
     const row = $('#messages').lastElementChild;
     // Keep progress buttons in place while the final answer streams. Replacing
     // a button between touchstart and touchend can swallow the tap on phones.
-    const sameSteps = message.status === 'running' && ['activity','agents','steps','changes'].every(
+    const sameSteps = message.status === 'running' && ['activity','agents','steps','changes','policy','persistence'].every(
       key => JSON.stringify(previous.details[key]) === JSON.stringify(message.details[key])
     );
     if (sameSteps) {
@@ -1160,6 +1161,27 @@ function activityLabel(message) {
   return message.activity || (message.text ? '正在回复' : '正在处理');
 }
 
+function taskStatus(row, message) {
+  const { policy, persistence } = message.details;
+  if (policy?.notice) {
+    const notice = el('div','policy-notice');
+    notice.append(icon('sliders'),el('span','',policy.notice));
+    row.append(notice);
+  }
+  if (!persistence) return;
+  const states = {
+    running:'持续推进中', waiting:'准备续做', completed:'已完成',
+    blocked:'已暂停', stopped:'已停止', failed:'执行失败',
+  };
+  const { state, round, note } = persistence;
+  const status = el('div','persistence-status');
+  status.dataset.state = state;
+  const title = el('span','','第 ' + round + ' 轮 · ' + (states[state] || '持久模式'));
+  if (note) title.append(el('small','',note));
+  status.append(icon('persistent'),title);
+  row.append(status);
+}
+
 function makeMessage(m, index) {
   const row = el('section','message ' + m.role);
   if (m.role === 'user') {
@@ -1211,6 +1233,7 @@ function makeMessage(m, index) {
   const answer = m.text ? markdown(m.text) : null;
   if (answer) row.append(answer);
   details.append(row,m);
+  taskStatus(row,m);
   if (m.status === 'running') {
     const activity = el('div','activity live-status');
     activity.append(el('i','live-pulse'),el('span','live-label',activityLabel(m)));
@@ -1219,7 +1242,7 @@ function makeMessage(m, index) {
     return row;
   }
   const controls = el('div','message-controls');
-  if (m.status === 'stopped') controls.append(el('span','','已停止'));
+  if (m.status === 'stopped' && !m.details.persistence) controls.append(el('span','','已停止'));
   if (m.text) {
     const copy = button('copy','复制回复',() => copyText(copy,m.text));
     controls.append(copy);
@@ -1249,6 +1272,17 @@ function makeMessage(m, index) {
     run.className = 'run-plan';
     run.prepend('按方案执行');
     row.append(run);
+  }
+  if (index === messages.length-1 && ['blocked','stopped','failed'].includes(m.details.persistence?.state)) {
+    const blocked = m.details.persistence.state === 'blocked';
+    const label = blocked ? '补充信息并继续' : '继续持久任务';
+    const resume = button('arrowRight',label,() => {
+      tools.selectMode('persistent');
+      if (!input.value && !blocked) tools.insert('请从上次的进展继续，完成剩余任务。');
+    });
+    resume.className = 'run-plan';
+    resume.prepend(label);
+    row.append(resume);
   }
   return row;
 }
@@ -1427,6 +1461,7 @@ async function submit(text, images, clear = true, files = tools.files, mode = to
   syncSend();
   send.replaceChildren(el('i','spinner'));
   try {
+    if (prefs.saving) await prefs.saving;
     if (!prefs.active) await prefs.load();
     if (!signedIn || navVersion !== version) return;
     if (!prefs.active) return prefs.open('providers');
@@ -1435,6 +1470,8 @@ async function submit(text, images, clear = true, files = tools.files, mode = to
     body.baseUrl = prefs.active.baseUrl;
     body.protocol = prefs.active.protocol;
     body.readOnly = prefs.readOnly;
+    body.effort = prefs.effort;
+    body.fastMode = prefs.fastMode;
     const result = await api('send',body);
     failedRequest = null;
     if (navVersion !== version) {
@@ -1461,7 +1498,7 @@ async function submit(text, images, clear = true, files = tools.files, mode = to
     refresh().catch(report);
   } catch (error) {
     if (!error.status && navVersion === version) failedRequest = {...body,images:[...images],files:[...files]};
-    if (error.status === 409) prefs.sync().catch(report);
+    if (error.status === 409 || error.status === 403) prefs.sync().catch(report);
     report(error);
   } finally {
     sending = false;

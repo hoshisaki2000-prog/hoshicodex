@@ -20,8 +20,15 @@ https.request = (options, callback) => {
     write(chunk, encoding, next) { chunks.push(Buffer.from(chunk)); next(); },
     final(next) {
       const body = JSON.parse(Buffer.concat(chunks));
-      const text = JSON.stringify({ model: body.model, input: body.input,
+      let text = JSON.stringify({ model: body.model, input: body.input,
         tools: body.tools, tool_choice: body.tool_choice, instructions: body.instructions });
+      const marker = body.instructions?.match(/\[\[HC-[a-f0-9]+:/)?.[0];
+      if (marker && !body.tools.length && body.tool_choice === 'none' &&
+          body.reasoning?.effort === 'xhigh' && body.service_tier === 'priority') {
+        const history = JSON.stringify(body.input);
+        const complete = history.includes('first part') && history.includes('offline-persistent-task') && history.includes('sample');
+        text = complete ? 'second part\n' + marker + 'done]]' : 'first part\n' + marker + 'continue]]';
+      }
       const item = { id: 'offline-message', type: 'message', role: 'assistant',
         content: [{ type: 'output_text', text }] };
       const response = Readable.from([

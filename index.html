@@ -127,6 +127,7 @@
           <div id="starters">
             <button data-mode-pick="plan"><i data-i="plan"></i><span>方案模式</span><i data-i="diagonal"></i></button>
             <button data-mode-pick="goal"><i data-i="goal"></i><span>追求目标</span><i data-i="diagonal"></i></button>
+            <button data-mode-pick="persistent"><i data-i="persistent"></i><span>持久模式</span><i data-i="diagonal"></i></button>
             <button data-mode-pick="team"><i data-i="team"></i><span>多智能体</span><i data-i="diagonal"></i></button>
           </div>
         </section>
@@ -182,7 +183,7 @@
             <input id="camera" type="file" accept="image/*" capture="environment" hidden>
             <input id="pick-file" type="file" multiple hidden>
             <button type="button" class="model" data-action="model" aria-label="提供商与模型"><span id="model-name"></span><i data-i="chevron"></i></button>
-            <button type="button" class="effort" data-action="effort" aria-label="推理强度"><i data-i="brain"></i><span id="effort"></span><i data-i="chevron"></i></button>
+            <button type="button" class="effort" data-action="effort" aria-label="推理强度" aria-haspopup="dialog"><i data-i="brain"></i><span id="effort"></span><i data-i="chevron"></i></button>
             <button type="button" class="permission" data-action="permission" aria-label="工作区权限"><i data-i="shield"></i><span id="permission-label"></span></button>
             <button type="button" class="icon" id="dictate" aria-label="语音输入" title="语音输入" hidden><i data-i="mic"></i></button>
             <button id="send" class="icon" type="submit" disabled aria-label="发送"><i data-i="up"></i></button>

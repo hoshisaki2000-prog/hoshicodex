@@ -39,6 +39,16 @@
 #app.processing .page-title .live-dot { background: var(--accent); box-shadow: 0 0 0 3px var(--tint); }
 #messages .live-status:has(.live-label:empty) { display:none; }
 #messages .message-info + .turn-work { margin-top: -6px; }
+.policy-notice,.persistence-status {
+  display: flex; align-items: flex-start; gap: 7px; color: var(--muted);
+  margin-top: 9px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere;
+}
+:is(.policy-notice,.persistence-status) svg { width: 16px; height: 16px; margin-top: 2px; }
+.persistence-status { font-variant-numeric: tabular-nums; }
+.persistence-status:is([data-state=running],[data-state=waiting]) { color: var(--accent); }
+.persistence-status[data-state=completed] svg { color: var(--success); }
+.persistence-status[data-state=failed] svg { color: var(--danger); }
+.persistence-status small { display: block; color: var(--muted); font-size: inherit; }
 #app:not(.home) #jump.fresh {
   width: auto; min-width: 46px; gap: 5px;
   padding: 0 14px; border-radius: 30px; left: 50%; transform: translateX(-50%);

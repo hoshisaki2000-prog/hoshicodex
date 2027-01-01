@@ -300,6 +300,7 @@ dialog::backdrop { background: #11131847; }
 #effort { font-size: 13px; }
 .permission:hover,.effort:hover { background: var(--hover); }
 .permission svg,.effort svg { width: 17px; height: 17px; }
+.tools .effort.fast svg:first-child { display: block; width: 15px; color: var(--accent); fill: currentColor; }
 .permission { margin-left: auto; white-space: nowrap; }
 .permission.readonly { color: var(--accent); background: var(--tint); }
 #send { margin-left: 3px; }
@@ -581,6 +582,7 @@ main header { position: relative; z-index: 1; }
 #mode-chip { padding: 4px 8px; background: var(--tint); margin: 0 0 8px 4px; }
 #mode-chip[data-mode=goal] { background: #f796281c; color: #cc7316; }
 #mode-chip[data-mode=team] { background: #9862f11c; color: #935bec; }
+#mode-chip[data-mode=persistent],.add-command[data-mode=persistent] .command-mark { background: var(--success-bg); color: var(--success); }
 #mode-chip svg,.mode-flag svg,#turn-info svg { width: 15px; height: 15px; }
 #documents { display: flex; flex-wrap: wrap; padding-inline: 5px; gap: 6px; max-height: 18dvh; overflow-y: auto; }
 #documents:not(:empty) { margin: 2px 0 10px; }

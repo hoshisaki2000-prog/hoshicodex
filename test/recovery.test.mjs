@@ -73,7 +73,7 @@ async function fixture(t, scenario, readOnly = true) {
   const execute = () => runTurn({
     provider: { model: 'offline-test-model', openRelay: async () => relay },
     home, cwd: home, threadId: 'existing-thread', prompt: scenario, images: [],
-    readOnly, effort: 'high', mode: 'goal', onEvent: event => events.push(event), signal: controller.signal,
+    readOnly, effort: 'ultra', fastMode: true, mode: 'goal', onEvent: event => events.push(event), signal: controller.signal,
   });
   return { execute, requests, events, compactionStarted };
 }
@@ -85,7 +85,10 @@ test('compacts a limited session once and resumes with the same execution policy
       await f.execute();
       assert.deepEqual(f.requests.map(req => req.path), ['/v1/responses', '/v1/responses/compact', '/v1/responses']);
       assert.deepEqual(f.requests[2].body.sandboxPolicy, f.requests[0].body.sandboxPolicy);
-      for (const field of ['model', 'cwd', 'approvalPolicy', 'effort', 'collaborationMode', 'threadId']) {
+      assert.equal(f.requests[0].body.effort, 'ultra');
+      assert.equal(f.requests[0].body.collaborationMode.settings.reasoning_effort, 'ultra');
+      assert.equal(f.requests[0].body.serviceTier, 'priority');
+      for (const field of ['model', 'cwd', 'approvalPolicy', 'effort', 'serviceTier', 'collaborationMode', 'threadId']) {
         assert.notEqual(f.requests[0].body[field], undefined);
         assert.deepEqual(f.requests[2].body[field], f.requests[0].body[field]);
       }

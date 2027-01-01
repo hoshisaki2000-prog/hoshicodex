@@ -8,6 +8,9 @@ import { pipeline } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { createDot } from './dot.mjs';
 import { json } from './http.mjs';
+import { runPersistent } from './persistent.mjs';
+
+export const efforts = ['low', 'medium', 'high', 'xhigh', 'ultra'];
 
 // Each account owns this closure, its SQLite connection, jobs, Dot and CLI home.
 export function createWorkspace({ home, providers, ApiError, authenticated, updates, origin,
@@ -49,8 +52,11 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     db.exec('ALTER TABLE chats ADD COLUMN changeSummary TEXT');
   }
   // A restart can leave the last persisted snapshot midway through a tool call.
-  for (const row of db.prepare("SELECT id, createdAt, details FROM messages WHERE status = 'running'").all()) {
+  for (const row of db.prepare("SELECT id, mode, createdAt, details FROM messages WHERE status = 'running'").all()) {
     const details = JSON.parse(row.details || '{}');
+    if (row.mode === 'persistent') {
+      details.persistence = { round: details.persistence?.round || 1, state: 'stopped', note: '服务重启，已保留进度。' };
+    }
     details.endedAt = row.createdAt + (details.elapsedMs ?? 0);
     for (const event of [...(details.activity || []), ...(details.agents || []), ...(details.steps || [])]) {
       if (event.status === 'running' || event.status === 'inProgress') event.status = 'interrupted';
@@ -90,7 +96,8 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       updated[field] = value;
     }
     if (updated.instructions.length > 4000) throw new ApiError(400, '自定义指令限 4000 字。');
-    saveValue('preferences', JSON.stringify(updated));
+    const { readOnly, instructions } = updated;
+    saveValue('preferences', JSON.stringify({ readOnly, instructions }));
     return updated;
   }
 
@@ -295,7 +302,12 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       } else if (event.type === 'status') {
         message.activity = event.text;
       } else if (event.type === 'details') {
-        message.details = event.details;
+        const { policy, persistence } = message.details;
+        message.details = { ...event.details, policy, persistence };
+      } else if (event.type === 'persistence') {
+        message.details.persistence = event.value;
+      } else if (event.type === 'notice') {
+        message.details.policy.notice = event.text;
       } else return;
       timer ??= setTimeout(() => {
         timer = undefined;
@@ -307,13 +319,21 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         }
       }, 100);
     }
+    job.onEvent = onEvent;
     try {
       const progress = '需要使用工具时，请在首次操作前通过 commentary 用一句话向用户说明正在做什么。多步骤任务每完成一个关键阶段，简短说明实际发现和下一步。只描述公开的操作和结果，避免泄露凭据、原始日志或内部推理。最终答复使用 final_answer。简单问答直接回答。';
       options.instructions = [progress, options.instructions].filter(Boolean).join('\n\n');
-      await runTask({
+      const turn = {
         cwd: workspace, home, codexHome: join(home, '.codex'), threadId, prompt, images, messages: history, ...options,
         signal: controller.signal, onEvent,
-      });
+      };
+      if (options.mode === 'persistent') {
+        await runPersistent(runTask, turn, () => {
+          if (job.queue.length) return '收到排队消息，先处理新消息。';
+          if (!options.provider.isCurrent()) return '提供商或模型已更改，请确认后继续。';
+          if (preferences().readOnly && !options.readOnly) return '已切换为只读，请确认后继续。';
+        });
+      } else await runTask(turn);
       if (!controller.signal.aborted && !message.text.trim()) throw new Error('模型未返回正文，请检查接口和模型。');
       message.status = controller.signal.aborted ? 'stopped' : 'done';
     } catch (error) {
@@ -327,13 +347,17 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       }
     } finally {
       clearTimeout(timer);
+      if (message.details.persistence && message.status !== 'done') {
+        const state = message.status === 'stopped' ? 'stopped' : 'failed';
+        message.details.persistence = { round: message.details.persistence.round, state };
+      }
       finishTurn(id, job);
     }
   }
 
   function send(body) {
     const options = preferences();
-    const { requestId, chatId, prompt = '', images = [], files = [], effort = options.effort,
+    const { requestId, chatId, prompt = '', images = [], files = [], effort = options.effort, fastMode = options.fastMode,
       mode = 'default', followUp } = body;
     if (typeof requestId !== 'string' || !uuid.test(requestId)) throw new ApiError(400, '请求编号无效。');
     const duplicate = db.prepare('SELECT chatId FROM messages WHERE requestId = ?').get(requestId);
@@ -343,8 +367,9 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     }
     if (chatId != null && typeof chatId !== 'string') throw new ApiError(400, '对话编号无效。');
     if (typeof prompt !== 'string' || prompt.length > 100_000) throw new ApiError(400, '消息格式有误或过长。');
-    if (!['low', 'medium', 'high'].includes(effort)) throw new ApiError(400, '推理强度无效。');
-    if (!['default', 'plan', 'goal', 'team'].includes(mode)) throw new ApiError(400, '任务模式无效。');
+    if (!efforts.includes(effort)) throw new ApiError(400, '推理强度无效。');
+    if (typeof fastMode !== 'boolean') throw new ApiError(400, '快速模式设置无效。');
+    if (!['default', 'plan', 'goal', 'team', 'persistent'].includes(mode)) throw new ApiError(400, '任务模式无效。');
     if (followUp !== undefined && !['queue', 'interrupt'].includes(followUp)) {
       throw new ApiError(400, '后续消息处理方式无效。');
     }
@@ -354,15 +379,14 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       if (job.controller.signal.aborted) throw new ApiError(409, '当前任务正在停止，请稍后重试。');
       if (job.queue.length >= maxQueue) throw new ApiError(429, '已有五条排队消息，请稍后再试。');
     } else if (jobs.size >= 2) throw new ApiError(429, '已有两个任务运行，请稍后再试。');
-    options.effort = effort;
-    options.provider = providers.current();
+    const provider = providers.current();
     if (['apiKey', 'provider', 'openRelay', 'codexHome', 'home'].some(field => Object.hasOwn(body, field))) {
       throw new ApiError(403, 'API 和模型由管理员统一配置。');
     }
-    if (Object.entries({ providerId: options.provider.id, model: options.provider.model,
-      baseUrl: options.provider.baseUrl, protocol: options.provider.protocol, effort: modelPolicy().effort })
+    if (Object.entries({ providerId: provider.id, model: provider.model,
+      baseUrl: provider.baseUrl, protocol: provider.protocol, effort: options.effort, fastMode: options.fastMode })
       .some(([field, value]) => body[field] !== undefined && body[field] !== value)) {
-      throw new ApiError(isAdmin ? 409 : 403, '管理员配置的模型或推理强度已更新，请刷新后重试。');
+      throw new ApiError(isAdmin ? 409 : 403, '模型、推理强度或快速模式已更新，请刷新后重试。');
     }
     if (body.readOnly !== undefined && body.readOnly !== options.readOnly) {
       throw new ApiError(409, '工作区权限已更改，请确认后重新发送。');
@@ -376,7 +400,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     const turn = { requestId, prompt, images: decodeImages(images), files: textFiles(files), options };
     if (!prompt.trim() && !turn.images.length && !turn.files.length) throw new ApiError(400, '请输入消息或添加附件。');
     if (job) {
-      // Keep provider credentials and the submitted permissions in memory only.
+      // Resolve managed settings when the queued message actually starts.
       if (followUp === 'interrupt') {
         job.queue.unshift(turn);
         job.interrupted = true;
@@ -388,8 +412,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   }
 
   function startTurn(chat, { requestId, prompt, files, images, options }, queue) {
-    options.provider = providers.current();
-    options.effort = modelPolicy().effort;
+    const policy = modelPolicy();
+    Object.assign(options, policy);
+    options.readOnly ||= preferences().readOnly;
+    options.provider = providers.current({ ...policy, onPolicyNotice: text => job.onEvent({ type: 'notice', text }) });
     const id = chat?.id || randomUUID();
     // Read only this account's current chat, before inserting the new prompt.
     // Always retire the CLI thread after a text turn so returning to a capable
@@ -407,9 +433,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     const createdAt = Date.now();
     const message = {
       id: randomUUID(), role: 'assistant', text: '', images: [], files: [], status: 'running',
-      mode: options.mode, details: {},
+      mode: options.mode, details: { policy },
       activity: textOnly ? '纯对话模式：正在连接模型' : '正在连接 Codex', createdAt, model: options.provider.model, provider: options.provider.name,
     };
+    if (options.mode === 'persistent') message.details.persistence = { round: 1, state: 'running' };
     const paths = [];
     db.exec('BEGIN IMMEDIATE');
     try {

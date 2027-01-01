@@ -1,7 +1,8 @@
 import { createUpdates } from './update-ui.js';
+import { modes } from './compose-tools.js';
 
 const names = {connection:'工作区连接', providers:'API 提供商', editor:'编写器与任务', behavior:'对话与权限', appearance:'外观与操作', security:'账户与安全', users:'成员管理', updates:'检查更新'};
-const effortNames = {low:'低', medium:'中', high:'高'};
+const effortNames = {low:'低', medium:'中', high:'高', xhigh:'极高', ultra:'Ultra'};
 const themeNames = {light:'浅色',dark:'深色',system:'跟随系统'};
 const protocols = {responses:'Responses',chat:'Chat Completions'};
 const defaults = {
@@ -13,7 +14,7 @@ const formatModel = value => value.replace(/^gpt-(\d+(?:\.\d+)?)$/i, 'GPT-$1');
 const compact = matchMedia('(max-width:760px)');
 const osDark = matchMedia('(prefers-color-scheme: dark)');
 
-export function createSettings({ $, el, icon, api, openSheet, option, toast, report, logout, onTheme }) {
+export function createSettings({ $, el, icon, api, openSheet, option, toast, report, tools, logout, onTheme }) {
   const panel = $('#settings');
   const content = $('#prefs-content');
   const notice = $('#prefs-status');
@@ -28,7 +29,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   const admin = () => account?.role === 'admin';
   const localKey = () => account ? 'codex-ui:' + account.id : 'codex-ui';
   let providers = [];
-  let server = {effort:'medium',readOnly:false,instructions:''};
+  let server = {effort:'medium',fastMode:false,readOnly:false,instructions:''};
   let local = {...defaults};
   let page;
   let editing = false;
@@ -37,7 +38,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   let version = 0;
   let feedback;
   let pending = 0;
-  let saving = false;
+  let saving;
   try {
     local = {...defaults,...JSON.parse(localStorage.getItem('codex-ui') || '{}')};
   } catch { /* Reset invalid browser preferences. */ }
@@ -105,9 +106,19 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     $('.model').title = active ? active.name + ' · ' + active.model : '添加 API 提供商';
     $('#active-name').textContent = active?.name || '未配置提供商';
     $('#effort').textContent = effortNames[server.effort];
-    $('.effort').title = '推理强度 · ' + effortNames[server.effort];
+    const effort = $('.effort');
+    effort.title = '推理强度 · ' + effortNames[server.effort] + (server.fastMode ? ' · 快速模式' : '');
+    effort.setAttribute('aria-label',effort.title);
+    effort.classList.toggle('fast',!!server.fastMode);
+    effort.firstElementChild.replaceWith(icon(server.fastMode ? 'fast' : 'brain'));
+    // The sheet may have been reopened while a preference was being saved.
+    for (const choice of document.querySelectorAll('[data-effort]')) {
+      choice.setAttribute('aria-pressed',String(choice.dataset.effort === server.effort));
+    }
+    for (const toggle of document.querySelectorAll('.fast-mode .switch')) {
+      toggle.setAttribute('aria-checked',String(!!server.fastMode));
+    }
     $('.model').disabled = !admin();
-    $('.effort').disabled = !admin();
     $('.permission').title = textOnly ? server.runtime.message : executionLabel();
     $('#permission-label').textContent = overviewValues.behavior.textContent;
     $('.permission svg').replaceWith(icon(server.readOnly ? 'readonly' : 'shield'));
@@ -143,7 +154,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     content.replaceChildren();
     providers = [];
     active = null;
-    server = {effort:'medium',readOnly:false,instructions:''};
+    server = {effort:'medium',fastMode:false,readOnly:false,instructions:''};
     updateToolbar();
   }
   function notify(text, error = false) {
@@ -193,7 +204,8 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   }
   function row(title, sub, control) {
     const box=el('div','setting-row');
-    box.append(label(title,sub),control);
+    box.append(label(title,sub));
+    if (control) box.append(control);
     return box;
   }
   function group(title,...children) {
@@ -221,15 +233,19 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     }
     return control;
   }
-  function toggle(title, sub, key) {
-    const b=btn('',null,() => {
-      saveLocal({[key]:!local[key]});
-      b.setAttribute('aria-checked',String(local[key]));
+  function switchRow(title, sub, checked, onchange) {
+    const b=btn('',null,async () => {
+      const next = b.getAttribute('aria-checked') !== 'true';
+      await onchange(next);
+      b.setAttribute('aria-checked',String(next));
     },'switch');
     b.setAttribute('aria-label',title);
     b.setAttribute('role','switch');
-    b.setAttribute('aria-checked',String(local[key]));
+    b.setAttribute('aria-checked',String(checked));
     return row(title,sub,b);
+  }
+  function toggle(title, sub, key) {
+    return switchRow(title,sub,local[key],value => saveLocal({[key]:value}));
   }
   function select(options,value,title) {
     const field=el('select','dropdown');
@@ -239,18 +255,28 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     return field;
   }
   async function mutate(path, body, method) {
-    if (saving) throw new Error('正在保存设置，请稍候。');
-    const current = ++version;
-    saving = true;
-    try {
+    const previous = saving;
+    if (previous && path !== 'preferences') throw new Error('正在保存设置，请稍候。');
+    const owner = account;
+    async function apply() {
+      // Changing the level and immediately tapping Fast must preserve both edits.
+      if (previous) await previous;
+      if (account !== owner) return;
+      const current = ++version;
       const data = await api(path,body,method);
       if (current !== version) return;
       if (path === 'preferences') {
         server = data;
         updateToolbar();
+        if ($('#sheet .effort-menu')) $('#sheet .error')?.remove();
       } else setProviders(data);
+    }
+    const request = apply();
+    saving = request;
+    try {
+      await request;
     } finally {
-      saving = false;
+      if (saving === request) saving = null;
     }
   }
   const savePreferences = patch => mutate('preferences',patch,'PATCH');
@@ -683,12 +709,46 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
       toggle('自动跟随回复','向上滚动时暂停跟随','autoScroll')
     );
   }
+  function effortPicker() {
+    const control = segment(effortNames,server.effort,effort => savePreferences({effort}));
+    control.classList.add('effort-levels');
+    control.setAttribute('role','group');
+    control.setAttribute('aria-label','推理强度');
+    const levels = Object.keys(effortNames);
+    for (const [index,level] of levels.entries()) {
+      const button = control.children[index];
+      button.dataset.effort = level;
+      button.disabled = !admin();
+      const meter = el('i','effort-meter');
+      meter.setAttribute('aria-hidden','true');
+      for (let i = 0; i < levels.length; i++) {
+        const bar = el('i',i > index ? 'dimmed' : '');
+        bar.style.height = (4 + 2 * i) + 'px';
+        meter.append(bar);
+      }
+      button.prepend(meter);
+    }
+    return control;
+  }
+  function fastModeRow() {
+    const box = switchRow('快速模式','向支持的模型请求优先处理，可能额外计费',!!server.fastMode,
+      fastMode => savePreferences({fastMode}));
+    box.classList.add('fast-mode');
+    box.querySelector('.switch').disabled = !admin();
+    return box;
+  }
+  function policyScope() {
+    const ultra = server.runtime?.mode === 'text-only' ? '纯对话下，Ultra 使用极高推理强度。' :
+      'Ultra 采用极高推理强度，支持时可委派子任务。';
+    return ultra + (admin() ? '推理强度和快速模式对所有成员生效。' : '推理强度和快速模式由管理员统一配置。');
+  }
   function behavior() {
     if (server.runtime && server.runtime.mode !== 'standard') {
       group('服务器状态',row('纯对话兼容模式',server.runtime.message));
     }
     group('任务默认值',
-      row('推理强度',admin() ? '对所有成员生效' : '由管理员统一配置',admin() ? segment(effortNames,server.effort,effort => savePreferences({effort})) : el('span','',effortNames[server.effort])),
+      row('推理强度',policyScope(),effortPicker()),
+      fastModeRow(),
       server.runtime?.mode === 'text-only' ? row('执行权限','仅进行文字对话，不运行命令或工具') :
       row('执行权限',server.execution?.description || '仅限面板工作目录',
         segment({write:server.execution?.label || '可编辑',read:'只读'},server.readOnly ? 'read' : 'write',value => savePreferences({readOnly:value==='read'})))
@@ -806,14 +866,20 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     option('cable','管理 API 提供商',() => open('providers'));
   }
   function effortMenu() {
-    if (!admin()) return toast('推理强度由管理员统一配置');
     openSheet('推理强度');
-    for (const [key,title] of Object.entries(effortNames)) {
-      option('brain',title,async () => {
-        await savePreferences({effort:key});
-        $('#dialog').close();
-      },server.effort === key ? icon('check') : '');
-    }
+    const box = el('div','effort-menu');
+    const fast = fastModeRow();
+    fast.prepend(icon('fast'));
+    const {title,hint} = modes.persistent;
+    const current = modes[tools.mode];
+    const scope = current && tools.mode !== 'persistent' ? '本次任务将退出' + current.title + '。' : '仅本次任务。';
+    const persistent = switchRow(title,scope + hint,tools.mode === 'persistent',enabled => {
+      $('#dialog').close();
+      tools.selectMode(enabled ? 'persistent' : 'default');
+    });
+    persistent.prepend(icon('persistent'));
+    box.append(effortPicker(),el('p','',policyScope()),fast,persistent);
+    $('#sheet').append(box);
   }
   function permissionMenu() {
     openSheet('执行权限');
@@ -864,5 +930,8 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     get textOnly() { return server.runtime?.mode === 'text-only'; },
     get workspace() { return server.workspace; },
     get readOnly() { return server.readOnly; },
+    get effort() { return server.effort; },
+    get fastMode() { return !!server.fastMode; },
+    get saving() { return saving; },
     get local() { return local; }, get active() { return active; }};
 }

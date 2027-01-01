@@ -46,6 +46,40 @@ const maxActivities = 300;
 const maxFiles = 60;
 const maxDiff = 32_000;
 const perFile = 12_000;
+const maxAgents = 12;
+
+// Each CLI turn publishes a cumulative snapshot. Merge it with the frozen
+// previous rounds, never with an earlier partial snapshot of this same turn.
+export function mergeRounds(previous, current) {
+  const result = { ...previous, ...current };
+  if (previous.activity && current.activity) {
+    const offset = previous.activity.at(-1)?.seq || 0;
+    const events = current.activity.map(event => ({ ...event, seq: offset + event.seq }));
+    result.activity = previous.activity.concat(events).slice(-maxActivities);
+  }
+  if (previous.agents && current.agents) {
+    const agents = new Map([...previous.agents, ...current.agents].map(agent => [agent.id, agent]));
+    result.agents = [...agents.values()].slice(-maxAgents);
+  }
+  if (previous.changes && current.changes) {
+    const files = new Map(previous.changes.map(file => [file.path, file]));
+    for (const file of current.changes) {
+      const old = files.get(file.path);
+      files.delete(file.path);
+      files.set(file.path, old ? {
+        ...file, added: old.added + file.added, removed: old.removed + file.removed,
+        diff: preview([old.diff, file.diff].filter(Boolean).join('\n'), perFile),
+      } : file);
+    }
+    let budget = maxDiff;
+    result.changes = [...files.values()].slice(-maxFiles).map(file => {
+      const diff = preview(file.diff, budget);
+      budget = Math.max(0, budget - diff.length);
+      return { ...file, diff };
+    });
+  }
+  return result;
+}
 
 function preview(value, limit) {
   if (typeof value !== 'string' || !value) return '';
@@ -259,7 +293,7 @@ export function createTurnDetails(cwd, onEvent) {
   function updateAgent(id, { name, status, task, result }) {
     if (!id || typeof id !== 'string' || id.length > 128) return;
     const previous = agents.get(id);
-    if (!previous && agents.size >= 12) return;
+    if (!previous && agents.size >= maxAgents) return;
     const next = {
       id, name: preview(name, 70) || previous?.name || '子智能体 ' + (agents.size + 1),
       status: status || previous?.status || 'running',

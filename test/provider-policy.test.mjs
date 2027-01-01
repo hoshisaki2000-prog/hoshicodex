@@ -1,0 +1,157 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import https from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Readable, Writable } from 'node:stream';
+import { createProviders } from '../providers.mjs';
+import { ApiError } from '../http.mjs';
+
+// Keep the panel's authenticated relay and the chat conversion real. Intercept
+// the provider request so that the test cannot send messages to the network.
+async function fixture(t, protocol, reject = () => null) {
+  const requests = [];
+  t.mock.method(https, 'request', (options, callback) => {
+    const req = new Writable({
+      write(bytes, encoding, next) {
+        const body = JSON.parse(bytes);
+        requests.push(body);
+        const failure = reject(body);
+        const result = protocol === 'chat'
+          ? JSON.stringify({choices:[{ message:{ content:'ok' }, finish_reason:'stop' }]})
+          : 'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n';
+        const response = Readable.from([Buffer.from(failure ? JSON.stringify(failure) : result)]);
+        response.statusCode = failure?.status || 200;
+        response.headers = { 'content-type':'text/event-stream' };
+        callback(response);
+        next();
+      },
+    });
+    req.setTimeout = () => req;
+    return req;
+  });
+  syncBuiltinESMExports();
+  const dir = mkdtempSync(join(tmpdir(), 'hoshi-policy-'));
+  const db = new DatabaseSync(':memory:');
+  const previous = process.env.PANEL_MASTER_FILE;
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (previous === undefined) delete process.env.PANEL_MASTER_FILE;
+    else process.env.PANEL_MASTER_FILE = previous;
+    db.close();
+    rmSync(dir, {recursive:true, force:true});
+  });
+  process.env.PANEL_MASTER_FILE = join(dir, 'master');
+  writeFileSync(process.env.PANEL_MASTER_FILE, randomBytes(32));
+  const providers = createProviders(db, ApiError);
+  await providers.handle('POST', '/api/providers', {
+    protocol, model:'test-model', name:'offline', apiKey:'offline-test-key', baseUrl:'https://1.1.1.1/v1',
+  });
+  async function send(provider, { textOnly = false, compact = false } = {}) {
+    const relay = await (textOnly ? provider.openTextRelay : provider.openRelay)(t.signal, 'test');
+    try {
+      const res = await fetch(relay.url + (compact ? '/responses/compact' : '/responses'), {
+        method:'POST', headers:{authorization:'Bearer ' + relay.token},
+        body: JSON.stringify({input:'hello', service_tier:'priority', reasoning:{effort:'low',summary:'auto'}}),
+      });
+      const content = await res.text();
+      assert.doesNotMatch(content, /private-upstream/);
+      return { status:res.status, error:relay.error };
+    } finally { relay.close(); }
+  }
+  return { providers, requests, send };
+}
+
+for (const protocol of ['responses','chat']) {
+  const effortOf = body => protocol === 'chat' ? body.reasoning_effort : body.reasoning?.effort;
+  test(protocol + ' applies administrator settings to CLI and text turns, without affecting Dot', async t => {
+    const { providers, requests, send } = await fixture(t, protocol);
+    for (const textOnly of [false, true]) {
+      const fast = providers.current({ effort:'ultra', fastMode:true });
+      assert.equal((await send(fast,{textOnly})).status, 200);
+      assert.equal(requests.at(-1).service_tier, 'priority');
+      assert.equal(effortOf(requests.at(-1)), 'xhigh');
+      const regular = providers.current({ effort:'xhigh', fastMode:false });
+      assert.equal((await send(regular,{textOnly})).status, 200);
+      assert.equal(requests.at(-1).service_tier, undefined);
+      assert.equal(effortOf(requests.at(-1)), 'xhigh');
+      if (protocol === 'responses') assert.equal(requests.at(-1).reasoning.summary, 'auto');
+    }
+    await send(providers.current(),{textOnly:true});
+    assert.equal(requests.at(-1).service_tier, undefined);
+    assert.equal(effortOf(requests.at(-1)), 'low');
+    assert.equal(requests.length, 5);
+  });
+
+  test(protocol + ' negotiates rejected settings per task and keeps safe notices', async t => {
+    const param = protocol === 'chat' ? 'reasoning_effort' : 'reasoning.effort';
+    const { providers, requests, send } = await fixture(t, protocol, body => {
+      if (body.service_tier) return {status:422, error:{message:'Unsupported parameter: service_tier'}};
+      if (effortOf(body) !== 'high') return {status:400, error:{param,code:'unsupported_value',message:'private-upstream'}};
+    });
+    const notices = [];
+    const policy = { effort:'ultra', fastMode:true, onPolicyNotice:note => notices.push(note) };
+    const task = providers.current(policy);
+    assert.equal((await send(task)).status, 200);
+    assert.equal((await send(task)).status, 200);
+    assert.deepEqual(requests.map(effortOf), ['xhigh','xhigh','high','high']);
+    assert.deepEqual(requests.map(body => Boolean(body.service_tier)), [true,false,false,false]);
+    assert.match(notices.at(-1), /快速模式.*高/);
+    assert.doesNotMatch(notices.join(''), /private-upstream/);
+    await send(providers.current(policy));
+    assert.equal(effortOf(requests[4]), 'xhigh');
+    assert.equal(requests[4].service_tier, 'priority');
+  });
+}
+
+test('continuation detects model changes, credential rotation, switching and deletion', async t => {
+  const { providers } = await fixture(t, 'responses');
+  const first = providers.current({ effort:'ultra' });
+  const { id } = first;
+  assert.equal(first.isCurrent(), true);
+  await providers.handle('POST', '/api/providers/activate', {id, model:'second-model'});
+  assert.equal(first.isCurrent(), false);
+  const second = providers.current();
+  await providers.handle('POST', '/api/providers', {id, apiKey:'new-offline-key'});
+  assert.equal(second.isCurrent(), false);
+  const rotated = providers.current();
+  await providers.handle('POST', '/api/providers', {
+    protocol:'chat', model:'test-model', name:'other', apiKey:'other-offline-key', baseUrl:'https://1.1.1.1/v1',
+  });
+  assert.equal(rotated.isCurrent(), false);
+  const other = providers.current();
+  assert.equal(other.isCurrent(), true);
+  await providers.handle('DELETE', '/api/providers/' + other.id);
+  assert.equal(other.isCurrent(), false);
+});
+
+test('unsupported Chat parameter drops reasoning_effort in a single retry', async t => {
+  const { providers, requests, send } = await fixture(t, 'chat', body => {
+    if (body.reasoning_effort) return {status:400, error:{code:'unsupported_parameter',param:'reasoning_effort'}};
+  });
+  const { status } = await send(providers.current({effort:'xhigh'}));
+  assert.equal(status, 200);
+  assert.deepEqual(requests.map(body => body.reasoning_effort), ['xhigh',undefined]);
+});
+
+test('does not retry unrelated errors, session limits or compaction', async t => {
+  let failure;
+  const { providers, requests, send } = await fixture(t, 'responses', () => failure);
+  for (const [status, code, param] of [[400,'invalid_request_error','model'],
+    [422,'session_turn_limit_exceeded','reasoning.effort'], [429,'rate_limit','service_tier']]) {
+    failure = {status, error:{code,param,message:'private-upstream'}};
+    const reply = await send(providers.current({effort:'ultra',fastMode:true}));
+    assert.equal(reply.status, 400);
+    assert.equal(Boolean(reply.error.sessionTurnLimitExceeded), code === 'session_turn_limit_exceeded');
+  }
+  failure = {status:400, error:{param:'reasoning.effort'}};
+  await send(providers.current({effort:'ultra'}), {compact:true});
+  assert.equal(requests.length, 4);
+  assert.equal(requests.at(-1).service_tier, undefined);
+  assert.equal(requests.at(-1).reasoning.effort, 'low');
+});
