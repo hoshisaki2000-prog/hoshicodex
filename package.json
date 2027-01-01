@@ -1,7 +1,7 @@
 {
   "name": "hoshicodex",
-  "version": "0.3.0",
-  "hoshicodexUpdate": 1,
+  "version": "0.4.0",
+  "hoshicodexUpdate": 2,
   "private": true,
   "type": "module",
   "engines": {
@@ -9,7 +9,8 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "start": "node server.mjs"
+    "start": "node server.mjs",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "@fontsource-variable/inter": "6.0.2",

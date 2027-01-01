@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { mkdirSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { createTurnDetails, isToolItem } from './turn-details.mjs';
 import { version } from './updates.mjs';
@@ -111,13 +112,14 @@ function answerStream(onEvent, details) {
   return { append, itemText, beforeTool };
 }
 
-function childEnv() {
+function childEnv(home, codexHome) {
   // Keep the panel's own configuration and credentials out of tool processes.
   const env = {};
-  for (const key of ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'CODEX_HOME']) {
+  for (const key of ['PATH', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL']) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
-  return env;
+  return { ...env, HOME: home, CODEX_HOME: codexHome || join(home, '.codex'),
+    PANEL_DATA_HOME: process.env.HOME };
 }
 
 export async function runTurn({provider, ...turn}) {
@@ -136,7 +138,7 @@ export async function runTurn({provider, ...turn}) {
 
 async function executeTurn({
   cwd, threadId, prompt = '', images = [], model, effort, onEvent, signal, relay,
-  readOnly = false, ephemeral = false, codexHome, mode,
+  readOnly = false, ephemeral = false, codexHome, mode, home = process.env.HOME,
 }) {
   const planning = mode === 'plan';
   // Resumed conversations can still contain the prior plan-mode prompt.
@@ -156,6 +158,7 @@ async function executeTurn({
   const input = images.map(path => ({ type: 'localImage', path }));
   if (prompt) input.unshift({ type: 'text', text: prompt, text_elements: [] });
   if (!input.length) throw new Error('请输入消息或添加图片。');
+  mkdirSync(join(home, 'state', 'images'), { recursive: true, mode: 0o700 });
 
   // The provider configuration only names a per-turn loopback endpoint. No upstream
   // credentials enter the CLI's command line, environment, session, or tool calls.
@@ -168,7 +171,7 @@ async function executeTurn({
   const child = spawn(process.env.CODEX_BIN || 'codex', args, {
     cwd,
     env: {
-      ...childEnv(), ...(codexHome ? { CODEX_HOME: codexHome } : {}), CODEX_PANEL_SESSION: relay.token,
+      ...childEnv(home, codexHome), CODEX_PANEL_SESSION: relay.token,
       NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
     },
     stdio: ['pipe', 'pipe', 'ignore'],

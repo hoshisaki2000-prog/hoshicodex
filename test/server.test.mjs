@@ -1,0 +1,275 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { createCipheriv, randomBytes, randomUUID, scryptSync } from 'node:crypto';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
+
+const root = resolve(import.meta.dirname, '..');
+const password = 'test-password-only-123';
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function unusedPort() {
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = server.address().port;
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+async function fixture(t, { legacy = false } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'hoshicodex-test-'));
+  const conf = join(home, 'credentials');
+  mkdirSync(conf);
+  const init = spawnSync(process.execPath, ['deploy/init.mjs', conf], { cwd: root });
+  assert.equal(init.status, 0, 'credentials initialized');
+  if (legacy) {
+    const salt = randomBytes(24);
+    writeFileSync(join(conf, 'password-hash'), salt.toString('hex') + ':' + scryptSync(password, salt, 32).toString('hex'));
+    mkdirSync(join(home, 'state'));
+    const previous = new DatabaseSync(join(home, 'state', 'panel.sqlite'));
+    previous.exec(`CREATE TABLE sessions(digest TEXT PRIMARY KEY,expires INTEGER NOT NULL);
+      INSERT INTO sessions VALUES ('old-session',9999999999999);
+      CREATE TABLE preferences(name TEXT PRIMARY KEY,value TEXT NOT NULL);
+      INSERT INTO preferences VALUES ('dot.preferences','{"memory":"legacy-private-memory"}');`);
+    previous.close();
+  }
+  const bin = join(home, 'fake-codex');
+  cpSync(join(root, 'test/fixtures/codex.mjs'), bin);
+  chmodSync(bin, 0o700);
+  let processChild;
+  let port;
+  const start = async () => {
+    port = await unusedPort();
+    processChild = spawn(process.execPath, ['server.mjs'], { cwd: root, env: {
+      ...process.env, NODE_ENV: 'test', HOME: home, CREDENTIALS_DIRECTORY: conf,
+      PANEL_ORIGIN: 'https://127.0.0.1:' + port, PANEL_PORT: String(port), CODEX_BIN: bin,
+      PANEL_RUNNER_MODULE: '', PANEL_MASTER_FILE: '', PANEL_HASH_FILE: '', PANEL_SETUP_TOKEN_FILE: '',
+    }, stdio: ['ignore', 'ignore', 'pipe'] });
+    // Consume stderr without printing application logs or test credentials.
+    processChild.stderr.resume();
+    for (let i = 0; i < 150; i++) {
+      if (processChild.exitCode !== null) throw new Error('Test server exited at startup.');
+      try { if ((await fetch('http://127.0.0.1:' + port + '/api/me')).ok) return; } catch {}
+      await pause(20);
+    }
+    throw new Error('Test server did not start.');
+  };
+  const stop = async () => {
+    if (!processChild || processChild.exitCode !== null) return;
+    const closed = once(processChild, 'exit');
+    processChild.kill('SIGTERM');
+    await closed;
+  };
+  t.after(async () => { await stop(); rmSync(home, { recursive: true, force: true }); });
+  await start();
+  function client(ip = randomUUID()) {
+    let cookie = '';
+    return {
+      async request(path, body, method = body === undefined ? 'GET' : 'POST', extra = {}) {
+        const response = await fetch('http://127.0.0.1:' + port + '/api/' + path, {
+          method, headers: { origin: 'https://127.0.0.1:' + port, 'content-type': 'application/json',
+            'x-real-ip': ip, cookie, ...extra },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        });
+        const value = await response.json();
+        if (response.headers.has('set-cookie')) cookie = response.headers.get('set-cookie').split(';')[0];
+        return { status: response.status, data: value };
+      },
+    };
+  }
+  function provision() {
+    const config = new DatabaseSync(join(home, 'state', 'panel.sqlite'));
+    const id = randomUUID(), baseUrl = 'https://1.1.1.1/v1', key = 'offline-test-api-key';
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', readFileSync(join(conf, 'provider-master')), iv);
+    cipher.setAAD(Buffer.from(id + '\0' + baseUrl));
+    const encrypted = Buffer.concat([cipher.update(key), cipher.final()]);
+    config.prepare('UPDATE providers SET active=0').run();
+    config.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?)').run(id, 'Shared model', baseUrl, 'responses',
+      'managed-model', Buffer.concat([iv, cipher.getAuthTag(), encrypted]), 'test-key-hint', 1);
+    config.close();
+    return id;
+  }
+  return { home, conf, client, provision, restart: async () => { await stop(); await start(); } };
+}
+
+async function done(client, id) {
+  for (let i = 0; i < 150; i++) {
+    const result = await client.request('chats/' + id);
+    const answer = result.data.messages?.at(-1);
+    if (answer?.status !== 'running') {
+      assert.equal(answer?.status, 'done');
+      return result.data;
+    }
+    await pause(20);
+  }
+  throw new Error('Offline turn did not finish.');
+}
+
+test('fresh server setup, shared model policy and member isolation', async t => {
+  const site = await fixture(t);
+  const admin = site.client(), alice = site.client(), bob = site.client();
+  let aliceId, bobId, chatId, imageUrl;
+  await t.test('requires installer token and administrator before registration', async () => {
+    const initial = await admin.request('me');
+    assert.equal(initial.data.setupRequired, true);
+    assert.equal(initial.data.registrationOpen, false);
+    assert.equal((await alice.request('register', { username: 'alice', password })).status, 403);
+    assert.equal((await admin.request('setup', { username: 'owner', password, setupToken: 'wrong' })).status, 403);
+    const setup = await admin.request('setup', { username: 'owner', password,
+      setupToken: readFileSync(join(site.conf, 'setup-token'), 'utf8') });
+    assert.equal(setup.status, 201);
+    assert.equal(setup.data.user.role, 'admin');
+    assert.equal(setup.data.registrationOpen, false);
+    assert.equal((await bob.request('setup', { username: 'hijack', password })).status, 409);
+    assert.equal((await alice.request('register', { username: 'alice', password })).status, 403);
+  });
+  await t.test('members register after configuration and cannot self-assign privileges', async () => {
+    site.provision();
+    const a = await alice.request('register', { username: 'alice', password, role: 'admin', home: '' });
+    const b = await bob.request('register', { username: 'bob', password });
+    assert.equal(a.status, 201); assert.equal(b.status, 201);
+    assert.equal(a.data.user.role, 'member');
+    aliceId = a.data.user.id; bobId = b.data.user.id;
+    assert.equal((await site.client().request('register', { username: 'ALICE', password })).status, 409);
+    const aSpace = await alice.request('preferences'), bSpace = await bob.request('preferences');
+    assert.notEqual(aSpace.data.workspace, bSpace.data.workspace);
+    assert.equal(aSpace.data.modelManaged, true);
+    assert.equal(aSpace.data.workspace, join(site.home, 'users', aliceId, 'workspace'));
+    const models = await alice.request('providers');
+    assert.equal(models.data.providers.length, 1);
+    assert.equal(models.data.providers[0].model, 'managed-model');
+    assert.equal(JSON.stringify(models.data).includes('keyHint'), false);
+    assert.equal(JSON.stringify(models.data).includes('baseUrl'), false);
+    assert.equal(JSON.stringify(models.data).includes('ciphertext'), false);
+  });
+  await t.test('member cannot modify providers, model policy, accounts or updates via HTTP', async () => {
+    for (const [path, body, method] of [
+      ['providers', {}, 'POST'], ['providers/activate', {}, 'POST'], ['providers/models', {}, 'POST'],
+      ['providers/test', {}, 'POST'], ['providers/fake', {}, 'DELETE'],
+      ['preferences', { effort: 'high' }, 'PATCH'], ['admin/users', undefined, 'GET'],
+      ['admin/settings', { registrationOpen: false }, 'PATCH'], ['updates', undefined, 'GET'],
+      ['updates/check', undefined, 'GET'], ['updates/install', { version: '9.0.0' }, 'POST'],
+    ]) assert.equal((await alice.request(path, body, method)).status, 403, path);
+    assert.equal((await admin.request('preferences', { effort: 'high' }, 'PATCH')).status, 200);
+    assert.equal((await bob.request('preferences')).data.effort, 'high');
+    for (const override of [{ model: 'other' }, { apiKey: 'injected' }, { effort: 'low' }, { baseUrl: 'https://elsewhere.test/v1' }]) {
+      assert.equal((await alice.request('send', { requestId: randomUUID(), prompt: 'hi', ...override })).status, 403);
+    }
+  });
+  await t.test('chat history, IDs, search, images, workspace files and CLI context are private', async () => {
+    const sent = await alice.request('send', { requestId: randomUUID(), prompt: 'alice-private-message',
+      images: ['data:image/png;base64,iVBORw0KGgo='] });
+    assert.equal(sent.status, 200); chatId = sent.data.id;
+    const transcript = await done(alice, chatId);
+    imageUrl = transcript.messages[0].images[0];
+    assert.equal(transcript.messages.at(-1).model, 'managed-model');
+    assert.equal((await bob.request('chats')).data.chats.length, 0);
+    assert.equal((await admin.request('chats')).data.chats.length, 0);
+    for (const suffix of ['', '/stream', '/progress']) assert.equal((await bob.request('chats/' + chatId + suffix)).status, 404);
+    for (const [suffix, method] of [['', 'PATCH'], ['', 'DELETE'], ['/stop', 'POST']]) {
+      assert.equal((await bob.request('chats/' + chatId + suffix, {}, method)).status, 404);
+    }
+    assert.equal((await bob.request('chats/search?q=alice-private')).data.results.length, 0);
+    assert.equal((await alice.request('chats/search?q=alice-private')).data.results.length, 1);
+    assert.equal((await bob.request(imageUrl.slice('/api/'.length))).status, 404);
+    writeFileSync(join(site.home, 'users', aliceId, 'workspace', 'private.txt'), 'private-file');
+    assert.equal((await alice.request('files')).data.files.length, 1);
+    assert.equal((await bob.request('files')).data.files.length, 0);
+    assert.equal((await bob.request('file?path=../' + aliceId + '/workspace/private.txt')).status, 400);
+    const record = JSON.parse(readFileSync(join(site.home, 'users', aliceId, '.codex', 'last-turn.json')));
+    assert.equal(record.home, join(site.home, 'users', aliceId));
+    assert.equal(record.codexHome, join(site.home, 'users', aliceId, '.codex'));
+    assert.equal(record.model, 'managed-model'); assert.equal(record.effort, 'high');
+    assert.equal(existsSync(join(site.home, 'users', bobId, '.codex', 'last-turn.json')), false);
+  });
+  await t.test('Dot memory, custom instructions and conversations are private', async () => {
+    assert.equal((await alice.request('dot/settings', { daily: false, time: '09:00', follow: false,
+      idleMinutes: 0, memory: 'alice-private-memory', pause: false }, 'PATCH')).status, 200);
+    await alice.request('preferences', { instructions: 'alice-private-instructions' }, 'PATCH');
+    assert.equal((await bob.request('dot')).data.settings.memory, '');
+    assert.equal((await admin.request('dot')).data.settings.memory, '');
+    assert.equal((await bob.request('preferences')).data.instructions, '');
+    assert.equal((await alice.request('dot/send', { requestId: randomUUID(), prompt: 'private-dot-question' })).status, 200);
+    for (let i = 0; i < 100 && (await alice.request('dot')).data.busy; i++) await pause(20);
+    assert.equal((await bob.request('dot')).data.messages.some(row => row.text.includes('private-dot-question')), false);
+  });
+  await t.test('sessions persist across restart and account password changes revoke only their sessions', async () => {
+    await site.restart();
+    assert.equal((await alice.request('me')).data.authenticated, true);
+    assert.equal((await alice.request('dot')).data.settings.memory, 'alice-private-memory');
+    assert.equal((await alice.request('chats')).data.chats[0].id, chatId);
+    const otherAlice = site.client();
+    assert.equal((await otherAlice.request('login', { username: 'ALICE', password })).status, 200);
+    await alice.request('logout-others', {});
+    assert.equal((await otherAlice.request('me')).data.authenticated, false);
+    assert.equal((await bob.request('me')).data.authenticated, true);
+    await otherAlice.request('login', { username: 'alice', password });
+    assert.equal((await alice.request('password', { currentPassword: password, newPassword: password + '-new' })).status, 200);
+    assert.equal((await otherAlice.request('me')).data.authenticated, false);
+    assert.equal((await bob.request('me')).data.authenticated, true);
+    assert.equal((await site.client().request('login', { username: 'alice', password })).status, 401);
+    assert.equal((await site.client().request('login', { username: 'alice', password: password + '-new' })).status, 200);
+  });
+  await t.test('administrator can close registration, suspend and restore members', async () => {
+    assert.equal((await admin.request('admin/settings', { registrationOpen: false }, 'PATCH')).status, 200);
+    assert.equal((await site.client().request('register', { username: 'charlie', password })).status, 403);
+    const list = await admin.request('admin/users');
+    assert.equal(list.data.users.length, 3);
+    assert.equal(JSON.stringify(list.data.users).includes('passwordHash'), false);
+    assert.equal((await admin.request('admin/users/' + bobId, { disabled: true }, 'PATCH')).status, 200);
+    assert.equal((await bob.request('me')).data.authenticated, false);
+    assert.equal((await bob.request('chats')).status, 401);
+    assert.equal((await site.client().request('login', { username: 'bob', password })).status, 401);
+    assert.equal((await alice.request('me')).data.authenticated, true);
+    assert.equal((await admin.request('admin/users/' + bobId, { disabled: false }, 'PATCH')).status, 200);
+    assert.equal((await bob.request('login', { username: 'bob', password })).status, 200);
+  });
+  await t.test('rejects cross-origin requests and rate limits invalid logins', async () => {
+    assert.equal((await bob.request('logout', {}, 'POST', { origin: 'https://wrong.example.com' })).status, 403);
+    const attacker = site.client();
+    for (let i = 0; i < 10; i++) assert.equal((await attacker.request('login', { username: 'missing', password })).status, 401);
+    assert.equal((await attacker.request('login', { username: 'missing', password })).status, 429);
+  });
+});
+
+test('single-user installation migrates to administrator without losing data', async t => {
+  const site = await fixture(t, { legacy: true });
+  const admin = site.client();
+  assert.equal((await admin.request('me')).data.setupRequired, false);
+  assert.equal((await admin.request('login', { username: 'admin', password })).status, 200);
+  assert.equal((await admin.request('dot')).data.settings.memory, 'legacy-private-memory');
+  assert.equal((await admin.request('preferences')).data.workspace, join(site.home, 'workspace'));
+  site.provision();
+  const member = site.client();
+  assert.equal((await member.request('register', { username: 'member', password })).status, 201);
+  assert.equal((await member.request('dot')).data.settings.memory, '');
+  await site.restart();
+  assert.equal((await admin.request('me')).data.user.role, 'admin');
+  assert.equal((await member.request('dot')).data.settings.memory, '');
+});
+
+test('concurrent first-run requests create exactly one administrator', async t => {
+  const site = await fixture(t);
+  const setupToken = readFileSync(join(site.conf, 'setup-token'), 'utf8');
+  const results = await Promise.all(['owner-one', 'owner-two'].map(username =>
+    site.client().request('setup', { username, password, setupToken })));
+  assert.deepEqual(results.map(result => result.status).sort(), [201, 409]);
+  const state = new DatabaseSync(join(site.home, 'state', 'panel.sqlite'));
+  assert.equal(state.prepare('SELECT count(*) AS count FROM users').get().count, 1);
+  assert.equal(state.prepare("SELECT count(*) AS count FROM users WHERE role='admin'").get().count, 1);
+  state.close();
+});
+
+test('production startup refuses an installation without the multi-user sandbox', async () => {
+  const result = spawnSync(process.execPath, ['server.mjs'], { cwd: root, env: {
+    ...process.env, NODE_ENV: 'production', PANEL_ORIGIN: 'https://panel.example.com',
+    CODEX_BIN: '/usr/bin/codex', PANEL_MULTI_USER_SANDBOX: '',
+  }, encoding: 'utf8' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /多用户版本需要更新沙箱/);
+});

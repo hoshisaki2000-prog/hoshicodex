@@ -27,8 +27,20 @@ install -d -m 0755 "$base"
 exec 9>"$base/.install.lock"
 flock -n 9 || die '已有安装任务正在运行。'
 install -d -m 0700 "$conf"
-if [[ -f $data/state/panel.sqlite && ( ! -s $conf/provider-master || ! -s $conf/password-hash ) ]]; then
+if [[ -f $data/state/panel.sqlite && ! -s $conf/provider-master ]]; then
     die '已存在数据库但缺少凭据。请从同一份备份恢复 /etc/hoshicodex。'
+fi
+if [[ -f $data/state/panel.sqlite && ! -s $conf/password-hash ]]; then
+    python3 - "$data/state/panel.sqlite" <<'PY'
+import sqlite3
+import sys
+connection = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)
+try:
+    if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").fetchone():
+        sys.exit('旧版数据库缺少 password-hash，请从同一份备份恢复 /etc/hoshicodex。')
+finally:
+    connection.close()
+PY
 fi
 if ! id hoshicodex >/dev/null 2>&1; then
     useradd --system --user-group --home-dir "$data" --no-create-home --shell /usr/sbin/nologin hoshicodex
@@ -55,17 +67,7 @@ if [[ ! -x $base/$runtime/bin/node ]]; then
 fi
 export PATH="$base/$runtime/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-if [[ ! -e $conf/password-hash ]]; then
-    IFS= read -rs -p '设置登录密码（12 至 128 位） ' pass
-    echo
-    IFS= read -rs -p '再次输入密码 ' confirm
-    echo
-    [[ $pass == "$confirm" ]] || die '两次输入的密码不一致。'
-    printf '%s' "$pass" | node deploy/init.mjs "$conf"
-    unset pass confirm
-else
-    node deploy/init.mjs "$conf"
-fi
+node deploy/init.mjs "$conf"
 
 # Stage a complete build before touching the running release.
 app="$tmp/app"
@@ -89,6 +91,9 @@ chmod -R go-w "$app"
 chmod -R a+rX "$app/dist"
 
 cp deploy/hoshicodex.service "$tmp/unit"
+if [[ -s $conf/password-hash ]]; then
+    sed -i '/^LoadCredential=provider-master/a LoadCredential=password-hash:/etc/hoshicodex/password-hash' "$tmp/unit"
+fi
 if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
    [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) == 1 ]]; then
     command -v apparmor_parser >/dev/null || die '请安装 apparmor 以允许服务创建用户命名空间。'
@@ -148,3 +153,6 @@ if [[ $old == "$base"/release-* ]]; then
     fi
 fi
 echo "面板后端已启动。按 README 配置 Caddy 或 Nginx 后访问 https://$domain"
+echo '首次访问请创建管理员账号，再配置 API 和模型；完成后成员即可注册。'
+echo '首次安装凭据请在本机查看：sudo cat /etc/hoshicodex/setup-token'
+echo '从单用户版升级时，管理员用户名为 admin，密码沿用原密码。'

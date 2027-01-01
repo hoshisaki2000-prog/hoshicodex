@@ -108,12 +108,17 @@ export function createTools({ $, el, button, icon, openSheet, option, toast, inp
     ['checkList','代码审查','请按影响程度审查代码，列出具体位置、复现条件和修复建议：'],
     ['flask','补充测试','请围绕以下功能补充边界条件和回归测试，并运行测试验证：'],
   ];
-  const storageKey = 'codex-prompt-plugins';
+  let storageKey = 'codex-prompt-plugins:guest';
   let templates = [];
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
-    if (Array.isArray(saved)) templates = saved.filter(t => typeof t?.name==='string' && typeof t.prompt==='string');
-  } catch { /* Invalid local snippets can be recreated. */ }
+  function setAccount(user) {
+    storageKey = 'codex-prompt-plugins:' + (user?.id || 'guest');
+    templates = [];
+    if (!user) return;
+    try {
+      const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
+      if (Array.isArray(saved)) templates = saved.filter(t => typeof t?.name === 'string' && typeof t.prompt === 'string');
+    } catch { /* Invalid local snippets can be recreated. */ }
+  }
   function insert(text) {
     const value = input.value ? input.value + '\n' + text : text;
     if (value.length > input.maxLength) return toast('内容过长，请缩短输入');
@@ -422,7 +427,7 @@ export function createTools({ $, el, button, icon, openSheet, option, toast, inp
     displayFiles();
   }
   return {
-    addFiles, fileButton, reset, read, selectMode, insert,
+    addFiles, fileButton, reset, read, selectMode, insert, setAccount,
     setHint(text) {
       baseHint = text;
       input.placeholder = modes[mode]?.placeholder || text;

@@ -50,7 +50,10 @@
 [data-theme=dark] :is(.login-mark,.greeting img,.inbox-title img) { filter: invert(1); }
 .login-box h1 { font-size: 41px; line-height: 1.12; margin: 12px 0 8px; letter-spacing: -2px; font-weight: 640; }
 .login-box p { font-size: 15px; color: var(--muted); }
-#login { margin-top: 44px; }
+#login { margin-top: 24px; display: grid; gap: 12px; }
+#auth-hint { line-height: 1.6; overflow-wrap: anywhere; margin-top: 12px; }
+#auth-switch { justify-self: center; padding: 8px; }
+#gate { overflow-y: auto; padding-block: 32px; }
 .password, #enter { border-radius: 30px; height: 56px; padding-inline: 20px; }
 .password { padding-right: 10px; background: var(--glass); }
 .password:focus-within { border-color: var(--focus); box-shadow: 0 0 0 3px var(--tint); }

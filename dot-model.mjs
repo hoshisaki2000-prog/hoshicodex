@@ -4,8 +4,8 @@ import { runTurn } from './codex-bridge.mjs';
 
 // Use the panel's official CLI and the same isolated, text-only path as a
 // connection check. Dot never needs an execution tool.
-export async function streamDot({provider,instructions,messages,signal,onText}) {
-  const checks = join(process.env.HOME,'checks');
+export async function streamDot({provider,instructions,messages,signal,onText,home = process.env.HOME}) {
+  const checks = join(home,'checks');
   mkdirSync(checks,{recursive:true,mode:0o700});
   const temp = mkdtempSync(join(checks,'dot-'));
   let answer = '';
@@ -16,7 +16,7 @@ export async function streamDot({provider,instructions,messages,signal,onText}) 
       JSON.stringify(messages);
     await runTurn({
       provider:{ model:provider.model, openRelay:provider.openTextRelay },
-      cwd, codexHome:temp, ephemeral:true, readOnly:true, prompt,
+      cwd, home:temp, codexHome:temp, ephemeral:true, readOnly:true, prompt,
       instructions, effort:'low', signal:AbortSignal.any([signal,AbortSignal.timeout(90000)]),
       onEvent(event) {
         if (event.type !== 'delta') return;

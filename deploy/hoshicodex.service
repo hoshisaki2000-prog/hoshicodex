@@ -1,5 +1,5 @@
 [Unit]
-Description=HoshiCodex personal workspace
+Description=HoshiCodex multi-user workspace
 Wants=network-online.target
 After=network-online.target apparmor.service
 
@@ -11,13 +11,14 @@ StateDirectory=hoshicodex
 StateDirectoryMode=0700
 Environment=HOME=/var/lib/hoshicodex
 Environment=CODEX_HOME=/var/lib/hoshicodex/.codex
+Environment=PANEL_MULTI_USER_SANDBOX=1
 Environment=CODEX_BIN=/opt/hoshicodex/current/deploy/codex-run
 Environment=PANEL_UPDATE_SOCKET=/run/hoshicodex-update.sock
 Environment=PATH=/opt/hoshicodex/current/node/bin:/usr/bin:/bin
 Environment=SHELL=/bin/bash
 EnvironmentFile=/etc/hoshicodex/panel.env
 LoadCredential=provider-master:/etc/hoshicodex/provider-master
-LoadCredential=password-hash:/etc/hoshicodex/password-hash
+LoadCredential=setup-token:/etc/hoshicodex/setup-token
 ExecStartPre=/usr/bin/mkdir -p /var/lib/hoshicodex/state/images /var/lib/hoshicodex/.codex /var/lib/hoshicodex/workspace
 ExecStartPre=/usr/bin/env --chdir=/var/lib/hoshicodex/workspace /opt/hoshicodex/current/deploy/codex-run --version
 ExecStart=/opt/hoshicodex/current/node/bin/node server.mjs

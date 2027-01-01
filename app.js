@@ -41,7 +41,7 @@ const elements = {
   diff: FileDiff, message: MessageSquare, branch: GitBranch,
   good: ThumbsUp, bad: ThumbsDown, share: Share2, quote: Quote, expand: Maximize2, wrap: WrapText,
   home: House, paused: CirclePause, inbox: Inbox,
-  spark: Sparkles, memory: NotebookPen, bell: Bell, discuss: MessagesSquare,
+  spark: Sparkles, memory: NotebookPen, bell: Bell, discuss: MessagesSquare, users: UsersRound,
 };
 const icon = name => createElement(elements[name], { 'aria-hidden': 'true' });
 document.querySelectorAll('[data-i]').forEach(node => node.replaceWith(icon(node.dataset.i)));
@@ -56,6 +56,8 @@ const composer = $('#composer');
 const dock = $('#dock');
 const send = $('#send');
 let signedIn = false;
+let authState = {};
+let authMode = 'login';
 let chats = [];
 let chat = null;
 let messages = [];
@@ -174,7 +176,8 @@ async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
   return data;
 }
 
-function showLogin() {
+function showLogin(state = authState) {
+  authState = state;
   signedIn = false;
   navVersion++;
   listVersion++;
@@ -184,6 +187,8 @@ function showLogin() {
   destination = null;
   dialog.close();
   prefs.reset();
+  prefs.setAccount(null);
+  tools.setAccount(null);
   chat = null;
   chats = [];
   filter = 'all';
@@ -212,7 +217,41 @@ function showLogin() {
   $('#reveal').replaceChildren(icon('eye'));
   $('#reveal').setAttribute('aria-label','显示密码');
   $('#login-error').textContent = '';
+  $('#setup-token').value = '';
+  $('#confirm-password').value = '';
+  authMode = state.setupRequired ? 'setup' : 'login';
+  renderAuth();
+  api('me').then(current => {
+    if (signedIn) return;
+    authState = current;
+    if (current.setupRequired) authMode = 'setup';
+    else if (authMode === 'setup' || (authMode === 'register' && !current.registrationOpen)) authMode = 'login';
+    renderAuth();
+  }).catch(() => {});
 }
+function renderAuth() {
+  const creating = authMode !== 'login';
+  const setup = authMode === 'setup';
+  $('#setup-token-field').hidden = !setup;
+  $('#setup-token').required = setup;
+  $('#confirm-password-field').hidden = !creating;
+  $('#confirm-password').required = creating;
+  $('#pass').minLength = creating ? 12 : 1;
+  $('#pass').autocomplete = creating ? 'new-password' : 'current-password';
+  $('#enter').replaceChildren(document.createTextNode(setup ? '创建管理员' : creating ? '注册并登录' : '登录'), icon('arrowRight'));
+  $('#auth-switch').hidden = setup || (!authState.registrationOpen && !creating);
+  $('#auth-switch').textContent = creating ? '已有账号，返回登录' : '注册成员账号';
+  $('#auth-hint').textContent = setup ? '首次安装：先创建管理员账号，再配置 API 和模型。安装凭据可在服务器上运行 sudo cat /etc/hoshicodex/setup-token 查看。'
+    : creating ? '注册后即可使用管理员配置的模型，对话、记忆和工作区均独立保存。'
+    : authState.configured ? '使用你的账号登录' : '请管理员登录并完成 API 配置';
+  document.title = (setup ? '创建管理员' : creating ? '注册' : '登录') + ' · HoshiCodex';
+}
+$('#auth-switch').onclick = () => {
+  authMode = authMode === 'register' ? 'login' : 'register';
+  $('#pass').value = $('#confirm-password').value = '';
+  $('#login-error').textContent = '';
+  renderAuth();
+};
 $('#reveal').onclick = () => {
   const field = $('#pass');
   const show = field.type === 'password';
@@ -225,8 +264,13 @@ $('#login').onsubmit = async e => {
   $('#enter').disabled = true;
   $('#login-error').textContent = '';
   try {
-    await api('login', { password: $('#pass').value.trim() });
+    if (authMode !== 'login' && $('#pass').value !== $('#confirm-password').value) throw new Error('两次输入的密码不一致');
+    await api(authMode === 'setup' ? 'setup' : authMode === 'register' ? 'register' : 'login', {
+      username: $('#username').value.trim(), password: $('#pass').value,
+      ...(authMode === 'setup' ? { setupToken: $('#setup-token').value.trim() } : {}),
+    });
     $('#pass').value = '';
+    $('#setup-token').value = $('#confirm-password').value = '';
     await enter();
   } catch (error) {
     if (signedIn) report(error);
@@ -234,12 +278,21 @@ $('#login').onsubmit = async e => {
   } finally { $('#enter').disabled = false; }
 };
 async function enter() {
+  const me = await api('me');
+  if (!me.authenticated) return showLogin(me);
+  authState = me;
+  prefs.setAccount(me.user);
+  tools.setAccount(me.user);
   signedIn = true;
   $('#gate').hidden = true;
   app.hidden = false;
   fitViewport();
   dot.connect();
   await Promise.all([prefs.load().then(navigate), refresh()]);
+  if (me.user.role === 'admin' && !prefs.active) {
+    prefs.open('providers');
+    toast('请先添加并启用 API 和模型，配置完成后成员即可注册使用');
+  }
 }
 function home(focus = false) {
   app.classList.remove('open');
@@ -1448,7 +1501,7 @@ window.addEventListener('offline',() => {
 try {
   const state = await api('me');
   if (state.authenticated) await enter();
-  else showLogin();
+  else showLogin(state);
 } catch (error) {
   if (!signedIn) {
     showLogin();

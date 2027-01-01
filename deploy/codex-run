@@ -2,9 +2,10 @@
 set -eu
 # Give app-server a private process tree and keep the panel database and
 # systemd credentials outside its view. The per-turn relay uses loopback.
-exec /usr/bin/bwrap --die-with-parent --unshare-pid --new-session \
+exec /usr/bin/bwrap --die-with-parent --unshare-user --unshare-pid --unshare-ipc --unshare-uts --new-session \
   --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
-  --tmpfs /run --tmpfs "$HOME/state" \
+  --tmpfs /run --tmpfs "${PANEL_DATA_HOME:-$HOME}" \
+  --dir "$HOME" --dir "$HOME/state" \
   --ro-bind "$HOME/state/images" "$HOME/state/images" \
   --bind "$CODEX_HOME" "$CODEX_HOME" --bind "$PWD" "$PWD" \
   --chdir "$PWD" -- /opt/hoshicodex/current/node_modules/.bin/codex "$@"
