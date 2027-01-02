@@ -3,6 +3,15 @@
 const validText = (value, max) => typeof value === 'string' && value.length <= max &&
   Boolean(value.trim()) && !value.includes('\0');
 
+// A later question may reuse the same wording with different choices. Only
+// retire the exact choice the user answered, not every question with that title.
+export function userInputQuestionKey(question) {
+  const clean = text => text.trim().replace(/\s+/g, ' ');
+  const choice = text => clean(text.replace(/\s*[：:]\s*/g, ' '));
+  return JSON.stringify([clean(question.question), (question.options || []).map(option =>
+    choice(option.label + '\n' + (option.description || '')))]);
+}
+
 export function normalizeUserInputQuestions(questions) {
   if (!Array.isArray(questions) || questions.length < 1 || questions.length > 3) return null;
   const ids = new Set();

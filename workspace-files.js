@@ -41,7 +41,7 @@ async function readPreview(url, limit, signal) {
   }
 }
 
-export async function openFiles({ $, el, icon, button, api, openSheet }) {
+export async function openFiles({ $, el, icon, button, api, openSheet, resourceURL = path => path }) {
   const title = '工作区文件';
   openSheet(title);
   const dialog = $('#dialog');
@@ -88,7 +88,7 @@ export async function openFiles({ $, el, icon, button, api, openSheet }) {
 
   function download(file) {
     const link = el('a','workspace-download');
-    link.href = '/api/file?path=' + encodeURIComponent(file.path);
+    link.href = resourceURL('/api/file?path=' + encodeURIComponent(file.path));
     link.download = file.name;
     link.setAttribute('aria-label','下载 ' + file.name);
     link.title = '下载';

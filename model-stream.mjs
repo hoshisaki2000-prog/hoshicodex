@@ -28,7 +28,7 @@ export function parseModelEvent(payload, name) {
     return typeof event === 'string' ? { type: name, message: event } : { ...event, type: name };
   }
   if (event && typeof event === 'object' && !Array.isArray(event) && event.type == null &&
-      /^response\.(?:created|in_progress|completed|output_(?:item|text)\.(?:added|delta|done)|content_part\.(?:added|done))$/.test(name)) {
+      /^response\.[a-z_]+(?:\.[a-z_]+)*$/.test(name)) {
     // Some compatible gateways put the event type only in the SSE field.
     if (/^response\.(?:created|in_progress|completed)$/.test(name) && !event.response &&
         typeof event.id === 'string' && Array.isArray(event.output)) return { type: name, response: event };
@@ -100,7 +100,18 @@ export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 10
 export async function* responseStream(stream, options) {
   let data = [], frame = [], name;
   function eventOf(value, ended = false) {
-    try { return parseModelEvent(value, name); }
+    try {
+      const event = parseModelEvent(value, name);
+      if (name && typeof event?.type === 'string') {
+        // Codex and other downstream readers consume the JSON discriminator.
+        // A type inferred only for local validation must reach them too. Keep
+        // SSE metadata while replacing all multiline data with one JSON value.
+        const index = frame.findIndex(line => line.startsWith('data:'));
+        frame = frame.filter(line => !line.startsWith('data:'));
+        frame.splice(index, 0, 'data: ' + JSON.stringify(event));
+      }
+      return event;
+    }
     catch {
       if (ended) throw interruptedResponse();
       throw new ModelStreamError('模型服务返回了无效的流式数据，请检查接口协议。');

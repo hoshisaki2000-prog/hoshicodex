@@ -367,14 +367,14 @@ async function* redact(stream, secret) {
 // events even if the gateway ignores the requested tools policy.
 export async function* probeEvents(stream, { idleMs = 60_000, maxBytes = 2 * 1024 * 1024,
   toolError = '测试请求只接受文本回复。' } = {}) {
-  let frame = [], data = [];
+  let frame = [], data = [], name;
   function validate() {
     if (!data.length) return false;
     const payload = data.join('\n');
     if (!payload) return false;
     if (payload === '[DONE]') return true;
     let event;
-    try { event = JSON.parse(payload); }
+    try { event = parseModelEvent(payload, name); }
     catch { throw new ProviderError('模型服务返回了无效的流式数据，请检查接口协议。'); }
     if (!event || typeof event !== 'object' ||
         (event.response?.output && !Array.isArray(event.response.output))) {
@@ -393,10 +393,11 @@ export async function* probeEvents(stream, { idleMs = 60_000, maxBytes = 2 * 102
   for await (const line of modelLines(stream, { idleMs, maxBytes })) {
     frame.push(line);
     if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+    if (line.startsWith('event:')) name = line.slice(6).trim();
     if (line) continue;
     const terminal = validate();
     yield frame.join('\n') + '\n';
-    frame = []; data = [];
+    frame = []; data = []; name = undefined;
     if (terminal) return;
   }
   if (frame.length) {

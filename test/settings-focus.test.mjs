@@ -161,6 +161,25 @@ test('settings keeps focus on usable controls when navigating pages and search r
       await navigate('[data-tab="editor"]');
       await expectFocus('[data-tab="editor"]', 'visible desktop category stays focused');
     });
+    await t.test('a failed preference save does not discard the next queued change', async () => {
+      await reset({ width: 1366 });
+      await evaluate(`fixtureSaveControl.hold = true; fixtureSettings.open('behavior');
+        document.querySelector('[data-effort="high"]').click();
+        document.querySelector('.fast-mode .switch').click()`);
+      await settle();
+      assert.deepEqual(await evaluate('fixtureSaveControl.requests.map(request => request.body)'),
+        [{ effort: 'high' }], 'the second save waits for the first one');
+      await evaluate("fixtureSaveControl.requests[0].reject(new Error('暂时无法保存推理强度'))");
+      await settle();
+      assert.deepEqual(await evaluate('fixtureSaveControl.requests.map(request => request.body)'),
+        [{ effort: 'high' }, { fastMode: true }], 'the queued change still reaches the server');
+      await evaluate('fixtureSaveControl.requests[1].resolve()');
+      await settle();
+      assert.deepEqual(await evaluate(`({effort:fixtureSettings.effort,fastMode:fixtureSettings.fastMode,
+        checked:document.querySelector('.fast-mode .switch').getAttribute('aria-checked'),
+        saving:!!fixtureSettings.saving})`),
+        { effort: 'medium', fastMode: true, checked: 'true', saving: false });
+    });
     for (const state of [
       { available: true, updateRequired: true, title: 'Root 组件待更新', message: '旧组件仍包含固定 31 分钟限制。' },
       { available: true, updateRequired: false, title: 'Root 服务已启用', message: '管理员任务可以使用服务器 Root 权限。' },
@@ -213,8 +232,21 @@ async function mount({ html, css, runtime = { mode: 'custom' } }) {
   Object.defineProperty(navigator, 'clipboard', { configurable: true,
     value: { async writeText(text) { fixtureClipboard.push(text); } } });
   const providers = [{ id: 'test-provider', name: 'Fixture provider', model: 'fixture-model', baseUrl: 'https://example.com/v1', keyHint: 'fixture', protocol: 'responses' }];
-  const api = async path => path === 'providers' ? { providers, activeId: 'test-provider' } :
-    path === 'preferences' ? { effort: 'medium', fastMode: false, readOnly: false, instructions: '', runtime } : {};
+  let preferences = { effort: 'medium', fastMode: false, readOnly: false, instructions: '', runtime };
+  globalThis.fixtureSaveControl = { hold: false, requests: [] };
+  const api = async (path, body) => {
+    if (path === 'providers') return { providers, activeId: 'test-provider' };
+    if (path !== 'preferences') return {};
+    if (!body) return preferences;
+    if (fixtureSaveControl.hold) return new Promise((resolve, reject) => {
+      fixtureSaveControl.requests.push({ body, reject, resolve() {
+        preferences = { ...preferences, ...body };
+        resolve(preferences);
+      } });
+    });
+    preferences = { ...preferences, ...body };
+    return preferences;
+  };
   globalThis.fixtureSettings = createSettings({ $, el, icon, api,
     tools: { mode: 'default' }, openSheet() {}, option() {}, toast() {}, report() {}, logout() {}, onTheme() {} });
   fixtureSettings.setAccount({ id: 'fixture-owner', role: 'admin' });

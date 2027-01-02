@@ -10,6 +10,19 @@ const execute = promisify(execFile);
 const frame = event => 'data: ' + JSON.stringify(event) + '\n\n';
 const collect = async source => { let result = ''; for await (const value of source) result += value; return result; };
 
+test('probe recognizes named completion frames and rejects named tool arguments before forwarding', { timeout: 2000 }, async t => {
+  const upstream = new PassThrough();
+  t.after(() => upstream.destroy());
+  upstream.write('event: response.completed\ndata: {"response":{"status":"completed","output":[]}}\n\n');
+  assert.match(await collect(probeEvents(upstream)), /response.completed/);
+  assert.equal(upstream.destroyed, true);
+  for (const type of ['response.function_call_arguments.delta', 'response.custom_tool_call_input.delta']) {
+    const source = Readable.from(['event: ' + type + '\ndata: {"delta":"{}"}\n\n']);
+    await assert.rejects(collect(probeEvents(source)), /只接受文本/);
+    assert.equal(source.destroyed, true);
+  }
+});
+
 // Keep the regression in a separate process: the original readline reader
 // emits an unhandled Interface error after rejection or iterator cancellation.
 for (const action of ['reject', 'cancel', 'reset']) {

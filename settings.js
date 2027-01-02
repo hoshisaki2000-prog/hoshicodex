@@ -341,7 +341,9 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     const owner = account;
     async function apply() {
       // Changing the level and immediately tapping Fast must preserve both edits.
-      if (previous) await previous;
+      // A failed patch reports through its own control; later independent
+      // preference changes still need to be sent in their original order.
+      if (previous) await previous.catch(() => {});
       if (account !== owner) return;
       const current = ++version;
       const data = await api(path,body,method);

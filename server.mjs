@@ -97,9 +97,10 @@ async function handle(req, res) {
   const key = digest(token || '');
   let user = accounts.authenticate(key);
   // Another tab can replace the cookie while this tab still shows the old
-  // workspace. EventSource only supports the account hint in the URL.
-  const stream = path === '/api/dot/events' || path.endsWith('/stream');
-  const account = req.headers['x-hoshi-account'] ?? (stream ? new URL(req.url, origin).searchParams.get('account') : null);
+  // workspace. Streams, downloads and images carry the account hint in the URL.
+  const accountInUrl = path === '/api/dot/events' || path.endsWith('/stream') ||
+    path === '/api/file' || path.startsWith('/api/images/');
+  const account = req.headers['x-hoshi-account'] ?? (accountInUrl ? new URL(req.url, origin).searchParams.get('account') : null);
   if (account != null && account !== user?.id) throw new ApiError(401, '登录账号已更改，请重新登录。');
   if (path === '/api/me' && method === 'GET') {
     return json(res, { authenticated: Boolean(user), user: accounts.publicUser(user), version, ...accounts.status() });

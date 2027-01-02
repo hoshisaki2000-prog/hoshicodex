@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { createProviders } from '../providers.mjs';
 import { streamDot } from '../dot-model.mjs';
 import { ApiError } from '../http.mjs';
+import { runTextTurn } from '../text-runner.mjs';
 
 function events(text) {
   const item = { id:'offline-message', type:'message', role:'assistant', status:'completed',
@@ -22,7 +23,7 @@ function events(text) {
   ].map(event => 'data: ' + JSON.stringify(event) + '\n\n');
 }
 
-async function fixture(t, protocol = 'responses') {
+async function fixture(t, protocol = 'responses', namedEvents = false) {
   const home = mkdtempSync(join(tmpdir(),'hoshi-dot-model-'));
   const saved = Object.fromEntries(['NODE_ENV','CODEX_BIN','PANEL_MASTER_FILE'].map(k => [k,process.env[k]]));
   const db = new DatabaseSync(':memory:');
@@ -46,7 +47,14 @@ async function fixture(t, protocol = 'responses') {
             'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n',
           ]
           : events('Offline Dot reply.');
-      const response = Readable.from(chunks.map(chunk => Buffer.from(chunk)));
+      const response = Readable.from(chunks.map(chunk => {
+        if (namedEvents) {
+          const event = JSON.parse(chunk.slice(6));
+          const { type, ...data } = event;
+          chunk = 'event: ' + type + '\ndata: ' + JSON.stringify(data) + '\n\n';
+        }
+        return Buffer.from(chunk);
+      }));
       response.statusCode = 200;
       response.headers = { 'content-type':protocol === 'chat' ? 'application/json' : 'text/event-stream' };
       callback(response); next();
@@ -66,6 +74,23 @@ async function fixture(t, protocol = 'responses') {
   await providers.handle('POST','/api/providers',{name:'offline',protocol,model:'admin-selected-model',
     apiKey:'offline-test-key',baseUrl:'https://1.1.1.1/v1'});
   return {home,requests,providers};
+}
+
+for (const mode of ['dot', 'text']) {
+  test(mode + ' accepts a Responses gateway that supplies types only through SSE event fields', { timeout: 20_000 }, async t => {
+    const f = await fixture(t, 'responses', true);
+    let visible = '';
+    if (mode === 'dot') {
+      const answer = await streamDot({ home: f.home, provider: f.providers.current(), signal: t.signal,
+        messages: [{ role: 'user', text: 'Reply briefly.' }], onText: text => { visible = text; } });
+      assert.equal(answer, 'Offline Dot reply.');
+    } else {
+      await runTextTurn({ provider: f.providers.current(), prompt: 'Reply briefly.', signal: t.signal,
+        onEvent(event) { if (event.type === 'delta') visible = event.replace ? event.text : visible + event.text; } });
+    }
+    assert.equal(visible, 'Offline Dot reply.');
+    assert.equal(f.requests.length, 1, 'a valid response must not be retried');
+  });
 }
 
 for (const protocol of ['responses','chat']) {

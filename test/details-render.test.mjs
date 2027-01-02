@@ -72,6 +72,8 @@ test('details keep existing activity nodes, parse only changed Markdown and defe
     assert.equal(result.diffUnrelatedMutations,0);
     assert.equal(result.diffFocusRetained,true);
     assert.equal(result.diffScrollRetained,true);
+    assert.equal(result.fileListFocusRetained,true);
+    assert.equal(result.removedFileFocusFallback,true);
     assert.equal(result.agentTimestampMarkdownCalls,0);
     assert.equal(result.agentTimestampMutations,0);
     assert.equal(result.agentFocusRetained,true);
@@ -83,6 +85,7 @@ test('details keep existing activity nodes, parse only changed Markdown and defe
     assert.equal(result.agentChangedIdentityVisible,true);
     assert.equal(result.agentListHiddenResultMutations,0);
     assert.equal(result.agentListTimestampVisible,true);
+    assert.equal(result.agentListFocusRetained,true);
     assert.equal(result.collapsedMarkdownCalls,0);
     assert.equal(result.expandedMarkdownCalls,5);
     assert.equal(result.earlierMarkdownCalls,100);
@@ -188,6 +191,17 @@ function scenarios() {
   result.diffScrollRetained = diff === sheet.querySelector('.turn-diff') && horizontal > 0 && diff.scrollLeft === horizontal;
   diffObserver.disconnect();
 
+  sheet.querySelector('.turn-back').click();
+  sheet.querySelector('.turn-file').focus();
+  current = structuredClone(current);
+  current.details.changes[1].added++;
+  details.sync(current);
+  result.fileListFocusRetained = document.activeElement.dataset.turnItem === JSON.stringify({ messageId:current.id,path:'a.js' });
+  current = structuredClone(current);
+  current.details.changes.shift();
+  details.sync(current);
+  result.removedFileFocusFallback = document.activeElement === sheet.querySelector('#turn-tab-changes');
+
   let agentMessage = structuredClone(current);
   const now = Date.now();
   agentMessage.details.agents = [
@@ -236,12 +250,14 @@ function scenarios() {
   details.sync(agentMessage);
   result.agentListHiddenResultMutations = agentObserver.takeRecords().length;
   agentObserver.disconnect();
+  sheet.querySelector('.turn-agent').focus();
   agentMessage = structuredClone(agentMessage);
   agentMessage.details.agents[1].updatedAt = now;
   details.sync(agentMessage);
   const firstAgent = sheet.querySelector('.turn-agent');
   result.agentListTimestampVisible = firstAgent.querySelector('.turn-agent-name').firstChild.textContent === 'Beta'
     && firstAgent.querySelector('time').textContent === '刚刚';
+  result.agentListFocusRetained = document.activeElement.dataset.turnItem === JSON.stringify({agentId:'alpha'});
 
   dialog.close();
   details.setActivityMode('hidden');

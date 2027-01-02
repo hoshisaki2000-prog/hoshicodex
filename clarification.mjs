@@ -75,7 +75,7 @@ export function parseClarificationQuestions(text, { trailing = false } = {}) {
       if (trailing) return null;
       continue;
     }
-    if (trailing && (!canPauseEarly(question, options) || raw.slice(end).some(line => line.trim()))) return null;
+    if (trailing && (!canPauseEarly(question, options) || raw.slice(end).some(line => line.trim()))) continue;
     questions.push({ id: 'direction_' + (questions.length + 1), header: '选择方向',
       question, isOther: true, isSecret: false, options });
     if (questions.length > 3) return null;

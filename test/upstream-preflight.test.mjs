@@ -36,6 +36,16 @@ test('fragmented UTF-8, hidden reasoning and Chat JSON completions survive prefl
   }
 });
 
+test('named reasoning progress is a replay barrier before any later upstream failure', async () => {
+  const first = 'event: response.reasoning_summary_text.delta\ndata: {"delta":"offline fixture"}\n\n';
+  const last = frame({ type: 'response.failed' });
+  let classified = 0;
+  const source = await primeModelStream(Readable.from([first, last]), () => { classified++; return failure(); });
+  assert.equal(source.outputStarted, true);
+  assert.equal(await collect(source), first + last);
+  assert.equal(classified, 0, 'generated reasoning cannot be replayed by a preflight retry');
+});
+
 test('destroying a preflight stream cancels a pending upstream read immediately', async () => {
   const upstream = new PassThrough();
   upstream.write(frame({ type: 'response.output_text.delta', delta: 'partial' }));

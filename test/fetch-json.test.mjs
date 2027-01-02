@@ -40,3 +40,32 @@ test('HTTP errors retain their status and parsed response for authentication han
   assert.equal(result.response.status, 401);
   assert.deepEqual(result.data, { error: '请重新登录' });
 });
+
+test('successful responses with missing or malformed JSON cannot acknowledge a mutation', async t => {
+  for (const payload of [undefined, null, true, 'success', 12, []]) {
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+      calls++;
+      return { ok: true, status: 200, json: async () => {
+        if (payload === undefined) throw new SyntaxError('HTML or truncated JSON');
+        return payload;
+      } };
+    });
+    await assert.rejects(fetchJSON('/api/send', { method: 'POST' }), error => {
+      assert.equal(error.name, 'ResponseError');
+      assert.match(error.message, /任务状态/);
+      return true;
+    });
+    assert.equal(calls, 1, 'an uncertain mutation is never replayed automatically');
+  }
+});
+
+test('non-JSON HTTP failures preserve their status for login and retry handling', async t => {
+  for (const status of [401, 502]) {
+    t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status,
+      json: async () => { throw new SyntaxError('proxy error page'); } }));
+    const result = await fetchJSON('/api/send', { method: 'POST' });
+    assert.equal(result.response.status, status);
+    assert.deepEqual(result.data, {});
+  }
+});

@@ -94,6 +94,15 @@ test('completed work, implementation plans, quotes, code and examples are never 
   ]) assert.equal(parseClarificationQuestions(text), null, text);
 });
 
+test('a complete final choice remains discoverable after an earlier question and progress', () => {
+  const repeated = '你希望先处理哪一项？\n\n- 修复问题\n- 优化界面';
+  const text = repeated + '\n\n已完成第一步检查，下一步需要确认。\n\n' + repeated;
+  const questions = parseClarificationQuestions(text, { trailing: true });
+  assert.equal(questions.length, 1);
+  assert.equal(questions[0].question, '你希望先处理哪一项？');
+  assert.deepEqual(questions[0].options.map(option => option.label), ['修复问题', '优化界面']);
+});
+
 test('fallback only calls an advertised native tool and preserves its namespace', () => {
   const tool = { type: 'function', name: 'request_user_input', parameters: {} };
   for (const body of [

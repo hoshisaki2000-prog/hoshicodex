@@ -679,6 +679,8 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
 
   function render(direction) {
     const { root, messages, tab, item } = view;
+    const focused = document.activeElement;
+    const focusedItem = root.contains(focused) && focused.closest('[data-turn-item]')?.dataset.turnItem;
     const scrollTop = sheet.scrollTop;
     const scrollLeft = root.querySelector('.turn-diff')?.scrollLeft || 0;
     const turns = visibleTurns();
@@ -740,6 +742,13 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
       }
     }
     reconcileChildren(root,children);
+    // Live list updates can replace a focused file or agent button. Keep the
+    // keyboard on that item even when its updated status changes the order.
+    if (focusedItem && document.activeElement !== focused) {
+      const target = [...root.querySelectorAll('[data-turn-item]')].find(node => node.dataset.turnItem === focusedItem)
+        || view.nav?.querySelector('[aria-selected=true]') || root;
+      target.focus({preventScroll:true});
+    }
     if (tab === 'agents') view.signature = agentSignature();
     else view.signatures = new Map([...messages.values()].map(m => [m.id,messageSignature(m)]));
     sheet.scrollTop = scrollTop;

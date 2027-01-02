@@ -144,7 +144,8 @@ for (const asksAgain of [false, true]) {
       assert.equal(turns, 1);
       turn.onEvent({ type: 'delta', text: question + '\n\n' + options });
       turn.onEvent({ type: 'userInput', request: { requestId: 'answered-request',
-        questions: [{ question }] } });
+        questions: [{ question, options: [{ label: '改善界面', description: '' },
+          { label: '优化性能', description: '' }] }] } });
       turn.onEvent({ type: 'userInput', request: null, answeredRequestId: 'answered-request' });
       turn.onEvent({ type: 'delta', text: '\n\n已按你的选择改善界面。' +
         (asksAgain ? '\n\n接下来你想先选择哪一项？\n\n- 优化导航\n- 改善配色' : '') +
@@ -155,6 +156,135 @@ for (const asksAgain of [false, true]) {
     assert.equal(events.at(-1).value.state, asksAgain ? 'blocked' : 'completed');
   });
 }
+
+for (const control of ['continue', 'done']) {
+  test('persistent mode waits when an answered question is asked again with ' + control, async t => {
+    const events = [];
+    let turns = 0;
+    const question = '你希望先优化哪个方向？';
+    const options = [{ label: '改善界面', description: '' }, { label: '优化性能', description: '' }];
+    const text = question + '\n\n- 改善界面\n- 优化性能';
+    await runPersistent(async turn => {
+      turns++;
+      assert.equal(turns, 1, 'a repeated question still needs a new explicit answer');
+      turn.onEvent({ type: 'delta', text });
+      turn.onEvent({ type: 'userInput', request: { requestId: 'answered-request', questions: [{ question, options }] } });
+      turn.onEvent({ type: 'userInput', request: null, answeredRequestId: 'answered-request' });
+      turn.onEvent({ type: 'delta', text: '\n\n已按选择完成第一步。\n\n' + text + '\n' + marker(turn) + control + ']]' });
+    }, { prompt: '持续改进产品', instructions: '', messages: [], images: [],
+      signal: t.signal, onEvent: event => events.push(event) }, () => {});
+    assert.equal(turns, 1);
+    assert.equal(events.at(-1).value.state, 'blocked');
+    assert.equal(events.at(-1).value.awaitingAnswer, true);
+    assert.equal(events.some(event => event.type === 'status' && event.text === '准备接续任务'), false);
+  });
+
+  test('persistent mode waits when a previously answered question offers new options with ' + control, async t => {
+    const events = [];
+    let turns = 0;
+    const question = '接下来选择哪个部署环境？';
+    await runPersistent(async turn => {
+      turns++;
+      assert.equal(turns, 1, 'new options need a new explicit answer before continuation');
+      turn.onEvent({ type: 'userInput', request: { requestId: 'answered-request', questions: [{ question,
+        options: [{ label: '测试环境', description: '' }, { label: '预发布环境', description: '' }],
+      }] } });
+      turn.onEvent({ type: 'userInput', request: null, answeredRequestId: 'answered-request' });
+      turn.onEvent({ type: 'delta', text: question + '\n\n- 预发布环境\n- 正式环境\n' + marker(turn) + control + ']]' });
+    }, { prompt: '持续改进产品', instructions: '', messages: [], images: [],
+      signal: t.signal, onEvent: event => events.push(event) }, () => {});
+    assert.equal(turns, 1);
+    assert.equal(events.at(-1).value.state, 'blocked');
+    assert.match(events.at(-1).value.note, /等待你的选择/);
+    assert.equal(events.some(event => event.type === 'status' && event.text === '准备接续任务'), false);
+  });
+}
+
+test('persistent mode waits when a replacement body asks an answered question again', async t => {
+  const events = [];
+  const question = '你希望先优化哪个方向？';
+  const options = [{ label: '改善界面', description: '' }, { label: '优化性能', description: '' }];
+  const text = question + '\n\n- 改善界面\n- 优化性能';
+  await runPersistent(async turn => {
+    turn.onEvent({ type: 'delta', text });
+    turn.onEvent({ type: 'userInput', request: { requestId: 'answered-request', questions: [{ question, options }] } });
+    turn.onEvent({ type: 'userInput', request: null, answeredRequestId: 'answered-request' });
+    turn.onEvent({ type: 'delta', replace: true, text: '第一步已完成。接下来还需要你的选择。\n\n' + text + '\n' + marker(turn) + 'done]]' });
+  }, { prompt: '持续改进产品', instructions: '', messages: [], images: [],
+    signal: t.signal, onEvent: event => events.push(event) }, () => {});
+  assert.equal(events.at(-1).value.state, 'blocked');
+  assert.equal(events.at(-1).value.awaitingAnswer, true);
+});
+
+test('persistent mode waits for a fresh question after three answered questions remain visible', async t => {
+  const events = [];
+  const options = [{ label: '方案一', description: '' }, { label: '方案二', description: '' }];
+  const questions = ['你希望先优化哪个方向？', '你希望先选择哪个环境？', '你希望先修复哪个页面？']
+    .map(question => ({ question, options }));
+  const render = question => question.question + '\n\n- 方案一\n- 方案二';
+  await runPersistent(async turn => {
+    turn.onEvent({ type: 'delta', text: questions.map(render).join('\n\n') });
+    turn.onEvent({ type: 'userInput', request: { requestId: 'answered-request', questions } });
+    turn.onEvent({ type: 'userInput', request: null, answeredRequestId: 'answered-request' });
+    turn.onEvent({ type: 'delta', text: '\n\n第一步已完成。\n\n' + render(questions[0]) + '\n' + marker(turn) + 'done]]' });
+  }, { prompt: '持续改进产品', instructions: '', messages: [], images: [],
+    signal: t.signal, onEvent: event => events.push(event) }, () => {});
+  assert.equal(events.at(-1).value.state, 'blocked');
+  assert.equal(events.at(-1).value.awaitingAnswer, true);
+});
+
+test('persistent mode completes when each repeated question received an explicit answer', async t => {
+  const events = [];
+  const question = '你希望先优化哪个方向？';
+  const options = [{ label: '改善界面', description: '' }, { label: '优化性能', description: '' }];
+  const text = question + '\n\n- 改善界面\n- 优化性能';
+  await runPersistent(async turn => {
+    for (let step = 1; step <= 2; step++) {
+      turn.onEvent({ type: 'delta', text: (step === 1 ? '' : '\n\n第一步已完成。\n\n') + text });
+      const requestId = 'answered-request-' + step;
+      turn.onEvent({ type: 'userInput', request: { requestId, questions: [{ question, options }] } });
+      turn.onEvent({ type: 'userInput', request: null, answeredRequestId: requestId });
+    }
+    turn.onEvent({ type: 'delta', text: '\n\n两次选择均已处理。\n' + marker(turn) + 'done]]' });
+  }, { prompt: '持续改进产品', instructions: '', messages: [], images: [],
+    signal: t.signal, onEvent: event => events.push(event) }, () => {});
+  assert.equal(events.at(-1).value.state, 'completed');
+});
+
+test('persistent mode preserves an answered question when only the later result is replaced', async t => {
+  const events = [];
+  const question = '你希望先优化哪个方向？';
+  const options = [{ label: '改善界面', description: '' }, { label: '优化性能', description: '' }];
+  const text = question + '\n\n- 改善界面\n- 优化性能';
+  await runPersistent(async turn => {
+    turn.onEvent({ type: 'delta', text });
+    turn.onEvent({ type: 'userInput', request: { requestId: 'answered-request', questions: [{ question, options }] } });
+    turn.onEvent({ type: 'userInput', request: null, answeredRequestId: 'answered-request' });
+    turn.onEvent({ type: 'delta', text: '\n\n正在处理。' });
+    turn.onEvent({ type: 'delta', replace: true, text: text + '\n\n已按你的选择完成。\n' + marker(turn) + 'done]]' });
+  }, { prompt: '持续改进产品', instructions: '', messages: [], images: [],
+    signal: t.signal, onEvent: event => events.push(event) }, () => {});
+  assert.equal(events.at(-1).value.state, 'completed');
+});
+
+test('persistent mode waits when identical option labels have changed descriptions', async t => {
+  const events = [];
+  let turns = 0;
+  const question = '接下来选择哪个部署方案？';
+  await runPersistent(async turn => {
+    turns++;
+    assert.equal(turns, 1, 'changed descriptions can change the action being authorized');
+    turn.onEvent({ type: 'userInput', request: { requestId: 'answered-request', questions: [{ question,
+      options: [{ label: '方案一', description: '仅部署到测试环境' }, { label: '方案二', description: '部署到预发布环境' }],
+    }] } });
+    turn.onEvent({ type: 'userInput', request: null, answeredRequestId: 'answered-request' });
+    turn.onEvent({ type: 'delta', text: question + '\n\n- 方案一\n  部署到预发布环境\n- 方案二\n  部署到正式环境\n' + marker(turn) + 'continue]]' });
+  }, { prompt: '持续改进产品', instructions: '', messages: [], images: [],
+    signal: t.signal, onEvent: event => events.push(event) }, () => {});
+  assert.equal(turns, 1);
+  assert.equal(events.at(-1).value.state, 'blocked');
+  assert.equal(events.at(-1).value.awaitingAnswer, true);
+});
 
 for (const resolution of ['cleared', 'replaced', 'wrong answer id']) {
   for (const control of ['continue', 'done']) {
@@ -208,7 +338,10 @@ for (const control of ['continue', 'done', 'no body']) {
       assert.match(body, /先处理哪个方向/);
       assert.match(body, /改善界面：优化常用页面/);
       assert.match(body, /优化性能：缩短等待时间/);
-    } else assert.equal(body, '稍后继续处理。');
+    } else {
+      assert.match(body, /^稍后继续处理。/);
+      assert.match(body, /先处理哪个方向/);
+    }
     assert.equal(events.some(event => event.type === 'status' && event.text === '准备接续任务'), false);
   });
 }

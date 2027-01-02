@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mergeRounds } from './turn-details.mjs';
 import { parseClarificationQuestions } from './clarification.mjs';
+import { userInputQuestionKey } from './user-input.mjs';
 
 // The final line is a turn-local control message. A fresh identifier keeps
 // quoted history, attachments and prior runs from requesting another round.
@@ -40,8 +41,9 @@ export async function runPersistent(runTask, turn, pauseReason) {
   let prompt = turn.prompt;
   let unconfirmed = false;
   let round = 1;
-  function status(state, note) {
-    onEvent({ type: 'persistence', value: { round, state, note } });
+  function status(state, note, awaitingAnswer = false, questions) {
+    onEvent({ type: 'persistence', value: { round, state, note,
+      ...(awaitingAnswer ? { awaitingAnswer: true } : {}) }, ...(questions ? { questions } : {}) });
   }
   for (;;) {
     signal.throwIfAborted();
@@ -49,10 +51,10 @@ export async function runPersistent(runTask, turn, pauseReason) {
     const separator = transcript ? '\n\n' : '';
     let raw = '';
     let visible = '';
+    let answeredText;
     let details = previous;
     const unansweredInputs = new Map();
-    const resolvedQuestions = new Set();
-    const questionKey = question => question.question.trim().replace(/\s+/g, ' ');
+    const resolvedQuestions = new Map();
     function publish(complete = false) {
       const next = visibleText(raw, prefix, complete);
       if (next === visible) return;
@@ -74,7 +76,14 @@ export async function runPersistent(runTask, turn, pauseReason) {
         if (event.type === 'userInput') {
           const answered = unansweredInputs.get(event.answeredRequestId);
           if (answered) {
-            for (const question of answered.questions) resolvedQuestions.add(questionKey(question));
+            // An answer only resolves question occurrences already visible at
+            // that point. Asking the same thing again still needs a new reply.
+            const visibleQuestions = parseClarificationQuestions(visible) || [];
+            for (const question of answered.questions) {
+              const key = userInputQuestionKey(question);
+              resolvedQuestions.set(key, visibleQuestions.filter(value => userInputQuestionKey(value) === key).length);
+            }
+            answeredText = visible;
             unansweredInputs.delete(event.answeredRequestId);
           }
           if (event.request) unansweredInputs.set(event.request.requestId, event.request);
@@ -86,6 +95,10 @@ export async function runPersistent(runTask, turn, pauseReason) {
           details = mergeRounds(previous, event.details);
           onEvent({ type: 'details', details });
         } else if (event.type === 'delta') {
+          if (event.replace && answeredText !== undefined && !event.text.startsWith(answeredText)) {
+            resolvedQuestions.clear();
+            answeredText = undefined;
+          }
           raw = event.replace ? event.text : raw + event.text;
           publish();
         } else onEvent(event);
@@ -93,10 +106,12 @@ export async function runPersistent(runTask, turn, pauseReason) {
     });
     signal.throwIfAborted();
     publish(true);
-    if (unansweredInputs.size && !visible.trim()) {
+    if (unansweredInputs.size) {
       // Terminal cleanup can retire a native prompt without answering it. Keep
-      // its public question visible even when there was no assistant body.
-      raw = [...unansweredInputs.values()].flatMap(request => request.questions).map(question =>
+      // its public question visible even when the final body omits it.
+      const missing = [...unansweredInputs.values()].flatMap(request => request.questions)
+        .filter(question => !visible.includes(question.question));
+      if (missing.length) raw = (visible.trim() ? visible.trimEnd() + '\n\n' : '') + missing.map(question =>
         question.question + (question.options?.length ? '\n\n' + question.options.map(option =>
           '- ' + option.label + (option.description ? '：' + option.description : '')).join('\n') : '')).join('\n\n');
       publish(true);
@@ -104,11 +119,22 @@ export async function runPersistent(runTask, turn, pauseReason) {
     const answer = visible.trim();
     if (!answer) throw new Error('模型未返回正文，请检查接口和模型。');
     const final = raw.trimEnd();
-    if (unansweredInputs.size) return status('blocked', '等待你的选择，回复后继续当前任务。');
+    if (unansweredInputs.size) return status('blocked', '等待你的选择，回复后继续当前任务。', true,
+      unansweredInputs.values().next().value.questions);
     // A text-only runner can ask for a choice without a structured tool call.
     // Never let a missing or contradictory control marker choose for the user.
-    if (parseClarificationQuestions(answer)?.some(question => !resolvedQuestions.has(questionKey(question)))) {
-      return status('blocked', '等待你的选择，回复后继续当前任务。');
+    // Parsing the fresh suffix also works when answered history already fills
+    // the three-question limit of one clarification request.
+    const freshQuestions = answeredText !== undefined && visible.startsWith(answeredText) &&
+      parseClarificationQuestions(visible.slice(answeredText.length));
+    const questionCounts = new Map();
+    if (freshQuestions || parseClarificationQuestions(answer)?.some(question => {
+      const key = userInputQuestionKey(question);
+      const count = (questionCounts.get(key) || 0) + 1;
+      questionCounts.set(key, count);
+      return count > (resolvedQuestions.get(key) || 0);
+    })) {
+      return status('blocked', '等待你的选择，回复后继续当前任务。', true);
     }
     if (final.endsWith(prefix + 'done]]')) return status('completed');
     if (final.endsWith(prefix + 'blocked]]')) return status('blocked', '请查看上方回复，补充信息后可继续。');

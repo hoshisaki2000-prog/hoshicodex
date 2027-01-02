@@ -4,10 +4,46 @@ import { setImmediate } from 'node:timers/promises';
 import { PassThrough, Readable } from 'node:stream';
 import { test } from 'node:test';
 import { handleChat } from '../chat-adapter.mjs';
-import { modelLines, responseStream, ModelStreamError } from '../model-stream.mjs';
+import { modelLines, parseModelEvent, responseStream, ModelStreamError } from '../model-stream.mjs';
 
 const frame = event => 'data: ' + JSON.stringify(event) + '\r\n\r\n';
 const collect = async source => { let text = ''; for await (const chunk of source) text += chunk; return text; };
+
+test('SSE event names supply missing types for text, reasoning and tool progress', async () => {
+  for (const type of ['response.output_text.delta', 'response.reasoning_summary_text.delta',
+    'response.function_call_arguments.delta', 'response.custom_tool_call_input.delta']) {
+    assert.deepEqual(parseModelEvent('{"delta":"fixture"}', type), { type, delta: 'fixture' });
+  }
+  assert.deepEqual(parseModelEvent('{"type":"response.in_progress"}', 'response.completed'),
+    { type: 'response.in_progress' }, 'an explicit data type remains authoritative');
+});
+
+test('Responses normalizes named SSE events for downstream readers and preserves frame metadata', async () => {
+  const input = 'id: offline-id\nevent: response.output_text.delta\n: fixture comment\ndata: {"delta":"你好🌙"}\n\n' +
+    'event: response.completed\ndata: {"id":"offline-response","status":"completed","output":[]}\n\n';
+  let completed = 0;
+  const result = await collect(responseStream(Readable.from([input]), { onCompleted() { completed++; } }));
+  const events = result.split('\n\n').filter(Boolean).map(frame => JSON.parse(frame.split('\n')
+    .filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')));
+  assert.equal(events[0].type, 'response.output_text.delta');
+  assert.equal(events[0].delta, '你好🌙');
+  assert.equal(events[1].type, 'response.completed');
+  assert.equal(events[1].response.id, 'offline-response');
+  assert.match(result, /id: offline-id/);
+  assert.match(result, /: fixture comment/);
+  assert.equal(completed, 1);
+});
+
+test('an SSE completion name cannot terminate an explicit progress event or hide a failure', async () => {
+  let completed = 0;
+  const source = Readable.from([
+    'event: response.completed\ndata: {"type":"response.in_progress"}\n\n',
+    'event: response.completed\ndata: {"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded"}}}\n\n',
+  ]);
+  const result = await collect(responseStream(source, { onCompleted() { completed++; } }));
+  assert.match(result, /rate_limit_exceeded/);
+  assert.equal(completed, 0);
+});
 
 test('a response ending after text or incomplete tool arguments is an interrupted stream, not a successful result', async () => {
   for (const event of [
@@ -84,7 +120,8 @@ test('real model progress resets the idle limit without publishing reasoning', a
   await setImmediate();
   for (let i = 0; i < 3; i++) {
     t.mock.timers.tick(250_000);
-    stream.write(frame({ type: 'response.reasoning_summary_text.delta', delta: 'fixture' }));
+    stream.write(i % 2 ? 'event: response.reasoning_summary_text.delta\ndata: {"delta":"fixture"}\n\n'
+      : frame({ type: 'response.reasoning_summary_text.delta', delta: 'fixture' }));
     await setImmediate();
     assert.equal(stream.destroyed, false);
   }

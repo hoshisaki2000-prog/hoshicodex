@@ -12,7 +12,7 @@ import { json } from './http.mjs';
 import { runPersistent } from './persistent.mjs';
 import { contextModes, hasFailedCompaction } from './context-policy.mjs';
 import { openSse, sendSse, endSse } from './sse.mjs';
-import { validateUserInputAnswers } from './user-input.mjs';
+import { normalizeUserInputQuestions, userInputQuestionKey, validateUserInputAnswers } from './user-input.mjs';
 import { concurrentTasks, defaultConcurrentTasks } from './task-policy.mjs';
 import { upstreamReply } from './upstream-errors.mjs';
 import { parseClarificationQuestions } from './clarification.mjs';
@@ -350,7 +350,8 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         readOnly: job.readOnly };
     }
     if (message.status === 'error') message.canCompact = false;
-    const advance = !closing && ((message.status === 'done' && !message.details.followUpChoice) || job.interrupted);
+    const advance = !closing && ((message.status === 'done' && !message.details.followUpChoice &&
+      !message.details.persistence?.awaitingAnswer) || job.interrupted);
     if (!advance && queue.length) message.details.canceledQueue = queue.length;
     saveMessage(message);
     const counts = changeCounts(message.details.changes);
@@ -376,8 +377,16 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   async function generate(job, { id, threadId }, prompt, images, options, history) {
     const { message, controller } = job;
     let timer;
-    const answered = new Set();
-    const questionKey = question => question.question.trim().replace(/\s+/g, ' ');
+    const answered = new Map();
+    let answeredText = '';
+    function questionCounts() {
+      const counts = new Map();
+      for (const question of parseClarificationQuestions(message.text) || []) {
+        const key = userInputQuestionKey(question);
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+      return counts;
+    }
     function phase(source) {
       if (job.userInput && source !== 'input') return;
       if (source !== job.source) job.phaseStart = Date.now();
@@ -394,7 +403,12 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       if (event.type === 'userInput') {
         const previous = message.details.userInput;
         if (previous?.requestId && event.answeredRequestId === previous.requestId) {
-          for (const question of previous.questions) answered.add(questionKey(question));
+          const counts = questionCounts();
+          for (const question of previous.questions) {
+            const key = userInputQuestionKey(question);
+            answered.set(key, counts.get(key) || 0);
+          }
+          answeredText = message.text;
         }
         if (event.request) {
           message.details.userInput = event.request;
@@ -436,6 +450,9 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       } else if (event.type === 'delta') {
         job.lastProgress = Date.now();
         phase('reply');
+        // Only the already visible occurrences were answered. Rewriting that
+        // prefix cannot carry its authorization over to a new final question.
+        if (event.replace && !event.text.startsWith(answeredText)) answered.clear();
         message.text = event.replace ? event.text : message.text + event.text;
         message.activity = '';
       } else if (event.type === 'status') {
@@ -448,6 +465,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
           contextPolicy, calls, userInput, readOnly, interruption };
       } else if (event.type === 'persistence') {
         message.details.persistence = event.value;
+        const questions = normalizeUserInputQuestions(event.questions);
+        if (questions && !questions.some(question => question.isSecret)) {
+          message.details.followUpChoice = { requestId: message.id, questions };
+        }
       } else if (event.type === 'notice') {
         message.details.policy.notice = event.text;
       } else return;
@@ -485,8 +506,13 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       if (message.status === 'done') {
         // Text-only and some compatibility runners can ask without a live
         // Codex RPC. Save a card that submits a new message, not a queued reply.
-        const questions = parseClarificationQuestions(message.text, { trailing: true })
-          ?.filter(question => !answered.has(questionKey(question)));
+        const counts = questionCounts();
+        const questions = !message.details.followUpChoice &&
+          parseClarificationQuestions(message.text, { trailing: true })
+          ?.filter(question => {
+            const key = userInputQuestionKey(question);
+            return !counts.has(key) || counts.get(key) > (answered.get(key) || 0);
+          });
         if (questions?.length) message.details.followUpChoice = { requestId: message.id, questions };
       }
     } catch (error) {

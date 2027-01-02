@@ -10,6 +10,11 @@ export async function fetchJSON(url, options = {}, timeoutMs = 20_000) {
     try { data = await response.json(); }
     catch (error) {
       if (controller.signal.aborted) throw error;
+      if (response.ok) throw invalidResponse();
+      data = {};
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      if (response.ok) throw invalidResponse();
       data = {};
     }
     return { response, data };
@@ -23,4 +28,10 @@ export async function fetchJSON(url, options = {}, timeoutMs = 20_000) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+function invalidResponse() {
+  const error = new Error('服务器响应不完整，请检查任务状态后重试');
+  error.name = 'ResponseError';
+  return error;
 }

@@ -25,6 +25,7 @@ import { openSearch, revealMessage } from './task-search.js';
 import { createDot } from './dot-ui.js';
 import { watchViewport } from './viewport.js';
 import { fetchJSON } from './fetch-json.js';
+import { accountURL } from './account-url.js';
 import { compactAt, hasFailedCompaction } from './context-policy.mjs';
 import { formatUpstreamReply } from './upstream-errors.mjs';
 import { createUserInput } from './user-input.js';
@@ -190,8 +191,7 @@ function toast(text,undo) {
   toastTimer = setTimeout(() => { target.hidden = true; }, undo ? 5200 : 3200);
 }
 function streamURL(path) {
-  const account = authState.user?.id;
-  return '/api/' + path + (account ? '?account=' + encodeURIComponent(account) : '');
+  return accountURL('/api/' + path, authState.user?.id);
 }
 async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
   const session = signedIn && authState;
@@ -206,7 +206,7 @@ async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
     ({ response, data } = await fetchJSON('/api/' + path, options, path === 'providers/test' ? 70_000 : 20_000));
   } catch (error) {
     app.classList.add('offline');
-    if (error.name === 'TimeoutError') throw error;
+    if (error.name === 'TimeoutError' || error.name === 'ResponseError') throw error;
     throw new Error('连接中断，请检查网络后重试');
   }
   if (session && (!signedIn || session !== authState)) {
@@ -1216,7 +1216,8 @@ function chatMenu(item) {
 }
 function files() {
   app.classList.remove('open');
-  return openFiles({ $, el, icon, button, api, openSheet });
+  const account = authState.user?.id;
+  return openFiles({ $, el, icon, button, api, openSheet, resourceURL:path => accountURL(path,account) });
 }
 const actions = {
   dot: () => dot.open(),
@@ -1290,7 +1291,7 @@ function markdownBlock(html) {
     const href = link.getAttribute('href') || '';
     const prefix = (prefs.workspace || '/var/lib/hoshicodex/workspace') + '/';
     if (href.startsWith(prefix) || href.startsWith('sandbox:' + prefix)) {
-      link.href = '/api/file?path=' + encodeURIComponent(href.split(prefix)[1]);
+      link.href = accountURL('/api/file?path=' + encodeURIComponent(href.split(prefix)[1]),authState.user?.id);
       link.download = '';
     } else if (/^https?:\/\//i.test(href)) {
       link.target = '_blank';
@@ -1353,8 +1354,9 @@ function quote(text) {
 }
 
 async function messageImages(message) {
+  const account = authState.user?.id;
   return Promise.all((message.images || []).map(async url => {
-    const response = await fetch(url);
+    const response = await fetch(accountURL(url,account));
     if (!response.ok) throw new Error('无法读取原图');
     return readImage(await response.blob());
   }));
@@ -1494,7 +1496,8 @@ function makeMessage(m, index, existingAnswer, existingInput, allowFollowUp = in
     for (const file of m.files || []) row.append(tools.fileButton(file));
     if (m.images?.length) {
       const images = el('div','attachments');
-      for (const src of m.images) {
+      for (const original of m.images) {
+        const src = accountURL(original,authState.user?.id);
         const img = el('img');
         img.alt = '已上传的图片';
         img.src = src;
@@ -1849,11 +1852,14 @@ async function submitFollowUpChoice(chatId, answerFrom, requestId) {
     if (!prefs.active) await prefs.load();
     if (!isCurrent()) throw stale();
     if (!prefs.active) throw new Error('请先在设置中配置模型后再发送。');
-    await api('send', {
+    const result = await api('send', {
       requestId, chatId, answerFrom, mode:previous.mode || 'default',
       providerId:prefs.active.id, model:prefs.active.model, baseUrl:prefs.active.baseUrl, protocol:prefs.active.protocol,
       readOnly:prefs.readOnly, effort:prefs.effort, fastMode:prefs.fastMode,
     });
+    if (result.id !== chatId) {
+      throw new Error('服务器未确认任务，请检查任务状态后重试');
+    }
     // The form sends a separate reply. Leave the composer text, mode and files alone.
     if (isCurrent()) void navigate().catch(report);
     refresh().catch(report);
@@ -1906,6 +1912,9 @@ async function submit(text, images, clear = true, files = tools.files, mode = to
     body.effort = prefs.effort;
     body.fastMode = prefs.fastMode;
     const result = await api('send',body);
+    if (typeof result.id !== 'string' || !/^[a-f0-9-]{36}$/.test(result.id)) {
+      throw new Error('服务器未确认任务，请检查任务状态后重试');
+    }
     compactNext.delete(body.chatId);
     failedRequest = null;
     if (clear) clearSubmitted(body,original);
@@ -1922,7 +1931,11 @@ async function submit(text, images, clear = true, files = tools.files, mode = to
     }
     refresh().catch(report);
   } catch (error) {
-    if (!error.status && navVersion === version) failedRequest = {...body,images:[...images],files:[...files]};
+    // A proxy error can arrive after the server accepted the message. Keep its
+    // request ID so a deliberate retry reconciles the accepted turn once.
+    if ((!error.status || error.status >= 500) && navVersion === version) {
+      failedRequest = {...body,images:[...images],files:[...files]};
+    }
     if (error.status === 409 || error.status === 403) prefs.sync().catch(report);
     report(error);
   } finally {

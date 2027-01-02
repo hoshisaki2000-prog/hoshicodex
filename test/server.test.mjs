@@ -84,7 +84,8 @@ async function fixture(t, { legacy = false, production = false, blockedSandbox =
           await response.body.cancel();
           return { status: response.status };
         }
-        const value = await response.json();
+        const value = response.headers.get('content-type')?.startsWith('application/json')
+          ? await response.json() : await response.text();
         if (response.headers.has('set-cookie')) cookie = response.headers.get('set-cookie').split(';')[0];
         return { status: response.status, data: value };
       },
@@ -410,6 +411,18 @@ test('fresh server setup, shared model policy and member isolation', async t => 
     assert.equal((await alice.request('files')).data.files.length, 1);
     assert.equal((await bob.request('files')).data.files.length, 0);
     assert.equal((await bob.request('file?path=../' + aliceId + '/workspace/private.txt')).status, 400);
+    assert.equal((await alice.request('file?path=private.txt&account=' + aliceId)).data, 'private-file');
+    assert.equal((await alice.request('file?path=private.txt')).data, 'private-file', 'existing file links remain compatible');
+    // A stale file sheet must not preview or download the new account's file
+    // with the same relative path after another tab changes the session cookie.
+    writeFileSync(join(site.home, 'users', bobId, 'workspace', 'private.txt'), 'bob-private-file');
+    assert.equal((await bob.request('file?path=private.txt&account=' + aliceId)).status, 401);
+    assert.equal((await bob.request('file?path=private.txt&account=' + bobId)).data, 'bob-private-file');
+    rmSync(join(site.home, 'users', bobId, 'workspace', 'private.txt'));
+    const imagePath = imageUrl.slice('/api/'.length);
+    assert.equal((await alice.request(imagePath + '?account=' + aliceId)).status, 200);
+    assert.equal((await alice.request(imagePath + '?account=' + bobId)).status, 401);
+    assert.equal((await bob.request(imagePath + '?account=' + aliceId)).status, 401);
     const record = JSON.parse(readFileSync(join(site.home, 'users', aliceId, '.codex', 'last-turn.json')));
     assert.equal(record.home, join(site.home, 'users', aliceId));
     assert.equal(record.codexHome, join(site.home, 'users', aliceId, '.codex'));
