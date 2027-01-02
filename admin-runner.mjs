@@ -1,6 +1,7 @@
 import { accessSync, constants, statSync } from 'node:fs';
 import { sandboxStatus } from './codex-sandbox.mjs';
 import { runTurn, runRootTurn } from './codex-bridge.mjs';
+import { inspectAdminComponents } from './admin-components.mjs';
 
 export const adminSocket = () => process.env.PANEL_ADMIN_SOCKET || '/run/hoshicodex-admin.sock';
 const pending = '管理员 Root 执行服务尚未启用，当前仍使用隔离执行环境。请在服务器安装管理员执行服务后重试，启用后无需重启网页服务。';
@@ -14,8 +15,11 @@ export function adminRuntime() {
     available = statSync(adminSocket()).isSocket();
     accessSync(adminSocket(), constants.R_OK | constants.W_OK);
   } catch { available = false; }
-  const adminRoot = { available, message: available
-    ? '管理员任务可以使用服务器 Root 权限；只读任务和成员任务继续隔离执行。' : pending };
+  const component = available ? inspectAdminComponents({ socketPath: adminSocket() }) : {};
+  const adminRoot = { available, updateRequired: component.updateRequired === true,
+    message: component.updateRequired
+      ? '检测到旧版 Root 执行组件，仍包含固定 31 分钟限制。请等管理员任务结束后，在服务器运行组件更新命令；网页更新不会替换此组件。'
+      : available ? '管理员任务可以使用服务器 Root 权限；只读任务和成员任务继续隔离执行。' : pending };
   return available
     ? { available: true, mode: 'admin-root', message: adminRoot.message, adminRoot, sandbox }
     : { ...sandbox, adminRoot };
@@ -38,6 +42,13 @@ export async function runAdminTurn({ sessionKey, ...turn }) {
     throw new Error('管理员登录状态已失效，请重新登录。');
   }
   const instructions = '本轮由已登录的管理员发起，使用服务器 Root 执行通道，可管理服务器文件、软件和系统服务。仅执行用户已授权的操作，先核实实际状态并验证结果；不要误报自己仍受成员工作区沙箱限制。';
-  return runRootTurn({ ...turn, instructions: [instructions, turn.instructions].filter(Boolean).join('\n\n') },
-    { socketPath: adminSocket(), sessionKey });
+  try {
+    return await runRootTurn({ ...turn, instructions: [instructions, turn.instructions].filter(Boolean).join('\n\n') },
+      { socketPath: adminSocket(), sessionKey });
+  } catch (error) {
+    if (error.cliExit?.category === 'cli_exit' && runtime.adminRoot.updateRequired) {
+      error.message += ' 检测到旧版管理员执行组件，请在设置中复制组件更新命令，更新后核对进度并继续。';
+    }
+    throw error;
+  }
 }

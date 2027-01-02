@@ -161,10 +161,40 @@ test('settings keeps focus on usable controls when navigating pages and search r
       await navigate('[data-tab="editor"]');
       await expectFocus('[data-tab="editor"]', 'visible desktop category stays focused');
     });
+    for (const state of [
+      { available: true, updateRequired: true, title: 'Root 组件待更新', message: '旧组件仍包含固定 31 分钟限制。' },
+      { available: true, updateRequired: false, title: 'Root 服务已启用', message: '管理员任务可以使用服务器 Root 权限。' },
+      { available: false, updateRequired: false, title: 'Root 服务未启用', message: '管理员 Root 执行服务尚未启用。' },
+    ]) {
+      await t.test('administrator can copy the component command when ' + state.title, async () => {
+        for (const width of [390, 1366]) {
+          await reset({ width, runtime: { mode: state.available ? 'admin-root' : 'standard', adminRoot: state } });
+          await evaluate('fixtureSettings.open("behavior")');
+          await settle();
+          const selector = '[data-setting="' + state.title + '"] button';
+          const visible = await evaluate(`(() => {
+            const row = document.querySelector('[data-setting="${state.title}"]');
+            const button = row?.querySelector('button');
+            return { message: row?.textContent, label: button?.textContent,
+              visible: !!button?.getClientRects().length, disabled: button?.disabled };
+          })()`);
+          assert.match(visible.message, new RegExp(state.message));
+          assert.equal(visible.label, state.available ? '复制更新命令' : '复制启用命令');
+          assert.equal(visible.visible, true);
+          assert.equal(visible.disabled, false);
+          await navigate(selector);
+          const copied = await evaluate(`({ commands: fixtureClipboard, hidden: document.querySelector('#prefs-status').hidden,
+            message: document.querySelector('#prefs-status').textContent })`);
+          assert.deepEqual(copied.commands, ['sudo /opt/hoshicodex/current/node/bin/node /opt/hoshicodex/current/admin-setup.mjs']);
+          assert.equal(copied.hidden, false);
+          assert.match(copied.message, state.available ? /请等管理员任务结束后在服务器终端运行/ : /请在服务器终端运行一次/);
+        }
+      });
+    }
     await call('Browser.close');
   });
 
-async function mount({ html, css }) {
+async function mount({ html, css, runtime = { mode: 'custom' } }) {
   document.documentElement.innerHTML = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, '');
   const style = document.createElement('style');
   style.textContent = css;
@@ -179,9 +209,12 @@ async function mount({ html, css }) {
   const icon = () => document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   document.querySelectorAll('[data-i]').forEach(node => node.replaceWith(icon()));
   $('#app').hidden = false;
+  globalThis.fixtureClipboard = [];
+  Object.defineProperty(navigator, 'clipboard', { configurable: true,
+    value: { async writeText(text) { fixtureClipboard.push(text); } } });
   const providers = [{ id: 'test-provider', name: 'Fixture provider', model: 'fixture-model', baseUrl: 'https://example.com/v1', keyHint: 'fixture', protocol: 'responses' }];
   const api = async path => path === 'providers' ? { providers, activeId: 'test-provider' } :
-    path === 'preferences' ? { effort: 'medium', fastMode: false, readOnly: false, instructions: '', runtime: { mode: 'custom' } } : {};
+    path === 'preferences' ? { effort: 'medium', fastMode: false, readOnly: false, instructions: '', runtime } : {};
   globalThis.fixtureSettings = createSettings({ $, el, icon, api,
     tools: { mode: 'default' }, openSheet() {}, option() {}, toast() {}, report() {}, logout() {}, onTheme() {} });
   fixtureSettings.setAccount({ id: 'fixture-owner', role: 'admin' });

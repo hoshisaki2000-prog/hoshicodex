@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { chmodSync, cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -39,7 +39,7 @@ async function eventually(check) {
   assert.fail('independent task did not reach expected state');
 }
 
-function fixture(t) {
+function fixture(t, { runTask = runTurn } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'hoshicodex-isolation-'));
   const bin = join(home, 'fake-codex');
   cpSync(new URL('./fixtures/isolation-codex.mjs', import.meta.url), bin);
@@ -58,7 +58,7 @@ function fixture(t) {
     isCurrent: () => true, openRelay, openTextRelay: openRelay };
   const options = { home, providers: { configured: () => true, current: () => provider },
     ApiError, authenticated: () => true, updates: { locked: () => false },
-    origin: 'https://panel.example', runTask: runTurn,
+    origin: 'https://panel.example', runTask,
     runtime: () => ({ available: true, mode: 'standard' }),
   };
   let space = createWorkspace(options);
@@ -147,6 +147,70 @@ test('task history distinguishes graceful shutdown and crash recovery from user 
   assert.equal(message.status, 'stopped');
   assert.equal(message.text, 'saved before crash');
   assert.equal(message.details.interruption, 'restart');
+});
+
+test('premature executor exit keeps safe diagnostics and completed progress after reload and restart', { timeout: 15_000 }, async t => {
+  let executions = 0;
+  const f = fixture(t, { runTask: async ({ cwd, onEvent }) => {
+    executions++;
+    writeFileSync(join(cwd, 'completed-before-exit.txt'), 'completed once\n', { flag: 'wx' });
+    onEvent({ type: 'delta', text: '已完成文件写入。' });
+    throw Object.assign(new Error('Codex 在完成回复前退出。'), { cliExit: {
+      category: 'cli_exit', transport: 'admin', phase: 'tool', exitCode: 143, signal: 'SIGTERM',
+      stderr: 'private-tool-output', relayToken: 'private-relay-token',
+      command: 'private-command', nested: { prompt: 'private-user-prompt' },
+    } });
+  } });
+  const chat = await f.send('preserve completed progress after executor exit');
+  const path = 'chats/' + chat.id;
+  await eventually(async () => (await f.request(path)).messages.at(-1).status === 'error');
+  const expected = { category: 'cli_exit', transport: 'admin', phase: 'tool', exitCode: 143, signal: 'SIGTERM' };
+  const first = (await f.request(path)).messages.at(-1);
+  assert.deepEqual(first.details.cliExit, expected);
+  assert.match(first.text, /已完成文件写入。/);
+  assert.match(first.text, /Codex 在完成回复前退出/);
+  assert.doesNotMatch(JSON.stringify(first), /private-/);
+  assert.deepEqual((await f.request(path + '/progress')).message.details.cliExit, expected);
+  await f.restart();
+  const restored = (await f.request(path)).messages.at(-1);
+  assert.equal(restored.status, 'error');
+  assert.equal(restored.text, first.text);
+  assert.deepEqual(restored.details.cliExit, expected);
+  assert.doesNotMatch(JSON.stringify(restored), /private-/);
+  assert.equal(readFileSync(join(f.home, 'workspace/completed-before-exit.txt'), 'utf8'), 'completed once\n');
+  assert.equal(executions, 1, 'reading or restoring diagnostics must not replay the failed task');
+});
+
+test('executor diagnostics reject unknown categories and unsafe optional values before saving history', { timeout: 15_000 }, async t => {
+  const valid = { category: 'cli_exit', transport: 'host', phase: 'reply' };
+  const cases = [
+    { value: { ...valid, exitCode: 'private-exit-code', signal: 'private-signal', stderr: 'private-stderr' }, expected: valid },
+    { value: { ...valid, exitCode: Number.MAX_SAFE_INTEGER + 1, signal: 'SIGTERM\nprivate-token' }, expected: valid },
+    { value: { ...valid, category: 'private-category' } },
+    { value: { ...valid, transport: 'private-transport' } },
+    { value: { ...valid, phase: 'private-phase' } },
+  ];
+  let next = 0;
+  const f = fixture(t, { runTask: async () => {
+    throw Object.assign(new Error('Codex 在完成回复前退出。'), { cliExit: cases[next++].value });
+  } });
+  const chats = [];
+  for (const scenario of cases) {
+    const chat = await f.send('reject untrusted executor diagnostics');
+    chats.push(chat);
+    const path = 'chats/' + chat.id;
+    await eventually(async () => (await f.request(path)).messages.at(-1).status === 'error');
+    const message = (await f.request(path)).messages.at(-1);
+    assert.deepEqual(message.details.cliExit, scenario.expected);
+    assert.doesNotMatch(JSON.stringify(message), /private-/);
+  }
+  await f.restart();
+  for (const [index, chat] of chats.entries()) {
+    const message = (await f.request('chats/' + chat.id)).messages.at(-1);
+    assert.deepEqual(message.details.cliExit, cases[index].expected);
+    assert.doesNotMatch(JSON.stringify(message), /private-/);
+  }
+  assert.equal(next, cases.length);
 });
 
 test('SSE isolates write, end, header and late errors and bounds slow clients', () => {

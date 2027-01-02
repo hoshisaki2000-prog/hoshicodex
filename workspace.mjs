@@ -4,6 +4,7 @@ import {
   readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { constants as osConstants } from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { createDot } from './dot.mjs';
@@ -493,6 +494,14 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         message.status = 'stopped';
       } else {
         message.status = 'error';
+        const exit = error.cliExit;
+        if (exit?.category === 'cli_exit' && ['host', 'admin', 'sandbox'].includes(exit.transport) &&
+            ['compaction', 'user_input', 'tool', 'reply'].includes(exit.phase)) {
+          message.details.cliExit = { category: 'cli_exit', transport: exit.transport, phase: exit.phase,
+            ...(Number.isSafeInteger(exit.exitCode) ? { exitCode: exit.exitCode } : {}),
+            ...(typeof exit.signal === 'string' && Object.hasOwn(osConstants.signals, exit.signal)
+              ? { signal: exit.signal } : {}) };
+        }
         if (error.sessionTurnLimitExceeded) message.details.sessionLimitReached = true;
         const upstream = upstreamReply(error);
         if (upstream) message.details.upstreamError = upstream;

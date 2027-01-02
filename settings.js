@@ -1167,10 +1167,11 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
       group('服务器状态',row(server.runtime.mode === 'text-only' ? '纯对话兼容模式' : '执行环境',server.runtime.message));
     }
     if (server.runtime?.adminRoot) {
-      group('管理员权限',row(server.runtime.adminRoot.available ? 'Root 服务已启用' : 'Root 服务未启用',server.runtime.adminRoot.message,
-        server.runtime.adminRoot.available ? undefined : btn('复制启用命令','copy',async () => {
+      const root = server.runtime.adminRoot;
+      group('管理员权限',row(root.updateRequired ? 'Root 组件待更新' : root.available ? 'Root 服务已启用' : 'Root 服务未启用',root.message,
+        btn(root.available ? '复制更新命令' : '复制启用命令','copy',async () => {
           await navigator.clipboard.writeText('sudo /opt/hoshicodex/current/node/bin/node /opt/hoshicodex/current/admin-setup.mjs');
-          notify('命令已复制，请在服务器终端运行一次');
+          notify(root.available ? '命令已复制，请等管理员任务结束后在服务器终端运行' : '命令已复制，请在服务器终端运行一次');
         })));
     }
     group('任务默认值',
