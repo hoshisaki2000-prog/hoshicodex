@@ -2,6 +2,7 @@ import {
   Activity, Circle, CircleDashed, CirclePause, FileDiff, FileMinus, FilePen,
   FilePlus, FileSymlink, UsersRound, createElement,
 } from 'lucide';
+import { reconcileChildren } from './dom-reconcile.mjs';
 
 const tabs = { activity: '活动', agents: '子智能体', changes: '文件变更' };
 const statusNames = { running: '进行中', completed: '已完成', failed: '失败', interrupted: '已停止' };
@@ -134,6 +135,7 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
   const sheet = $('#sheet');
   const dialog = $('#dialog');
   const expanded = new Map();
+  const deferred = new WeakMap();
   let activityMode = 'open';
   const received = new WeakMap();
   let ticker;
@@ -165,9 +167,17 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
       const open = expanded.get(key) ?? initiallyOpen;
       toggle.setAttribute('aria-expanded',String(open));
       content.hidden = !open;
+      if (open) fillContent(content);
     }
     update();
     return toggle;
+  }
+
+  function fillContent(content) {
+    const fill = deferred.get(content);
+    if (!fill) return;
+    deferred.delete(content);
+    fill();
   }
 
   function disclosure(key, content, initiallyOpen, ...header) {
@@ -257,6 +267,7 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
       const open = showActivity(toggle.dataset.running === 'true');
       toggle.setAttribute('aria-expanded',String(open));
       toggle.nextElementSibling.hidden = !open;
+      if (open) fillContent(toggle.nextElementSibling);
     }
   }
 
@@ -270,29 +281,28 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
     if (running || message.details.endedAt) header.append(running ? '已用时 ' : '用时 ',clock(message));
     else header.append(activity.length + ' 项活动');
     const key = 'work:' + message.id;
-    const toggle = toggleButton('turn-elapsed',key,body,showActivity(running),header);
-    toggle.dataset.key = key;
-    toggle.dataset.running = String(running);
     if (running || message.details.endedAt) {
       header.append(el('span','turn-total',' · ' + activity.length + ' 项活动'));
     }
-    const groups = batches(activity);
-    const end = historyLength(groups);
-    if (end) {
-      const earlier = groups.slice(0,end);
-      const events = earlier.flatMap(group => group.events);
-      const failures = events.filter(event => event.status === 'failed').length;
-      const label = el('span','','前 ' + events.length + ' 项活动');
-      if (failures) label.append(el('span','turn-failures',' · ' + failures + ' 项失败'));
-      const history = el('div','turn-history');
-      const more = toggleButton('turn-earlier','earlier:' + message.id,history,false,icon('history'),label);
-      // Avoid parsing old Markdown on every partial update of the current turn.
-      const fill = () => appendGroups(history,message,earlier);
-      if (history.hidden) more.addEventListener('click',fill,{once:true});
-      else fill();
-      body.append(more,history);
-    }
-    appendGroups(body,message,groups.slice(end));
+    deferred.set(body,() => {
+      const groups = batches(activity);
+      const end = historyLength(groups);
+      if (end) {
+        const earlier = groups.slice(0,end);
+        const events = earlier.flatMap(group => group.events);
+        const failures = events.filter(event => event.status === 'failed').length;
+        const label = el('span','','前 ' + events.length + ' 项活动');
+        if (failures) label.append(el('span','turn-failures',' · ' + failures + ' 项失败'));
+        const history = el('div','turn-history');
+        deferred.set(history,() => appendGroups(history,message,earlier));
+        const more = toggleButton('turn-earlier','earlier:' + message.id,history,false,icon('history'),label);
+        body.append(more,history);
+      }
+      appendGroups(body,message,groups.slice(end));
+    });
+    const toggle = toggleButton('turn-elapsed',key,body,showActivity(running),header);
+    toggle.dataset.key = key;
+    toggle.dataset.running = String(running);
     work.append(toggle,body);
     row.append(work);
   }
@@ -375,13 +385,48 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
 
   function sync(message) {
     if (dialog.open && view?.root.isConnected && view.messages.has(message.id)) {
-      const prior = view.messages.get(message.id);
       view.messages.set(message.id,message);
-      const changed = key => JSON.stringify(prior.details?.[key]) !== JSON.stringify(message.details?.[key]);
-      const stateChanged = prior.status !== message.status || prior.activity !== message.activity;
       updateTabs();
-      if (changed(view.tab) || (view.tab === 'activity' && (stateChanged || changed('agents')))) render();
+      // A selected batch or file should not redraw when another one changes.
+      // Compare only the updated turn; old turns can contain lengthy histories.
+      const signature = view.tab === 'agents' ? agentSignature() : messageSignature(message);
+      if (signature !== (view.tab === 'agents' ? view.signature : view.signatures.get(message.id))) render();
     }
+  }
+
+  function visibleTurns() {
+    return [...view.messages.values()].filter(m => m.details?.[view.tab]?.length ||
+      (view.tab === 'activity' && m.status === 'running'));
+  }
+
+  function timelineEvents(message) {
+    const events = message.details.activity || [];
+    if (view.batch === undefined) return events;
+    return batches(events).find(group => group.events.some(event =>
+      (event.seq ?? event.at) === view.batch))?.events;
+  }
+
+  function agentSignature() {
+    const agents = latestAgents(visibleTurns());
+    const selected = agents.get(view.item?.agentId);
+    // Timestamps order and label list entries, but aren't shown in a detail.
+    // Repeated waits can refresh them while the reader selects a result.
+    return JSON.stringify(selected
+      ? ['detail',selected.id,selected.name,selected.status,selected.task,selected.result]
+      : ['list',[...agents.values()].map(agent =>
+        [agent.id,agent.name,agent.status,agent.task,agent.updatedAt])]);
+  }
+
+  function messageSignature(m) {
+    const { tab, item } = view;
+    if (item) return m.id === item.messageId
+      ? JSON.stringify(m.details.changes?.find(f => f.path === item.path)) : undefined;
+    if (!m.details?.[tab]?.length && !(tab === 'activity' && m.status === 'running')) return undefined;
+    if (tab !== 'activity') return JSON.stringify([m.id,m.createdAt,m.details[tab]]);
+    const events = timelineEvents(m)?.map(event => [event,event.subject ||
+      (event.agentIds && agentNames(participants(m,[event])))]);
+    return JSON.stringify([m.id,m.createdAt,events,view.batch === undefined
+      ? [m.status,m.activity,Boolean(m.text),m.details.endedAt] : null]);
   }
 
   function append(row, message) {
@@ -400,46 +445,65 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
   }
 
   function timeline(message) {
-    const list = el('ol','turn-timeline');
-    let events = message.details.activity || [];
+    const events = timelineEvents(message);
     if (view.batch !== undefined) {
-      const group = batches(events).find(group => group.events.some(event => (event.seq ?? event.at) === view.batch));
-      if (!group) return el('p','note','这段活动已移出当前记录。');
-      events = group.events;
+      if (!events) return el('p','note','这段活动已移出当前记录。');
       view.batch = events.at(-1).seq ?? events.at(-1).at;
     }
-    for (const event of events) {
-      const line = el('li');
-      line.dataset.status = event.status || 'recorded';
-      const body = el('div','turn-event');
-      if (event.kind === 'commentary') {
-        body.append(markdown(event.text));
-      } else {
-        body.append(event.text);
-        const subject = event.subject || (event.agentIds && agentNames(participants(message,[event])));
-        if (subject) body.append(el('bdi','turn-subject',subject));
-        if (event.status) {
-          const meta = el('div','turn-event-meta',statusNames[event.status]);
-          if (event.endedAt || event.status === 'running') meta.append(' · ',clock(message,event));
-          if (event.exitCode) meta.append(' · 退出码 ' + event.exitCode);
-          body.append(meta);
-        }
-      }
-      line.append(body);
-      if (event.at) line.append(el('time','',timeOfDay.format(event.at)));
-      list.append(line);
-    }
+    // Snapshots contain the full activity history. Keep unchanged entries
+    // connected instead of parsing their Markdown again on each tool update.
+    const previous = view.timelines.get(message.id);
+    const list = previous?.list || el('ol','turn-timeline');
+    const entries = new Map();
+    const nodes = [];
+    const entry = (key, data, build) => {
+      const signature = JSON.stringify(data);
+      const prior = previous?.entries.get(key);
+      const node = prior?.signature === signature ? prior.node : build();
+      entries.set(key,{ signature, node });
+      nodes.push(node);
+    };
+    events.forEach((event,index) => {
+      const subject = event.subject || (event.agentIds && agentNames(participants(message,[event])));
+      entry(event.seq ?? event.at ?? index,[event,subject],() => timelineEvent(message,event,subject));
+    });
     if (view.batch === undefined && message.status === 'running' && !events.some(e => e.status === 'running')) {
-      const current = el('li');
-      current.dataset.status = 'running';
-      const label = el('div','turn-event',message.activity || (message.text ? '正在回复' : '正在处理'));
-      const elapsed = el('div','turn-event-meta','已用时 ');
-      elapsed.append(clock(message));
-      label.append(elapsed);
-      current.append(label);
-      list.append(current);
+      const label = message.activity || (message.text ? '正在回复' : '正在处理');
+      entry('current',label,() => {
+        const current = el('li');
+        current.dataset.status = 'running';
+        const body = el('div','turn-event',label);
+        const elapsed = el('div','turn-event-meta','已用时 ');
+        elapsed.append(clock(message));
+        body.append(elapsed);
+        current.append(body);
+        return current;
+      });
     }
+    reconcileChildren(list,nodes);
+    view.timelines.set(message.id,{ list, entries });
     return list;
+  }
+
+  function timelineEvent(message, event, subject) {
+    const line = el('li');
+    line.dataset.status = event.status || 'recorded';
+    const body = el('div','turn-event');
+    if (event.kind === 'commentary') {
+      body.append(markdown(event.text));
+    } else {
+      body.append(event.text);
+      if (subject) body.append(el('bdi','turn-subject',subject));
+      if (event.status) {
+        const meta = el('div','turn-event-meta',statusNames[event.status]);
+        if (event.endedAt || event.status === 'running') meta.append(' · ',clock(message,event));
+        if (event.exitCode) meta.append(' · 退出码 ' + event.exitCode);
+        body.append(meta);
+      }
+    }
+    line.append(body);
+    if (event.at) line.append(el('time','',timeOfDay.format(event.at)));
+    return line;
   }
 
   function showAgents(root, messages) {
@@ -589,8 +653,7 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
     const { root, messages, tab, item } = view;
     const scrollTop = sheet.scrollTop;
     const scrollLeft = root.querySelector('.turn-diff')?.scrollLeft || 0;
-    const turns = [...messages.values()].filter(m => m.details?.[tab]?.length ||
-      (tab === 'activity' && m.status === 'running'));
+    const turns = visibleTurns();
     // The newest turn is first. Follow its tail unless the reader scrolled
     // up, and anchor earlier turns when a growing timeline pushes them down.
     const tailOffset = () => {
@@ -601,25 +664,31 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
     const oldTail = tailOffset();
     const follow = !direction && tab === 'activity' && turns.at(-1)?.status === 'running'
       && (oldTail ?? 0) <= 28;
-    root.replaceChildren();
+    const children = [];
+    const collect = fill => {
+      const fragment = document.createDocumentFragment();
+      fill(fragment);
+      return [...fragment.childNodes];
+    };
     if (item) {
-      root.append(action('turn-back',() => {
+      view.back ??= action('turn-back',() => {
         view.item = null;
         render('back');
         sheet.scrollTop = view.top;
-      },icon('back'),'返回列表'));
+      },icon('back'),'返回列表');
+      children.push(view.back);
     }
     if (!turns.length) {
       const [shape, text] = empty[tab];
       const box = el('div','turn-empty',text);
       box.prepend(glyph(shape));
-      root.append(box);
+      children.push(box);
     } else if (tab === 'agents') {
-      showAgents(root,turns);
+      children.push(...collect(target => showAgents(target,turns)));
     } else if (item) {
       const file = messages.get(item.messageId).details.changes?.find(f => f.path === item.path);
-      if (file) showDiff(root,file);
-      else root.append(el('p','note','此文件已从变更列表移除。'));
+      if (file) children.push(...collect(target => showDiff(target,file)));
+      else children.push(el('p','note','此文件已从变更列表移除。'));
     } else {
       for (const m of turns.reverse()) {
         if (turns.length > 1 || tab === 'changes') {
@@ -629,14 +698,18 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
             : when(m.createdAt));
           if (tab === 'changes') heading.append(stats(m.details.changes));
           else if (m.details.endedAt || m.status === 'running') heading.append(clock(m));
-          root.append(heading);
+          children.push(heading);
         }
-        root.append(tab === 'changes' ? filesFor(m,false) : timeline(m));
+        children.push(tab === 'changes' ? filesFor(m,false) : timeline(m));
       }
       if (view.batch !== undefined) {
-        root.append(action('turn-all',() => open([...messages.values()]),'查看本轮全部活动',icon('right')));
+        view.all ??= action('turn-all',() => open([...messages.values()]),'查看本轮全部活动',icon('right'));
+        children.push(view.all);
       }
     }
+    reconcileChildren(root,children);
+    if (tab === 'agents') view.signature = agentSignature();
+    else view.signatures = new Map([...messages.values()].map(m => [m.id,messageSignature(m)]));
     sheet.scrollTop = scrollTop;
     if (follow) {
       const next = tailOffset();
@@ -668,6 +741,7 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
     const root = el('div','turn-view');
     view = {
       root, tab, batch, positions: {}, wrap: document.documentElement.classList.contains('wrap-diff'),
+      timelines: new Map(),
       messages: new Map(turns.map(m => [m.id,m])),
       rounds: new Map(turns.map((m,i) => [m.id,i + 1])),
     };

@@ -184,7 +184,10 @@ export function createDot({ $, el, button, icon, action, api, report, toast, mob
         if (row && data.text) {
           const current = rows.find(item => item.seq === data.seq);
           if (current) current.text = data.text;
-          row.querySelector('.dot-body').replaceChildren(markdown(data.text));
+          const body = row.querySelector('.dot-body');
+          const answer = body.querySelector(':scope > .text');
+          if (answer) markdown(data.text, answer);
+          else body.replaceChildren(markdown(data.text));
           if (follow) timeline.scrollTop = timeline.scrollHeight;
         }
       }

@@ -126,6 +126,10 @@
 .dot-colors .orb { --size: 27px; }
 .dot-prefs textarea { line-height: 1.6; }
 .dot-prefs .dot-note { overflow-wrap: anywhere; }
+.dot-prefs :is(input,textarea,select):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
 @media (hover:hover) {
   .dot-card:hover, #dot-suggestions button:hover, #dot-page .dot-header .icon:hover { background: var(--hover); }
 }

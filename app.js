@@ -11,7 +11,9 @@ import {
   GitBranch, ThumbsUp, ThumbsDown, Share2, Quote, Maximize2, WrapText, House, CirclePause, Inbox,
   Sparkles, NotebookPen, Bell, MessagesSquare, Infinity as InfinityIcon, Zap
 } from 'lucide';
-import { marked } from 'marked';
+import { markdownBlocks } from './markdown-blocks.mjs';
+import { reconcileChildren } from './dom-reconcile.mjs';
+import { initSidebar } from './sidebar.js';
 import DOMPurify from 'dompurify';
 import { setupSilk } from './silk.js';
 import { openFiles } from './workspace-files.js';
@@ -26,6 +28,7 @@ import { fetchJSON } from './fetch-json.js';
 import { compactAt, hasFailedCompaction } from './context-policy.mjs';
 
 const $ = selector => document.querySelector(selector);
+const markdownStates = new WeakMap();
 const elements = {
   arrowRight: ArrowRight, up: ArrowUp, down: ArrowDown, chevron: ChevronDown, back: ChevronLeft,
   archive: Archive, pin: Pin, unpin: PinOff, restore: ArchiveRestore, sidebar: PanelLeft,
@@ -59,6 +62,7 @@ const input = $('#prompt');
 const composer = $('#composer');
 const dock = $('#dock');
 const send = $('#send');
+initSidebar({ app, side: $('#side'), main: app.querySelector('main'), mobile });
 let signedIn = false;
 let authState = {};
 let authMode = 'login';
@@ -482,7 +486,7 @@ async function navigate() {
     chat = data.chat;
     messages = data.messages;
     setHeader();
-    $('#messages').replaceChildren(...messages.map(makeMessage));
+    $('#messages').replaceChildren(...messages.map((message, index) => makeMessage(message, index)));
     syncSend();
     if (target?.messageId) jumpTo(target);
     else if (readingPositions.has(id)) {
@@ -552,13 +556,20 @@ function watch(id) {
     if (sameSteps) {
       details.sync(message);
       if (message.text !== previous.text) {
-        row.querySelector(':scope > .text')?.remove();
-        const anchor = row.querySelector('.turn-work') || row.querySelector('.message-info');
-        if (message.text) row.insertBefore(markdown(message.text),anchor?.nextSibling || row.firstChild);
+        const answer = row.querySelector(':scope > .text');
+        if (!message.text) answer?.remove();
+        else if (answer) markdown(message.text, answer);
+        else {
+          const anchor = row.querySelector('.turn-work') || row.querySelector('.message-info');
+          row.insertBefore(markdown(message.text),anchor?.nextSibling || row.firstChild);
+        }
       }
       updateLive(row,message);
     } else {
-      row.replaceWith(makeMessage(message, messages.length - 1));
+      const answer = row.querySelector(':scope > .text');
+      const updated = makeMessage(message, messages.length - 1, answer);
+      const nodes = [...updated.childNodes].map(node => node === updated.answerAnchor ? answer : node);
+      reconcileChildren(row, nodes);
     }
     if (follow) toEnd();
     else if (!nearEnd()) updateJump(true,true);
@@ -1114,16 +1125,32 @@ document.onkeydown = e => {
 };
 
 
-function markdown(source) {
-  const box = el('div','text');
-  const html = marked.parse(source, {gfm:true,breaks:true});
+function markdown(source, box = el('div','text')) {
+  const previous = markdownStates.get(box);
+  const next = markdownBlocks(source, previous);
+  if (next === previous) return box;
+  for (const block of previous?.blocks.slice(next.retained) || []) {
+    for (const node of block.nodes) node.remove();
+  }
+  const fragment = document.createDocumentFragment();
+  for (const block of next.blocks.slice(next.retained)) {
+    const content = markdownBlock(block.html);
+    block.nodes = [...content.childNodes];
+    fragment.append(content);
+  }
+  box.append(fragment);
+  markdownStates.set(box, next);
+  return box;
+}
+
+function markdownBlock(html) {
   const safe = DOMPurify.sanitize(html,{
     RETURN_DOM_FRAGMENT:true,
     ALLOWED_TAGS:['p','span','strong','em','del','code','pre','blockquote','ul','ol','li','h1','h2','h3','h4','h5','h6','br','hr','a','table','thead','tbody','th','tr','td','sup','sub','b','i','details','summary'],
     ALLOWED_ATTR:['href','class','start'],
     ALLOW_DATA_ATTR:false
   });
-  box.append(safe);
+  const box = safe;
   for (const link of box.querySelectorAll('a')) {
     const href = link.getAttribute('href') || '';
     const prefix = (prefs.workspace || '/var/lib/hoshicodex/workspace') + '/';
@@ -1305,7 +1332,7 @@ function taskStatus(row, message) {
   row.append(status);
 }
 
-function makeMessage(m, index) {
+function makeMessage(m, index, existingAnswer) {
   const row = el('section','message ' + m.role);
   if (m.role === 'user') {
     if (modes[m.mode]) {
@@ -1353,8 +1380,13 @@ function makeMessage(m, index) {
     row.append(meta);
   }
   details.progress(row,m);
-  const answer = m.text ? markdown(m.text) : null;
-  if (answer) row.append(answer);
+  const answer = m.text ? markdown(m.text, existingAnswer || undefined) : null;
+  if (answer) {
+    if (existingAnswer) {
+      row.answerAnchor = document.createComment('answer');
+      row.append(row.answerAnchor);
+    } else row.append(answer);
+  }
   details.append(row,m);
   taskStatus(row,m);
   if (m.status === 'running') {
