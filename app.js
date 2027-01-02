@@ -26,6 +26,7 @@ import { createDot } from './dot-ui.js';
 import { watchViewport } from './viewport.js';
 import { fetchJSON } from './fetch-json.js';
 import { compactAt, hasFailedCompaction } from './context-policy.mjs';
+import { createUserInput } from './user-input.js';
 
 const $ = selector => document.querySelector(selector);
 const markdownStates = new WeakMap();
@@ -103,6 +104,7 @@ const decorateTask = bindTaskSwipe({
   change: (item,patch) => change(item,patch).catch(report),
 });
 const details = createDetails({ $, el, icon, button, openSheet, markdown });
+const userInput = createUserInput({ api, onAnswered:id => { if (chat?.id === id) currentStream?.sync(); } });
 const tools = createTools({ textOnly: () => prefs.textOnly, $, el, button, icon, openSheet, option, toast, input, resizeInput, addImages,
   runAction: name => actions[name]() });
 const prefs = createSettings({ $, el, icon, api, openSheet, option, toast, report, tools,
@@ -211,6 +213,7 @@ function showLogin(state = authState) {
   listVersion++;
   currentStream?.close();
   dot.reset();
+  userInput.reset();
   dotDraft = null;
   destination = null;
   dialog.close();
@@ -564,7 +567,7 @@ function watch(id) {
     const row = $('#messages').lastElementChild;
     // Keep progress buttons in place while the final answer streams. Replacing
     // a button between touchstart and touchend can swallow the tap on phones.
-    const sameSteps = message.status === 'running' && ['activity','agents','steps','changes','policy','persistence','compactions'].every(
+    const sameSteps = message.status === 'running' && ['activity','agents','steps','changes','policy','persistence','compactions','userInput'].every(
       key => JSON.stringify(previous.details[key]) === JSON.stringify(message.details[key])
     );
     if (sameSteps) {
@@ -581,8 +584,10 @@ function watch(id) {
       updateLive(row,message);
     } else {
       const answer = row.querySelector(':scope > .text');
-      const updated = makeMessage(message, messages.length - 1, answer);
-      const nodes = [...updated.childNodes].map(node => node === updated.answerAnchor ? answer : node);
+      const question = row.querySelector(':scope > .user-input');
+      const updated = makeMessage(message, messages.length - 1, answer, question);
+      const nodes = [...updated.childNodes].map(node => node === updated.answerAnchor ? answer :
+        node === updated.userInputAnchor ? question : node);
       reconcileChildren(row, nodes);
     }
     if (follow) toEnd();
@@ -1278,6 +1283,7 @@ function duration(ms) {
 
 function activityLabel(message) {
   const { live, activity } = message;
+  if (message.details.userInput || live?.source === 'input') return '等待你选择后继续';
   const label = activity || (message.text ? '正在回复' : '正在处理');
   if (!live) return label;
   if (live.source === 'compact') return message.details.compactions?.at(-1)?.reason || '正在整理上下文';
@@ -1346,7 +1352,7 @@ function taskStatus(row, message) {
   row.append(status);
 }
 
-function makeMessage(m, index, existingAnswer) {
+function makeMessage(m, index, existingAnswer, existingInput) {
   const row = el('section','message ' + m.role);
   if (m.role === 'user') {
     if (modes[m.mode]) {
@@ -1403,6 +1409,13 @@ function makeMessage(m, index, existingAnswer) {
   }
   details.append(row,m);
   taskStatus(row,m);
+  const question = userInput.render(chat?.id,m);
+  if (question) {
+    if (question === existingInput) {
+      row.userInputAnchor = document.createComment('user-input');
+      row.append(row.userInputAnchor);
+    } else row.append(question);
+  }
   if (m.status === 'running') {
     const activity = el('div','activity live-status');
     activity.append(el('i','live-pulse'),el('span','live-label'));

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { retryAfter, withUpstreamRetry } from '../upstream-retry.mjs';
+import { retryAfter, upstreamRetryStatus, withUpstreamRetry } from '../upstream-retry.mjs';
 
 const transient = (extra = {}) => Object.assign(new Error('temporary'), { retryable: true, ...extra });
 
@@ -38,6 +38,102 @@ test('a long Retry-After ends promptly instead of sleeping through a provider ou
   await assert.rejects(withUpstreamRetry(async () => { calls++; throw transient({ retryAfterMs: 60_000 }); },
     { sleep: async () => assert.fail('must not wait') }), error => error.upstreamRetryExhausted === true);
   assert.equal(calls, 1);
+});
+
+test('temporary rate limits can recover beyond three attempts with increasing bounded waits', async () => {
+  let calls = 0, clock = 0;
+  const waits = [], notices = [];
+  const result = await withUpstreamRetry(async () => {
+    calls++;
+    if (calls < 5) throw transient({ rateLimited: true });
+    return 'recovered';
+  }, { now: () => clock, sleep: async ms => { clock += ms; waits.push(ms); },
+    onRetry: value => notices.push(value) });
+  assert.equal(result, 'recovered');
+  assert.equal(calls, 5);
+  assert.deepEqual(waits, [2000, 4000, 8000, 16000]);
+  assert.deepEqual(notices.map(({ attempt, maxAttempts, kind }) => [attempt, maxAttempts, kind]),
+    [[2, 5, 'rate_limit'], [3, 5, 'rate_limit'], [4, 5, 'rate_limit'], [5, 5, 'rate_limit']]);
+});
+
+test('rate limits honor a longer Retry-After within the original request budget', async () => {
+  let calls = 0, clock = 0;
+  const waits = [];
+  await withUpstreamRetry(async () => {
+    if (++calls === 1) throw transient({ rateLimited: true, retryAfterMs: 45_000 });
+    return 'recovered';
+  }, { now: () => clock, sleep: async ms => { clock += ms; waits.push(ms); } });
+  assert.equal(calls, 2);
+  assert.deepEqual(waits, [45_000]);
+});
+
+test('persistent rate limits stop after five attempts without restarting the task', async () => {
+  let calls = 0, clock = 0;
+  await assert.rejects(withUpstreamRetry(async () => {
+    calls++;
+    throw transient({ rateLimited: true });
+  }, { now: () => clock, sleep: async ms => { clock += ms; } }),
+  error => error.rateLimited && error.upstreamRetryExhausted);
+  assert.equal(calls, 5);
+  assert.equal(clock, 30_000);
+});
+
+test('rate-limit cooldowns cannot outlive the remaining absolute budget', async () => {
+  for (const retryAfterMs of [45_000, 60_000, 90_000]) {
+    let calls = 0, clock = 0;
+    await assert.rejects(withUpstreamRetry(async () => {
+      calls++;
+      clock += 20_000;
+      throw transient({ rateLimited: true, retryAfterMs });
+    }, { now: () => clock, sleep: async () => assert.fail('must not wait beyond the deadline') }),
+    error => error.rateLimited && error.upstreamRetryExhausted);
+    assert.equal(calls, 1);
+  }
+});
+
+test('quota failures do not wait or consume the rate-limit allowance', async () => {
+  let calls = 0;
+  const error = Object.assign(new Error('quota'), { retryable: false, quotaExceeded: true });
+  await assert.rejects(withUpstreamRetry(async () => { calls++; throw error; },
+    { sleep: async () => assert.fail('quota cannot recover through retries') }), error);
+  assert.equal(calls, 1);
+});
+
+test('canceling a rate-limit cooldown prevents the pending request from being replayed', async () => {
+  const control = new AbortController();
+  let calls = 0;
+  await assert.rejects(withUpstreamRetry(async () => {
+    calls++;
+    throw transient({ rateLimited: true, retryAfterMs: 45_000 });
+  }, { signal: control.signal, onRetry() { control.abort(); } }), { name: 'AbortError' });
+  assert.equal(calls, 1);
+});
+
+test('the same deadline cancels a cooldown with a retry timeout rather than a user stop', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let waiting;
+  const ready = new Promise(resolve => { waiting = resolve; });
+  const done = withUpstreamRetry(async () => { throw transient({ rateLimited: true, retryAfterMs: 45_000 }); }, {
+    now: () => 0,
+    sleep(ms, stop) {
+      waiting();
+      return new Promise((resolve, reject) => stop.addEventListener('abort', () => reject(stop.reason), { once: true }));
+    },
+  });
+  const rejected = assert.rejects(done, error => error.upstreamRetryExhausted === true && error.name !== 'AbortError');
+  await ready;
+  t.mock.timers.tick(60_000);
+  await rejected;
+});
+
+test('retry status distinguishes rate-limit waits and reports bounded safe counts', () => {
+  assert.equal(upstreamRetryStatus({ kind: 'rate_limit', attempt: 4, maxAttempts: 5, delayMs: 8500 }),
+    '提供商暂时限流，等待9秒后重试（第4/5次）');
+  assert.equal(upstreamRetryStatus({ attempt: 3, maxAttempts: 3, delayMs: 2000 }),
+    '上游暂时不可用，正在进行第三次尝试，共三次');
+  assert.equal(upstreamRetryStatus({ kind: 'rate_limit', attempt: 'private', maxAttempts: Infinity, delayMs: 'secret' }),
+    '提供商暂时限流，等待2秒后重试（第2/3次）');
+  assert.equal(upstreamRetryStatus(null), '上游暂时不可用，正在进行第二次尝试，共三次');
 });
 
 test('the total budget interrupts a stalled attempt and includes previous attempt time', async t => {

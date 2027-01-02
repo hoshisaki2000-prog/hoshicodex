@@ -9,6 +9,9 @@ import { codexCommand, sandboxStatus } from './codex-sandbox.mjs';
 import { runTextTurn } from './text-runner.mjs';
 import { compactAt, compactAfterCalls } from './context-policy.mjs';
 import { agentThreads } from './agent-policy.mjs';
+import { randomUUID } from 'node:crypto';
+import { normalizeUserInputQuestions, validateUserInputAnswers } from './user-input.mjs';
+import { upstreamRetryStatus } from './upstream-retry.mjs';
 
 const clientInfo = { name: 'hoshicodex', title: 'HoshiCodex', version };
 class ReconnectTimeoutError extends Error {}
@@ -61,7 +64,7 @@ function denyRequest({ id, method }) {
     case 'mcpServer/elicitation/request':
       return { id, result: { action: 'decline', content: null, _meta: null } };
     case 'item/tool/requestUserInput':
-      return { id, result: { answers: {} } };
+      return { id, error: { code: -32000, message: 'User input request is unavailable for this turn' } };
     default:
       return { id, error: { code: -32601, message: 'Unsupported client request' } };
   }
@@ -187,7 +190,7 @@ async function executeTurn({
   cwd, threadId, prompt = '', images = [], model, effort, fastMode, onEvent, signal, relay,
   readOnly = false, ephemeral = false, codexHome, mode, messages = [], home = process.env.HOME,
   rootAccess, legacyHostSocket, contextUsage, autoCompact = 'adaptive', compactFirst = false, setProgressRequest,
-  sessionLimit, contextCalls, maxThreads,
+  sessionLimit, contextCalls, maxThreads, setUserInputRequest,
 }) {
   const planning = mode === 'plan';
   const manageContext = Boolean(threadId) && !ephemeral && validContextUsage(contextUsage);
@@ -229,6 +232,7 @@ async function executeTurn({
   // credentials enter the CLI's command line, environment, session, or tool calls.
   const args = ['app-server', '--listen', 'stdio://',
     '-c', 'model_provider="panel"',
+    '-c', 'features.default_mode_request_user_input=true',
     '-c', 'agents.max_threads=' + agentThreads(maxThreads), '-c', 'agents.max_depth=1',
     '-c', 'model_providers.panel={name="Codex Web",wire_api="responses",base_url="' +
       relay.url + '",env_key="CODEX_PANEL_SESSION",request_max_retries=1,stream_max_retries=1}',
@@ -279,6 +283,84 @@ async function executeTurn({
   let nextRequestId = 100;
   let progressRequest;
   let idleTimer;
+  const userInputRequests = new Map();
+  let turnTimer;
+  let turnTimerStarted;
+  let turnTimeRemaining = 30 * 60_000;
+
+  function resumeTurnTimer() {
+    if (stopping || userInputRequests.size || turnTimer) return;
+    turnTimerStarted = Date.now();
+    turnTimer = setTimeout(() => finish(new Error('本轮处理超时，已停止生成。'), true), turnTimeRemaining);
+  }
+
+  function pauseTurnTimer() {
+    if (!turnTimer) return;
+    clearTimeout(turnTimer);
+    turnTimer = undefined;
+    turnTimeRemaining = Math.max(1, turnTimeRemaining - (Date.now() - turnTimerStarted));
+  }
+
+  function publishUserInput() {
+    const request = userInputRequests.values().next().value;
+    setUserInputRequest?.(request || null);
+    onEvent({ type: 'userInput', request: request ? {
+      requestId: request.requestId, questions: request.questions,
+    } : null });
+  }
+
+  function clearUserInputs() {
+    if (!userInputRequests.size) return;
+    userInputRequests.clear();
+    publishUserInput();
+  }
+
+  function removeUserInput(key, answered = false) {
+    const first = userInputRequests.keys().next().value;
+    if (!userInputRequests.delete(key)) return;
+    if (first === key) publishUserInput();
+    if (!userInputRequests.size && !stopping) {
+      visibleProgress();
+      resumeTurnTimer();
+      setProgressRequest?.(requestProgress);
+      onEvent({ type: 'status', text: answered ? '已收到选择，正在继续处理' : '问题已结束，正在继续处理' });
+    }
+  }
+
+  function userInputRequest(message) {
+    const { id, params } = message;
+    const questions = normalizeUserInputQuestions(params?.questions);
+    if (!questions || !['number', 'string'].includes(typeof id) ||
+        (typeof id === 'number' && !Number.isSafeInteger(id)) || stopping || !turnId || compacting || automaticCompaction ||
+        params.threadId !== activeThread || params.turnId !== turnId || userInputRequests.size >= 8) {
+      send(denyRequest(message));
+      return;
+    }
+    const key = typeof id + ':' + id;
+    if (userInputRequests.has(key)) return;
+    const request = {
+      requestId: randomUUID(), questions,
+      respond(answers) {
+        if (stopping || userInputRequests.get(key) !== request ||
+            userInputRequests.keys().next().value !== key || params.turnId !== turnId) return false;
+        const normalized = validateUserInputAnswers(questions, answers);
+        if (!normalized || !child.stdin.writable) return false;
+        send({ id, result: { answers: normalized } });
+        removeUserInput(key, true);
+        return true;
+      },
+    };
+    userInputRequests.set(key, request);
+    pauseTurnTimer();
+    clearTimeout(startTimer);
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
+    reconnected(false);
+    setProgressRequest?.(null);
+    resolveProgress();
+    if (userInputRequests.size === 1) publishUserInput();
+    onEvent({ type: 'status', text: '等待你的选择' });
+  }
 
   function send(message) {
     if (child.stdin.writable) child.stdin.write(JSON.stringify(message) + '\n');
@@ -294,7 +376,7 @@ async function executeTurn({
   // Only steer the exact active turn. A late acknowledgement, rejection or
   // transport failure must not end the underlying job or start another one.
   function requestProgress() {
-    if (stopping || !turnId || progressRequest || compacting || automaticCompaction || reconnectTimer || idleTimer) return false;
+    if (stopping || !turnId || userInputRequests.size || progressRequest || compacting || automaticCompaction || reconnectTimer || idleTimer) return false;
     const id = nextRequestId++;
     return new Promise(resolve => {
       progressRequest = { id, turnId, resolve, timer: setTimeout(resolveProgress, 6000) };
@@ -327,6 +409,7 @@ async function executeTurn({
   function finish(error, interrupt = false) {
     if (stopping) return;
     stopping = true;
+    clearUserInputs();
     setProgressRequest?.(null);
     resolveProgress();
     clearTimeout(idleTimer);
@@ -437,7 +520,7 @@ async function executeTurn({
   }
 
   function beginCompaction(reason, beforePrompt = false) {
-    if (stopping || compacting || !contextRecoveryAvailable()) return false;
+    if (stopping || userInputRequests.size || compacting || !contextRecoveryAvailable()) return false;
     recovered = true;
     preemptiveRecoveryReady = false;
     compacting = { beforePrompt, turnId: undefined, acknowledged: false, completed: false };
@@ -521,6 +604,7 @@ async function executeTurn({
             // as well as the process defaults above.
             'agents.max_threads': agentThreads(maxThreads),
             'agents.max_depth': 1,
+            'features.default_mode_request_user_input': true,
             ...(manageContext ? { model_auto_compact_token_limit: compactAt(contextUsage, autoCompact),
               model_auto_compact_token_limit_scope: 'total' } : {}),
             sandbox_workspace_write: {
@@ -573,11 +657,15 @@ async function executeTurn({
     }
     const notificationTurn = params.turnId || params.turn?.id;
     if (notificationTurn && retiredTurns.has(notificationTurn)) return;
+    if (method === 'serverRequest/resolved') {
+      removeUserInput(typeof params.requestId + ':' + params.requestId);
+      return;
+    }
     if (method === 'thread/status/changed') {
       if (params.status?.type === 'active') {
         clearTimeout(idleTimer);
         idleTimer = undefined;
-      } else if (params.status?.type === 'idle' && turnId && !compacting && !automaticCompaction && !idleTimer) {
+      } else if (params.status?.type === 'idle' && turnId && !userInputRequests.size && !compacting && !automaticCompaction && !idleTimer) {
         // A missing terminal notification can otherwise leave a finished
         // thread looking busy until the thirty-minute turn limit.
         idleTimer = setTimeout(() => {
@@ -692,7 +780,7 @@ async function executeTurn({
         break;
       case 'error':
         if (params.willRetry) {
-          if (!reconnectTimer) {
+          if (!userInputRequests.size && !reconnectTimer) {
             onEvent({ type: 'status', text: '正在重新连接 Codex' });
             reconnectTimer = setTimeout(() => finish(new ReconnectTimeoutError(
               '重新连接 Codex 超时，已停止本轮。已完成的操作会保留，请稍后重试。'), true), 120_000);
@@ -746,13 +834,12 @@ async function executeTurn({
   const relayRetry = event => {
     if (stopping) return;
     upstreamRetrying = true;
-    const attempt = event.detail?.attempt === 3 ? '三' : '二';
-    onEvent({ type: 'status', text: '上游暂时不可用，正在进行第' + attempt + '次尝试，共三次' });
+    onEvent({ type: 'status', text: upstreamRetryStatus(event.detail) });
   };
   const disconnect = () => finish(compacting || automaticCompaction ? compactionFailure(undefined,
     '压缩时 Codex 连接中断。已完成的操作会保留，可以换新会话接续任务。') : new Error('Codex 连接意外中断。'));
   startTimer = setTimeout(() => finish(new Error('Codex 启动超时。'), true), 60_000);
-  const turnTimer = setTimeout(() => finish(new Error('本轮处理超时，已停止生成。'), true), 30 * 60_000);
+  resumeTurnTimer();
   signal?.addEventListener('abort', abort, { once: true });
   relay.failureSignal?.addEventListener('abort', relayFailure, { once: true });
   relay.progressEvents?.addEventListener('progress', relayProgress);
@@ -772,6 +859,7 @@ async function executeTurn({
         return;
       }
       if (message.id == null) notification(message);
+      else if (message.method === 'item/tool/requestUserInput') userInputRequest(message);
       else if (message.method) send(denyRequest(message));
       else response(message);
     } catch {
@@ -786,6 +874,7 @@ async function executeTurn({
     send({ id: 1, method: 'initialize', params: { clientInfo, capabilities } });
   }
   await closed;
+  clearUserInputs();
   clearTimeout(idleTimer);
   setProgressRequest?.(null);
   resolveProgress();

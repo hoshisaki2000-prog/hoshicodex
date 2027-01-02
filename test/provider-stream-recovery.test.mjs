@@ -9,7 +9,7 @@ import { setImmediate } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { PassThrough, Readable, Writable } from 'node:stream';
 import { test } from 'node:test';
-import { createProviders } from '../providers.mjs';
+import { createProviders, upstreamError } from '../providers.mjs';
 import { ApiError } from '../http.mjs';
 
 const frame = event => 'data: ' + JSON.stringify(event) + '\n\n';
@@ -36,10 +36,11 @@ async function fixture(t, respond) {
         next(Object.assign(new Error('private upstream transport diagnostic'), { code: response.requestError }));
         return;
       }
-      upstream = response.stream || Readable.from(response.chunks || success());
+      upstream = response.stream || Readable.from((response.chunks || success()).map(chunk =>
+        typeof chunk === 'string' ? Buffer.from(chunk) : chunk));
       streams.push(upstream);
       upstream.statusCode = response.status || 200;
-      upstream.headers = { 'content-type': response.type || 'text/event-stream' };
+      upstream.headers = { 'content-type': response.type || 'text/event-stream', ...response.headers };
       callback(upstream);
       next();
     } });
@@ -113,7 +114,7 @@ for (const label of ['connection reset', 'HTTP 200 metadata reset']) {
 }
 
 for (const status of [429, 503]) {
-  test('HTTP ' + status + ' recovers with bounded request retries before output', { timeout: 8000 }, async t => {
+  test('HTTP ' + status + ' recovers with bounded request retries before output', { timeout: 15000 }, async t => {
     const f = await fixture(t, (request, attempt) => attempt < 3
       ? { status, type: 'application/json', chunks: [JSON.stringify({ error: { code: status === 429 ? 'rate_limit_exceeded' : 'server_error',
         message: 'private upstream diagnostic offline-test-key' } })] } : {});
@@ -124,6 +125,79 @@ for (const status of [429, 503]) {
     assert.doesNotMatch(result.text, /private upstream|offline-test-key/);
   });
 }
+
+test('HTTP 429 honors Retry-After longer than the old eight-second cutoff before recovering', { timeout: 18000 }, async t => {
+  const f = await fixture(t, (request, attempt) => attempt === 1
+    ? { status: 429, headers: { 'retry-after': '9' }, type: 'application/json',
+      chunks: [JSON.stringify({ error: { code: 'rate_limit_exceeded', message: 'private upstream diagnostic' } })] }
+    : {});
+  const result = await f.send();
+  assert.equal(result.status, 200);
+  assert.match(result.text, /Offline complete reply/);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.notices[0].delayMs, 9000);
+  assert.equal(f.notices[0].kind, 'rate_limit');
+  assert.equal(f.notices[0].maxAttempts, 5);
+  assert.equal(f.relay.failureSignal.aborted, false);
+});
+
+for (const code of ['insufficient_quota', 'quota_exceeded', 'billing_hard_limit_reached', 'usage_limit_reached']) {
+  test('HTTP 429 ' + code + ' is a hard quota failure with no pointless retries', async t => {
+    const f = await fixture(t, () => ({ status: 429, type: 'application/json', chunks: [
+      JSON.stringify({ error: { code, message: 'private upstream diagnostic offline-test-key' } }),
+    ] }));
+    const result = await f.send();
+    assert.equal(result.status, 400);
+    assert.match(result.text, /可用额度不足/);
+    assert.equal(f.requests.length, 1);
+    assert.deepEqual(f.notices, []);
+    assert.equal(f.relay.error.quotaExceeded, true);
+    assert.equal(f.relay.error.retryable, false);
+    assert.equal(f.relay.error.rateLimited, undefined);
+    assert.doesNotMatch(result.text, /private upstream|offline-test-key/);
+  });
+}
+
+test('an HTTP 200 SSE quota failure retains its quota classification without retries', async t => {
+  const f = await fixture(t, () => ({ chunks: [frame({ type: 'response.failed', response: {
+    error: { code: 'insufficient_quota', message: 'private upstream diagnostic offline-test-key' },
+  } })] }));
+  const result = await f.send();
+  assert.equal(result.status, 400);
+  assert.match(result.text, /可用额度不足/);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.relay.error.quotaExceeded, true);
+  assert.deepEqual(f.notices, []);
+});
+
+test('rate-limit and quota classifications do not absorb per-session limits', () => {
+  const session = upstreamError(429, { error: { code: 'session_request_limit_exceeded' } });
+  assert.equal(session.sessionTurnLimitExceeded, true);
+  assert.equal(session.rateLimited, undefined);
+  assert.equal(session.quotaExceeded, undefined);
+  const rate = upstreamError(429, { error: { code: 'rate_limit_exceeded' } });
+  assert.equal(rate.rateLimited, true);
+  assert.equal(rate.retryable, true);
+});
+
+test('a rate limit after exposed tool output never replays the pending model request', { timeout: 5000 }, async t => {
+  const source = new PassThrough();
+  source.write(frame({ type: 'response.output_item.added', item: {
+    type: 'function_call', call_id: 'once-only', name: 'write_file', arguments: '{}',
+  } }));
+  const f = await fixture(t, () => ({ stream: source }));
+  const response = await f.request();
+  const reader = response.body.getReader();
+  const first = await reader.read();
+  assert.equal(first.done, false);
+  source.end(frame({ type: 'response.failed', response: { error: { code: 'rate_limit_exceeded' } } }));
+  try { while (!(await reader.read()).done) {} } catch { /* Relay interrupts the failed turn. */ }
+  for (let i = 0; i < 20 && !f.relay.error; i++) await setImmediate();
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.relay.error?.rateLimited, true);
+  assert.equal(f.relay.error?.upstreamRetryExhausted, true);
+  assert.deepEqual(f.notices, []);
+});
 
 test('a continuing upstream outage stops at three attempts without exposing diagnostics', { timeout: 8000 }, async t => {
   const f = await fixture(t, () => ({ status: 503, type: 'application/json', chunks: [

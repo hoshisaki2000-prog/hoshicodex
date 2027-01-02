@@ -11,6 +11,7 @@ import { json } from './http.mjs';
 import { runPersistent } from './persistent.mjs';
 import { contextModes, hasFailedCompaction } from './context-policy.mjs';
 import { openSse, sendSse, endSse } from './sse.mjs';
+import { validateUserInputAnswers } from './user-input.mjs';
 
 export const efforts = ['low', 'medium', 'high', 'xhigh', 'ultra'];
 
@@ -59,6 +60,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   // A restart can leave the last persisted snapshot midway through a tool call.
   for (const row of db.prepare("SELECT id, mode, createdAt, details FROM messages WHERE status = 'running'").all()) {
     const details = JSON.parse(row.details || '{}');
+    delete details.userInput;
     details.interruption = 'restart';
     if (row.mode === 'persistent') {
       details.persistence = { round: details.persistence?.round || 1, state: 'stopped', note: '服务重启，已保留进度。' };
@@ -253,7 +255,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     return {
       id: job.message.id, elapsedMs: now - job.message.createdAt,
       idleMs: now - job.lastProgress, phaseMs: now - job.phaseStart,
-      source: job.source, canAsk: Boolean(job.ask && !job.controller.signal.aborted && now >= job.nextAskAt),
+      source: job.source, canAsk: Boolean(job.ask && !job.userInput && !job.controller.signal.aborted && now >= job.nextAskAt),
     };
   }
 
@@ -303,6 +305,8 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   function finishTurn(id, job) {
     const { message, queue } = job;
     message.activity = '';
+    delete message.details.userInput;
+    job.userInput = null;
     message.details.endedAt = Date.now();
     message.details.elapsedMs = message.details.endedAt - message.createdAt;
     if (message.status === 'stopped' || message.status === 'error') {
@@ -338,6 +342,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     const { message, controller } = job;
     let timer;
     function phase(source) {
+      if (job.userInput && source !== 'input') return;
       if (source !== job.source) job.phaseStart = Date.now();
       job.source = source;
     }
@@ -346,10 +351,21 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       if (controller.signal.aborted && event.type !== 'details') return;
       if (event.type === 'pulse') {
         job.lastProgress = Date.now();
-        if (job.source !== 'compact') phase(event.source);
+        if (job.source !== 'compact' && !job.userInput) phase(event.source);
         return;
       }
-      if (event.type === 'calls') {
+      if (event.type === 'userInput') {
+        if (event.request) {
+          message.details.userInput = event.request;
+          message.activity = '等待你选择后继续';
+          phase('input');
+        } else {
+          delete message.details.userInput;
+          message.activity = '正在继续处理';
+          phase('waiting');
+        }
+        job.lastProgress = Date.now();
+      } else if (event.type === 'calls') {
         message.details.calls = event.calls;
       } else if (event.type === 'compaction') {
         phase('compact');
@@ -371,17 +387,18 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         message.text = event.replace ? event.text : message.text + event.text;
         message.activity = '';
       } else if (event.type === 'status') {
-        message.activity = event.text;
-        if (/重新连接 Codex|上游暂时不可用/.test(event.text) && job.source !== 'compact') phase('retry');
+        message.activity = job.userInput ? '等待你选择后继续' : event.text;
+        if (/重新连接 Codex|上游暂时不可用|提供商暂时限流/.test(event.text) && job.source !== 'compact' && !job.userInput) phase('retry');
         else if (event.text === '正在等待模型继续' || event.text === '准备接续任务') phase('waiting');
       } else if (event.type === 'details') {
-        const { policy, persistence, providerId, compactions, calls } = message.details;
-        message.details = { ...event.details, policy, persistence, providerId, compactions, calls };
+        const { policy, persistence, providerId, compactions, calls, userInput } = message.details;
+        message.details = { ...event.details, policy, persistence, providerId, compactions, calls, userInput };
       } else if (event.type === 'persistence') {
         message.details.persistence = event.value;
       } else if (event.type === 'notice') {
         message.details.policy.notice = event.text;
       } else return;
+      if (job.userInput) message.activity = '等待你选择后继续';
       timer ??= setTimeout(() => {
         timer = undefined;
         try {
@@ -395,11 +412,13 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     job.onEvent = onEvent;
     try {
       const progress = '需要使用工具时，请在首次操作前通过 commentary 用一句话向用户说明正在做什么。多步骤任务每完成一个关键阶段，简短说明实际发现和下一步。只描述公开的操作和结果，避免泄露凭据、原始日志或内部推理。最终答复使用 final_answer。简单问答直接回答。';
-      options.instructions = [progress, options.instructions].filter(Boolean).join('\n\n');
+      const clarify = '当用户目标不明确、存在会显著影响结果的多个方向，或需要用户作出偏好选择时，先简短说明要确认的事项，再使用 request_user_input 提供几个清晰选项并等待回答，收到选择后再按该方向执行。已有明确授权和上下文时直接推进，避免重复询问常规实施步骤。用户输入工具不可用时，在回复中列出选项并等待下一条用户消息，不替用户选择。';
+      options.instructions = [progress, clarify, options.instructions].filter(Boolean).join('\n\n');
       const turn = {
         cwd: workspace, home, codexHome: join(home, '.codex'), threadId, prompt, images, messages: history, ...options,
         signal: controller.signal, onEvent,
         setProgressRequest(request) { job.ask = request; },
+        setUserInputRequest(request) { job.userInput = request; },
       };
       if (options.mode === 'persistent') {
         await runPersistent(runTask, turn, () => {
@@ -754,7 +773,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       res.setHeader('Content-Type', file.mime);
       return res.end(bytes);
     }
-    const match = /^\/api\/chats\/([a-f0-9-]{36})(?:\/(stream|progress|ask|stop|queue\/([a-f0-9-]{36})))?$/i.exec(path);
+    const match = /^\/api\/chats\/([a-f0-9-]{36})(?:\/(stream|progress|ask|answer|stop|queue\/([a-f0-9-]{36})))?$/i.exec(path);
     if (!match) throw new ApiError(404, '接口不存在。');
     const [, id, action, requestId] = match;
     const chat = getChat(id);
@@ -767,9 +786,21 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     }
     if (method === 'GET' && action === 'stream') return stream(res, id, key);
     if (method === 'GET' && action === 'progress') return json(res, { message: latestMessage(id) });
+    if (method === 'POST' && action === 'answer') {
+      const job = jobs.get(id);
+      const request = job?.userInput;
+      if (!request || job.message.id !== body.messageId || request.requestId !== body.requestId ||
+          job.controller.signal.aborted) {
+        throw new ApiError(409, '问题已回答或任务状态已变化，请刷新进度。');
+      }
+      const answers = validateUserInputAnswers(request.questions, body.answers);
+      if (!answers) throw new ApiError(400, '请回答每个问题，或输入你的选择。');
+      if (!request.respond(answers)) throw new ApiError(409, '问题已回答或任务状态已变化，请刷新进度。');
+      return json(res, { ok: true });
+    }
     if (method === 'POST' && action === 'ask') {
       const job = jobs.get(id);
-      if (!job?.ask || job.message.id !== body.messageId || job.controller.signal.aborted) {
+      if (!job?.ask || job.userInput || job.message.id !== body.messageId || job.controller.signal.aborted) {
         throw new ApiError(409, '任务状态已变化，请刷新进度。');
       }
       if (Date.now() < job.nextAskAt) throw new ApiError(429, '已询问进展，请稍候。');

@@ -156,6 +156,24 @@ test('HTTP failures use sanitized relay error and never return raw response bodi
   assert.equal(m.closed, 1);
 });
 
+test('text runner exposes rate-limit cooldown duration and attempts without restarting its turn', async t => {
+  let m;
+  m = await mock(t, res => {
+    m.handle.retryEvents.dispatchEvent(new CustomEvent('retry', { detail: {
+      kind: 'rate_limit', attempt: 4, maxAttempts: 5, delayMs: 9000,
+    } }));
+    res.end(packet(completed([message('recovered reply')])));
+  });
+  m.handle.retryEvents = new EventTarget();
+  const events = [];
+  await runTextTurn({ provider: m.provider, prompt: 'hi', onEvent: event => events.push(event) });
+  assert.equal(m.requests.length, 1);
+  assert.equal(events[0].type, 'status');
+  assert.equal(events[0].text, '提供商暂时限流，等待9秒后重试（第4/5次）');
+  assert.equal(events.at(-1).text, 'recovered reply');
+  assert.equal(m.closed, 1);
+});
+
 test('cancellation interrupts a streaming turn and releases relay resources', async t => {
   const control = new AbortController();
   const m = await mock(t, res => {

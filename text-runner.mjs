@@ -1,5 +1,7 @@
 // Restricted containers can still use the provider relay without starting a
 // process. This path intentionally has no filesystem or execution capabilities.
+import { upstreamRetryStatus } from './upstream-retry.mjs';
+
 const failureMessage = '纯对话回复失败，请检查提供商配置或稍后重试。';
 const invalidOutput = () => new Error('纯对话兼容模式只接受文本回复。');
 const textInstructions = '当前为纯对话兼容模式。你只能根据用户消息和提供的文字历史回答。没有工具、文件访问、命令执行或子智能体能力。不要声称已经读取文件、执行命令、修改项目或完成其他外部操作；需要这些能力时说明限制，并给出可供用户手动执行的建议。';
@@ -53,8 +55,7 @@ export async function runTextTurn({
   const effectiveInstructions = [textInstructions, instructions].filter(Boolean).join('\n\n');
   let relay;
   const progress = () => onEvent({ type: 'pulse', source: 'model' });
-  const retry = event => onEvent({ type: 'status', text: '上游暂时不可用，正在进行第' +
-    (event.detail?.attempt === 3 ? '三' : '二') + '次尝试，共三次' });
+  const retry = event => onEvent({ type: 'status', text: upstreamRetryStatus(event.detail) });
   try {
     relay = await openTextRelay(provider, stop, effectiveInstructions);
     relay.retryEvents?.addEventListener('retry', retry);
