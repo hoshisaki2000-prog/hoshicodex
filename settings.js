@@ -26,7 +26,7 @@ const searchLabels = {
     '发送快捷键 Enter 回车','任务结果提醒 完成 提示 通知','执行步骤 展开 折叠 活动',
     '侧边栏中的对话 置顶','任务摘要','显示变更标记','代码差异行自动换行 diff','实时活动','自动跟随回复 滚动',
   ],
-  behavior: ['推理强度 模型 思考 极高 Ultra','快速模式 fast','长任务压缩 上下文 自动压缩','执行权限 只读 可编辑','同时运行的子代理 多智能体 并发 数量','自定义指令 提示词'],
+  behavior: ['推理强度 模型 思考 极高 Ultra','快速模式 fast','长任务压缩 上下文 自动压缩','执行权限 只读 可编辑','最大同时运行任务数 并发 任务上限 数量','同时运行的子代理 多智能体 并发 数量','自定义指令 提示词'],
   appearance: [
     '主题 深色 浅色 跟随系统 夜间','强调色 颜色','过场动画','正文字号 字体 大小','行距 间距 排版',
     '代码字号 文字大小','代码自动换行','显示模型名称','显示消息时间','恢复外观默认值 重置',
@@ -381,7 +381,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
       if (matches(name) && !hits.includes(name)) hits.unshift(name);
       for (const hit of hits) {
         if (hit === '长任务压缩' && server.runtime?.mode === 'text-only') continue;
-        if (hit === '同时运行的子代理' && !admin()) continue;
+        if (['最大同时运行任务数','同时运行的子代理'].includes(hit) && !admin()) continue;
         const result = el('button','prefs-hit');
         result.append(source.querySelector('svg').cloneNode(true),label(hit,hit === name ? '' : name),icon('right'));
         result.onclick = () => {
@@ -1034,6 +1034,70 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     });
     loadLimit();
   }
+  function taskConcurrencySetting() {
+    if (!admin()) return;
+    const owner = account;
+    const current = generation;
+    const options = Object.fromEntries(Array.from({length:20},(_,i) => [i + 1,(i + 1) + ' 个']));
+    const picker = select(options,'','最大同时运行任务数');
+    picker.disabled = true;
+    const hint = el('p','footnote','正在读取任务并发设置…');
+    let saved;
+    const valid = () => account === owner && admin() && current === generation && page === 'behavior' && panel.open;
+    const accepted = value => Number.isInteger(value) && value >= 1 && value <= 20;
+    const retry = btn('重试',null,loadLimit);
+    retry.hidden = true;
+    const block = row('最大同时运行任务数','每个账号可同时运行的任务上限，对所有账号生效；子代理数量另行设置',picker);
+    block.append(retry);
+    const box = group('任务并发（管理员设置）',block);
+    box.dataset.adminOnly = '';
+    box.previousElementSibling.dataset.adminOnly = '';
+    hint.dataset.adminOnly = '';
+    content.append(hint);
+    async function loadLimit() {
+      if (!valid()) return;
+      picker.disabled = true;
+      retry.hidden = true;
+      hint.textContent = '正在读取任务并发设置…';
+      try {
+        const data = await api('admin/tasks');
+        if (!valid()) return;
+        if (!accepted(data.maxConcurrentTasks)) throw new Error('服务器返回的任务数量无效。');
+        saved = data.maxConcurrentTasks;
+        picker.value = String(saved);
+        picker.hidden = false;
+        picker.disabled = false;
+        hint.textContent = '保存后立即用于新任务；降低上限不会中断运行中的任务。同一对话的排队消息依次执行。';
+      } catch (error) {
+        if (!valid()) return;
+        picker.hidden = true;
+        retry.hidden = false;
+        hint.textContent = '无法读取任务并发设置，请重试。';
+        if (error.status !== 401) notify(error.message,true);
+      }
+    }
+    picker.onchange = () => perform(picker,async () => {
+      if (!valid()) return;
+      const maxConcurrentTasks = Number(picker.value);
+      if (!accepted(maxConcurrentTasks)) {
+        picker.value = String(saved);
+        throw new Error('任务数量须为 1 至 20 的整数。');
+      }
+      try {
+        const data = await api('admin/tasks',{maxConcurrentTasks},'PATCH');
+        if (!valid()) return;
+        if (!accepted(data.maxConcurrentTasks)) throw new Error('服务器返回的任务数量无效。');
+        saved = data.maxConcurrentTasks;
+        picker.value = String(saved);
+        notify('已保存：每个账号最多同时运行 ' + saved + ' 个任务，新任务立即生效');
+      } catch (error) {
+        if (!valid()) return;
+        picker.value = String(saved);
+        throw error;
+      }
+    });
+    loadLimit();
+  }
   function behavior() {
     if (server.runtime && server.runtime.mode !== 'standard') {
       group('服务器状态',row(server.runtime.mode === 'text-only' ? '纯对话兼容模式' : '执行环境',server.runtime.message));
@@ -1053,6 +1117,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
       row('执行权限',server.execution?.description || '仅限面板工作目录',
         segment({write:server.execution?.label || '可编辑',read:'只读'},server.readOnly ? 'read' : 'write',value => savePreferences({readOnly:value==='read'})))
     );
+    taskConcurrencySetting();
     agentThreadsSetting();
     content.append(el('h3','group-title','自定义指令'));
     const field = el('textarea','instructions');

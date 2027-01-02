@@ -12,12 +12,13 @@ import { runPersistent } from './persistent.mjs';
 import { contextModes, hasFailedCompaction } from './context-policy.mjs';
 import { openSse, sendSse, endSse } from './sse.mjs';
 import { validateUserInputAnswers } from './user-input.mjs';
+import { concurrentTasks, defaultConcurrentTasks } from './task-policy.mjs';
 
 export const efforts = ['low', 'medium', 'high', 'xhigh', 'ultra'];
 
 // Each account owns this closure, its SQLite connection, jobs, Dot and CLI home.
 export function createWorkspace({ home, providers, ApiError, authenticated, updates, origin,
-  runTask, execution, initialPolicy = {}, isAdmin, runtime }) {
+  runTask, execution, initialPolicy = {}, isAdmin, runtime, taskLimit = () => defaultConcurrentTasks }) {
   const state = join(home, 'state');
   const workspace = join(home, 'workspace');
   const uploads = join(state, 'images');
@@ -464,6 +465,9 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   }
 
   function send(body, key) {
+    if (['maxConcurrentTasks', 'max_concurrent_tasks', 'taskPolicy'].some(field => Object.hasOwn(body, field))) {
+      throw new ApiError(403, '最大同时运行任务数由管理员统一配置。');
+    }
     if (['maxThreads', 'max_threads', 'agents', 'agentPolicy'].some(field => Object.hasOwn(body, field))) {
       throw new ApiError(403, '子代理数量由管理员统一配置。');
     }
@@ -510,7 +514,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       if (!followUp) throw new ApiError(409, '当前对话正在生成回复。');
       if (job.controller.signal.aborted) throw new ApiError(409, '当前任务正在停止，请稍后重试。');
       if (job.queue.length >= maxQueue) throw new ApiError(429, '已有五条排队消息，请稍后再试。');
-    } else if (jobs.size >= 2) throw new ApiError(429, '已有两个任务运行，请稍后再试。');
+    } else {
+      const limit = concurrentTasks(taskLimit());
+      if (jobs.size >= limit) throw new ApiError(429, '当前账号最多同时运行 ' + limit + ' 个任务，请等待任务完成后再试。');
+    }
     const provider = providers.current();
     if (['apiKey', 'provider', 'openRelay', 'codexHome', 'home'].some(field => Object.hasOwn(body, field))) {
       throw new ApiError(403, 'API 和模型由管理员统一配置。');

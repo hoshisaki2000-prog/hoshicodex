@@ -36,7 +36,7 @@ function fixture(t) {
       turn.onEvent({ type: 'delta', text: 'reply for ' + turn.prompt });
     } finally { turn.signal.removeEventListener('abort', abort); }
   }
-  function open(name, { initialPolicy = {}, saved, admin = false,
+  function open(name, { initialPolicy = {}, saved, admin = false, taskLimit,
     runtime = () => ({ available: true, mode: 'standard' }) } = {}) {
     const home = join(base, name);
     if (saved) {
@@ -48,7 +48,7 @@ function fixture(t) {
     }
     const space = createWorkspace({ home, providers, ApiError, authenticated: () => true,
       updates: { locked: () => false }, origin: 'https://panel.example', runTask,
-      initialPolicy, isAdmin: admin, runtime,
+      initialPolicy, isAdmin: admin, runtime, taskLimit,
     });
     accounts.add(space);
     return {
@@ -79,6 +79,93 @@ function fixture(t) {
 const send = (account, prompt, extra = {}) => account.request('send', { requestId: randomUUID(), prompt, ...extra });
 const patch = (account, body) => account.request('preferences', body, 'PATCH');
 const policy = value => ({ effort: value.effort, fastMode: value.fastMode });
+
+test('the default two-task limit counts each account independently and releases stopped slots', { timeout: 5000 }, async t => {
+  const f = fixture(t);
+  const alice = f.open('alice'), bob = f.open('bob');
+  const firstRequest = { requestId: randomUUID(), prompt: 'first task' };
+  const first = await alice.request('send', firstRequest);
+  const second = await send(alice, 'second task');
+  const firstCall = await f.call(0), secondCall = await f.call(1);
+  await assert.rejects(send(alice, 'over the default limit'), { status: 429 });
+  assert.equal((await alice.request('send', firstRequest)).id, first.id);
+  assert.equal(f.calls.length, 2, 'retrying an accepted request does not need another slot');
+
+  const independent = await send(bob, 'another account');
+  const bobCall = await f.call(2);
+  assert.ok(independent.id);
+  assert.equal(firstCall.turn.signal.aborted, false);
+  assert.equal(secondCall.turn.signal.aborted, false);
+  await alice.request('chats/' + first.id + '/stop', {});
+  assert.equal(firstCall.turn.signal.aborted, true);
+  await send(alice, 'reuse the stopped slot');
+  await f.call(3);
+  await assert.rejects(send(alice, 'still limited to two'), { status: 429 });
+  assert.equal((await alice.request('chats/' + second.id)).chat.running, true);
+  assert.equal(bobCall.turn.signal.aborted, false);
+});
+
+test('live task-limit changes preserve active tasks, same-chat queues and interrupts', { timeout: 5000 }, async t => {
+  const f = fixture(t);
+  let limit = 2;
+  const alice = f.open('alice', { taskLimit: () => limit });
+  const first = await send(alice, 'first task');
+  const second = await send(alice, 'second task');
+  const firstCall = await f.call(0), secondCall = await f.call(1);
+  await assert.rejects(send(alice, 'third before raising the limit'), { status: 429 });
+  limit = 3;
+  const third = await send(alice, 'third after raising the limit');
+  const thirdCall = await f.call(2);
+  await assert.rejects(send(alice, 'fourth at the raised limit'), { status: 429 });
+  limit = 1;
+  for (const [chat, call] of [[first, firstCall], [second, secondCall], [third, thirdCall]]) {
+    assert.equal((await alice.request('chats/' + chat.id)).chat.running, true);
+    assert.equal(call.turn.signal.aborted, false, 'lowering a limit does not cancel active tasks');
+  }
+  await assert.rejects(send(alice, 'new task after lowering the limit'), { status: 429 });
+
+  const queuedRequest = { requestId: randomUUID(), prompt: 'same-chat follow-up', chatId: first.id, followUp: 'queue' };
+  assert.deepEqual(await alice.request('send', queuedRequest), { id: first.id, queued: true });
+  assert.deepEqual(await alice.request('send', queuedRequest), { id: first.id, queued: true });
+  assert.equal((await alice.request('chats/' + first.id)).chat.queue.length, 1);
+  firstCall.complete();
+  const queued = await f.call(3);
+  assert.equal(queued.turn.prompt, queuedRequest.prompt);
+  assert.equal(f.calls.length, 4, 'a duplicate queued request starts only once');
+  assert.equal((await send(alice, 'interrupt the same chat', { chatId: first.id, followUp: 'interrupt' })).queued, true);
+  const interrupted = await f.call(4);
+  assert.equal(queued.turn.signal.aborted, true);
+  assert.equal(interrupted.turn.prompt, 'interrupt the same chat');
+  assert.equal(secondCall.turn.signal.aborted, false);
+  assert.equal(thirdCall.turn.signal.aborted, false);
+  await assert.rejects(send(alice, 'interrupts do not create an extra slot'), { status: 429 });
+
+  secondCall.complete();
+  thirdCall.complete();
+  await new Promise(setImmediate);
+  await assert.rejects(send(alice, 'one active task still reaches the lower limit'), { status: 429 });
+  await alice.request('chats/' + first.id + '/stop', {});
+  const afterStop = await send(alice, 'start after all previous tasks stop');
+  const failed = await f.call(5);
+  failed.fail(new Error('offline task failure'));
+  await new Promise(setImmediate);
+  assert.equal((await alice.request('chats/' + afterStop.id)).messages.at(-1).status, 'error');
+  await send(alice, 'an error also releases its slot');
+  await f.call(6);
+});
+
+test('task concurrency cannot be overridden through personal preferences or send requests', async t => {
+  const f = fixture(t);
+  for (const admin of [false, true]) {
+    const account = f.open(admin ? 'owner' : 'member', { admin });
+    for (const override of [{ maxConcurrentTasks: 20 }, { max_concurrent_tasks: 20 },
+      { taskPolicy: { maxConcurrentTasks: 20 } }]) {
+      await assert.rejects(send(account, 'override the managed limit', override), { status: 403 });
+      await assert.rejects(patch(account, override), { status: 400 });
+    }
+  }
+  assert.equal(f.calls.length, 0);
+});
 
 test('legacy policy seeds an account once and members independently persist effort and speed', { timeout: 3000 }, async t => {
   const f = fixture(t);
