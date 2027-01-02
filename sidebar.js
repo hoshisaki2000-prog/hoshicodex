@@ -13,6 +13,7 @@ export function initSidebar({ app, side, main, mobile }) {
     tabindex: side.getAttribute('tabindex'),
   };
   let open = false;
+  let wasMobile = mobile.matches;
   let folded = app.classList.contains('folded');
   let focused = document.activeElement;
   let trigger;
@@ -44,6 +45,8 @@ export function initSidebar({ app, side, main, mobile }) {
     target?.focus({ preventScroll: true });
   }
   function sync() {
+    const mediaChanged = mobile.matches !== wasMobile;
+    wasMobile = mobile.matches;
     const next = mobile.matches && app.classList.contains('open');
     const changed = next !== open;
     const nextFolded = app.classList.contains('folded');
@@ -64,6 +67,17 @@ export function initSidebar({ app, side, main, mobile }) {
     attribute(side, 'aria-label', open ? original.label || '工作区菜单' : original.label);
     attribute(side, 'tabindex', open ? '-1' : original.tabindex);
     if (modalOpen()) return;
+    // A breakpoint can hide navigation without changing either layout class.
+    // Keep focus that still works in the new layout, including sidebar items.
+    if (mediaChanged) {
+      if (open) {
+        if (!side.contains(document.activeElement)) focusSide();
+      } else if (!visible(focused) && (side.contains(focused) || controls.includes(focused))) {
+        if (mobile.matches || folded) restoreFocus();
+        else focusSide();
+      }
+      return;
+    }
     // Browsers may blur a disappearing control before the observer runs.
     // Restore only that focus; folding must leave an active composer alone.
     const hiddenFocus = !visible(focused) &&
