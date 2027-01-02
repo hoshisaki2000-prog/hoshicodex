@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { runTurn } from '../codex-bridge.mjs';
 import { createProviders } from '../providers.mjs';
 import { ApiError } from '../http.mjs';
+import { upstreamDiagnostics } from '../upstream-errors.mjs';
 
 const ordinaryInstructions = 'Continue the authorized task and delegate work when useful.';
 const history = [
@@ -188,6 +189,48 @@ for (const [label, chunks] of [
     assert.equal(relay.error.compactionFailure, true);
     assert.doesNotMatch(result.text, /private-upstream-echo|not a JSON response/);
   });
+}
+
+for (const path of ['/responses', '/responses/compact']) {
+  const code = 'session_call_limit_exceeded';
+  const detail = { code, message: 'private-session-message offline-test-key',
+    headers: { authorization: 'Bearer offline-test-key', 'x-private': 'private-header-value' } };
+  for (const [label, type, data] of [
+    ['top-level JSON error', 'application/json', { type: 'error', ...detail }],
+    ['wrapped JSON error', 'application/json', { body: JSON.stringify({ error: detail }) }],
+    ['top-level SSE error', 'text/event-stream', { type: 'error', ...detail }],
+    ['wrapped SSE error', 'text/event-stream', { data: { error: detail } }],
+  ]) {
+    test(path + ' HTTP 200 ' + label + ' retains compaction session-limit flags and safe upstream diagnostics', async t => {
+      const logs = [];
+      t.mock.method(console, 'warn', (...args) => logs.push(args));
+      const f = await fixture(t, { respond: () => ({ type,
+        chunks: [type === 'text/event-stream' ? 'data: ' + JSON.stringify(data) + '\n\n' : JSON.stringify(data)] }) });
+      const relay = await f.relay();
+      const retries = [];
+      relay.retryEvents.addEventListener('retry', event => retries.push(event.detail));
+      const result = await f.send(relay, { path });
+      assert.equal(result.status, 400);
+      assert.equal(relay.error.compactionFailure, true);
+      assert.equal(relay.error.sessionTurnLimitExceeded, true);
+      assert.equal(relay.error.compactionSessionLimitExceeded, true);
+      assert.equal(relay.error.compactionUnsupported, undefined);
+      assert.notEqual(relay.error.retryable, true);
+      assert.match(result.text, /回复次数上限/);
+      assert.doesNotMatch(result.text, /请求格式|private-|offline-test-key/);
+      const diagnostic = upstreamDiagnostics(relay.error);
+      assert.equal(diagnostic.httpStatus, 200);
+      assert.equal(diagnostic.upstreamCode, code);
+      assert.equal(diagnostic.category, 'session_limit');
+      assert.equal(diagnostic.operation, path);
+      assert.equal(logs.length, 1);
+      const log = JSON.parse(logs[0].find(value => typeof value === 'string' && value.startsWith('{')));
+      assert.deepEqual(log, diagnostic);
+      assert.doesNotMatch(JSON.stringify(logs), /private-|offline-test-key|Bearer|authorization|Finish the offline task|completed tool result/);
+      assert.equal(f.requests.length, 1);
+      assert.deepEqual(retries, []);
+    });
+  }
 }
 
 test('dedicated compact accepts JSON and normalizes compatible SSE completion into JSON', async t => {

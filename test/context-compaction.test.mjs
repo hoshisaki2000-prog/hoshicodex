@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runTurn } from '../codex-bridge.mjs';
-import { upstreamError } from '../providers.mjs';
 import { hasFailedCompaction } from '../context-policy.mjs';
+import { upstreamDiagnostics, upstreamError } from '../upstream-errors.mjs';
 
 process.env.NODE_ENV = 'test';
 const completed = (text = 'Context recovered') => ({ method: 'turn/completed', params: { turn: { status: 'completed',
@@ -219,7 +219,13 @@ test('a session refusal during compaction retains both recovery classifications'
     relay.error = upstreamError(429, { error: { code: 'session_request_limit_exceeded' } });
     return [contextFailed];
   }, { compactFirst: true });
-  await assert.rejects(f.done, { compactionFailure: true, sessionTurnLimitExceeded: true });
+  await assert.rejects(f.done, error => {
+    assert.equal(error.compactionFailure, true);
+    assert.equal(error.sessionTurnLimitExceeded, true);
+    assert.ok(upstreamDiagnostics(error));
+    assert.deepEqual(upstreamDiagnostics(error), upstreamDiagnostics(f.relay.error));
+    return true;
+  });
   assert.equal(f.requests.length, 1);
 });
 

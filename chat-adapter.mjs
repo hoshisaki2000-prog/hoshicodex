@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { modelLines, ModelStreamError } from './model-stream.mjs';
+import { isUpstreamFailure, ProviderError } from './upstream-errors.mjs';
 
 const invalid = () => new Error('模型服务返回了无法识别的对话内容。');
 const outputPart = text => ({ type: 'output_text', annotations: [], text });
@@ -200,7 +201,7 @@ async function relay(upstream, res, model, tools, probe, options) {
   let finish;
   let tokens;
   for await (const chunk of chunks(upstream, options)) {
-    if (chunk.error) { options.onFailure?.(chunk); throw invalid(); }
+    if (isUpstreamFailure(chunk)) throw options.onFailure?.(chunk) || invalid();
     if (chunk.usage) tokens = chunk.usage;
     const choice = chunk.choices?.[0];
     if (!choice) continue;
@@ -268,7 +269,7 @@ export async function handleChat({ body, res, request, probe = false, onProgress
     // Let the owning relay preserve phase deadlines and interrupted-stream
     // classification. Converting an aborted transport into response.failed
     // would hide a summary timeout after Chat has already emitted text.
-    if (error instanceof ModelStreamError || error.compactionTimeout || error.upstreamRetryExhausted ||
+    if (error instanceof ProviderError || error instanceof ModelStreamError || error.compactionTimeout || error.upstreamRetryExhausted ||
         ['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE', 'UND_ERR_SOCKET',
           'UND_ERR_BODY_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'ABORT_ERR'].includes(error.code) ||
         error.cause?.compactionTimeout) throw error;

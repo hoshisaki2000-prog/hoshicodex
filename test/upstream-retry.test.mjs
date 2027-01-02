@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { retryAfter, upstreamRetryStatus, withUpstreamRetry } from '../upstream-retry.mjs';
+import { upstreamDiagnostics, upstreamError } from '../upstream-errors.mjs';
 
 const transient = (extra = {}) => Object.assign(new Error('temporary'), { retryable: true, ...extra });
 
@@ -111,19 +112,91 @@ test('canceling a rate-limit cooldown prevents the pending request from being re
 
 test('the same deadline cancels a cooldown with a retry timeout rather than a user stop', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  const source = upstreamError(429, { error: { code: 'rate_limit_exceeded',
+    message: 'private upstream detail' } });
   let waiting;
   const ready = new Promise(resolve => { waiting = resolve; });
-  const done = withUpstreamRetry(async () => { throw transient({ rateLimited: true, retryAfterMs: 45_000 }); }, {
+  const done = withUpstreamRetry(async () => { throw source; }, {
     now: () => 0,
     sleep(ms, stop) {
       waiting();
       return new Promise((resolve, reject) => stop.addEventListener('abort', () => reject(stop.reason), { once: true }));
     },
   });
-  const rejected = assert.rejects(done, error => error.upstreamRetryExhausted === true && error.name !== 'AbortError');
+  const rejected = assert.rejects(done, error => {
+    assert.equal(error.upstreamRetryExhausted, true);
+    assert.notEqual(error.name, 'AbortError');
+    assert.deepEqual(upstreamDiagnostics(error), upstreamDiagnostics(source));
+    assert.doesNotMatch(JSON.stringify(upstreamDiagnostics(error)), /private/);
+    return true;
+  });
   await ready;
   t.mock.timers.tick(60_000);
   await rejected;
+});
+
+test('a budget exhausted between attempts retains the last trusted upstream diagnostics', async () => {
+  let clock = 0, calls = 0;
+  const source = upstreamError(503, { error: { code: 'provider_overloaded', type: 'server_error' } });
+  await assert.rejects(withUpstreamRetry(async () => { calls++; throw source; }, {
+    now: () => clock, budgetMs: 5000, sleep: async () => { clock = 5000; },
+  }), error => {
+    assert.equal(error.upstreamRetryExhausted, true);
+    assert.deepEqual(upstreamDiagnostics(error), upstreamDiagnostics(source));
+    return true;
+  });
+  assert.equal(calls, 1);
+});
+
+test('a stalled follow-up attempt keeps diagnostics from the preceding upstream failure', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const source = upstreamError(503, { error: { code: 'server_error' } });
+  let calls = 0, ready;
+  const started = new Promise(resolve => { ready = resolve; });
+  const done = withUpstreamRetry(async signal => {
+    if (++calls === 1) throw source;
+    ready();
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  }, { now: () => 0, sleep: async () => {} });
+  const rejected = assert.rejects(done, error => {
+    assert.equal(error.upstreamRetryExhausted, true);
+    assert.deepEqual(upstreamDiagnostics(error), upstreamDiagnostics(source));
+    return true;
+  });
+  await started;
+  t.mock.timers.tick(60_000);
+  await rejected;
+  assert.equal(calls, 2);
+});
+
+test('an external summary timeout inherits diagnostics while user cancellation stays unchanged', async () => {
+  for (const summary of [true, false]) {
+    const source = upstreamError(429, { error: { code: 'rate_limit_exceeded' } });
+    const control = new AbortController();
+    const reason = summary ? Object.assign(new Error('summary timeout'), { compactionTimeout: true })
+      : new DOMException('Canceled', 'AbortError');
+    await assert.rejects(withUpstreamRetry(async () => { throw source; }, {
+      signal: control.signal, onRetry() { control.abort(reason); },
+      sleep: async () => { throw reason; },
+    }), error => {
+      assert.equal(error, reason);
+      assert.deepEqual(upstreamDiagnostics(error), summary ? upstreamDiagnostics(source) : undefined);
+      return true;
+    });
+  }
+});
+
+test('parameter negotiation preserves diagnostics when its shared request budget ends', async () => {
+  const source = upstreamError(400, { error: { code: 'unsupported_parameter', param: 'reasoning.effort' } });
+  const state = { retries: 0 };
+  await assert.rejects(withUpstreamRetry(async () => { throw source; }, { state, deadline: 5000, now: () => 0 }), source);
+  await assert.rejects(withUpstreamRetry(async () => assert.fail('the budget is already exhausted'), {
+    state, deadline: 5000, now: () => 5000,
+  }), error => {
+    assert.equal(error.upstreamRetryExhausted, true);
+    assert.deepEqual(upstreamDiagnostics(error), upstreamDiagnostics(source));
+    return true;
+  });
 });
 
 test('retry status distinguishes rate-limit waits and reports bounded safe counts', () => {

@@ -15,6 +15,8 @@ import { compactAt, compactAfterCalls, estimateCalls, defaultSessionLimit } from
 import { retryAfter, withUpstreamRetry } from './upstream-retry.mjs';
 import { primeModelStream } from './upstream-preflight.mjs';
 import { version } from './updates.mjs';
+import { ProviderError, upstreamError, upstreamDetail, upstreamDiagnostics, isUpstreamFailure } from './upstream-errors.mjs';
+export { upstreamError } from './upstream-errors.mjs';
 
 const blocked = new BlockList();
 for (const [prefix, bits] of [
@@ -31,8 +33,6 @@ for (const addresses of Object.values(networkInterfaces())) {
     blocked.addAddress(address, family.toLowerCase());
   }
 }
-
-class ProviderError extends Error {}
 
 function normalizeUrl(value) {
   let url;
@@ -75,83 +75,18 @@ async function resolveTarget(baseUrl) {
   return { url, host, address: records[0].address };
 }
 
-// A retry is only safe on a validation error naming the rejected field.
-// Never pass an upstream diagnostic (it might echo the request) to the UI.
-function rejectedOption(detail) {
-  const message = typeof detail?.message === 'string' ? detail.message : '';
-  let param = detail?.param;
-  if (!param && /unsupported|not supported|not support|invalid value|unknown parameter|unrecognized|不支持/i.test(message)) {
-    param = message.match(/\b(service_tier|reasoning[._]effort|reasoning)\b/i)?.[1].toLowerCase();
-  }
-  if (param === 'service_tier') return 'priority';
-  if (param === 'reasoning') return 'reasoning';
-  if (param !== 'reasoning_effort' && param !== 'reasoning.effort') return;
-  if (['unknown_parameter','unsupported_parameter'].includes(detail.code) ||
-      /(?:unsupported|unknown|unrecognized) (?:request )?(?:parameter|field|argument)/i.test(message)) {
-    return 'reasoning';
-  }
-  return 'effort';
-}
-
-export function upstreamError(status, detail) {
-  if ([400, 409, 422, 429].includes(status) && [detail?.error?.code, detail?.error?.type].some(code =>
-    ['session_turn_limit_exceeded', 'session_request_limit_exceeded', 'session_call_limit_exceeded',
-      'conversation_turn_limit_exceeded'].includes(code))) {
-    const error = new ProviderError('当前会话已达到提供商的回复次数上限，请压缩上下文后继续，或新建对话。');
-    error.sessionTurnLimitExceeded = true;
-    return error;
-  }
-  const code = detail?.error?.code;
-  const message = typeof detail?.error?.message === 'string' ? detail.error.message.slice(0, 4096) : '';
-  if ([400, 413, 422].includes(status) && (
-    ['context_length_exceeded', 'context_window_exceeded', 'context_window_exhausted', 'max_context_length_exceeded', 'prompt_too_long', 'input_too_long'].includes(code) ||
-    /maximum context length|context window.*(?:exceed|full)|exceed.*context.*(?:length|window)|prompt (?:is )?too long/i.test(message))) {
-    const error = new ProviderError('对话上下文已满，正在准备压缩后继续。');
-    error.contextWindowExceeded = true;
-    return error;
-  }
-  if (status >= 300 && status < 400) return new ProviderError('接口返回跳转，请填写最终地址。');
-  if (status === 401) return new ProviderError('认证失败，请检查密钥。');
-  if (status === 403 && code === 'client_not_allowed') {
-    return new ProviderError('提供商仅允许指定客户端，当前请求的客户端类型未被接受，请检查渠道的客户端限制。');
-  }
-  if (status === 403) return new ProviderError('提供商拒绝访问，请检查模型和接口权限。');
-  if (status === 402) return new ProviderError('账户余额不足，请检查提供商的计费设置。');
-  if (status === 404) return new ProviderError('接口或模型不存在，请核对地址、协议与模型。');
-  if (status === 429) {
-    const quotaExceeded = [detail?.error?.code, detail?.error?.type].some(value =>
-      ['insufficient_quota', 'quota_exceeded', 'billing_hard_limit_reached', 'usage_limit_reached'].includes(value));
-    const error = new ProviderError(quotaExceeded
-      ? '提供商可用额度不足，请检查余额或用量上限后继续。'
-      : '提供商暂时限流，已保留收到的内容，请稍后继续。');
-    error.retryable = !quotaExceeded;
-    if (quotaExceeded) error.quotaExceeded = true;
-    else error.rateLimited = true;
-    return error;
-  }
-  if (status === 400 || status === 422) {
-    const error = new ProviderError('请求格式不受支持，请检查模型和接口协议。');
-    error.rejectedOption = rejectedOption(detail?.error);
-    return error;
-  }
-  const error = new ProviderError('提供商暂时不可用，请稍后重试。');
-  error.retryable = [408, 425, 500, 502, 503, 504].includes(status);
-  return error;
-}
-
-function streamError(event) {
-  const detail = event?.error || event?.response?.error || {};
-  const code = detail.code || detail.type;
-  const status = Number(detail.status || event?.status) ||
-    (/rate_limit|too_many_requests|insufficient_quota|quota_exceeded|billing_hard_limit_reached|usage_limit_reached/.test(code)
-      ? 429 : /server_error|overloaded|temporarily_unavailable/.test(code) ? 503 : 400);
-  return upstreamError(status, { error: detail });
+function streamError(event, { httpStatus = 200, secret, operation } = {}) {
+  return upstreamError(httpStatus, event, { secret, operation, stream: true, log: true });
 }
 
 function compactionError(error, status, detail) {
   error.compactionFailure = true;
   if (error.sessionTurnLimitExceeded) error.compactionSessionLimitExceeded = true;
-  const code = detail?.error?.code || detail?.error?.type;
+  const diagnostic = upstreamDiagnostics(error);
+  status ??= diagnostic?.upstreamStatus ?? diagnostic?.httpStatus;
+  if (status >= 200 && status < 300) status = 400;
+  const normalized = upstreamDetail(detail);
+  const code = normalized.code || normalized.type || diagnostic?.upstreamCode || diagnostic?.upstreamType;
   const unsupported = ['unsupported_endpoint', 'endpoint_not_found', 'route_not_found',
     'method_not_allowed', 'not_implemented', 'compaction_not_supported', 'unsupported_compaction'];
   if (([404, 405, 501].includes(status) && code !== 'model_not_found') ||
@@ -184,14 +119,14 @@ function requestProvider(target, key, path, body, signal, headers = {}, { header
       clearTimeout(connectTimer);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         let detail;
-        if ([400,403,404,405,409,413,422,429,500,501,502,503,504].includes(response.statusCode)) {
+        if (response.statusCode >= 400) {
           const errorTimer = setTimeout(() => response.destroy(new Error('timeout')), 5000);
           try {
             detail = await parseBody(response, 65536);
           } catch { /* Treat unrecognized errors as terminal. */ }
           finally { clearTimeout(errorTimer); }
         }
-        let error = upstreamError(response.statusCode, detail);
+        let error = upstreamError(response.statusCode, detail, { secret: key, operation: path, log: true });
         if (path === '/responses/compact') error = compactionError(error, response.statusCode, detail);
         error.retryAfterMs = retryAfter(response.headers?.['retry-after']);
         response.destroy();
@@ -231,7 +166,9 @@ async function parseBody(stream, maxBytes) {
   }
 }
 
-async function compactResponse(upstream, { idleMs = 60_000 } = {}) {
+async function compactResponse(upstream, { idleMs = 60_000, secret } = {}) {
+  const failure = event => compactionError(streamError(event, { httpStatus: upstream.statusCode, secret,
+    operation: '/responses/compact' }), undefined, event);
   // A compact response is JSON, not a generation stream. Some compatible
   // gateways nevertheless wrap it in SSE or put an error inside HTTP 200.
   // Validate before the CLI sees it, while the shared request deadline applies.
@@ -244,8 +181,8 @@ async function compactResponse(upstream, { idleMs = 60_000 } = {}) {
         let event;
         try { event = JSON.parse(value); }
         catch { throw new ProviderError('提供商未返回有效的上下文压缩数据，请检查接口协议。'); }
-        if (event?.error || ['error', 'response.failed', 'response.incomplete'].includes(event?.type)) {
-          throw compactionError(streamError(event), 400, { error: event.error || event.response?.error });
+        if (isUpstreamFailure(event)) {
+          throw failure(event);
         }
         if (event?.type === 'response.completed') { result = event.response; return true; }
         return false;
@@ -258,8 +195,8 @@ async function compactResponse(upstream, { idleMs = 60_000 } = {}) {
       }
       if (data.length) consume(data.join('\n'));
     } else result = await parseBody(upstream, 16 * 1024 * 1024);
-    if (result?.error || ['failed', 'incomplete'].includes(result?.status)) {
-      throw compactionError(streamError(result), 400, { error: result.error });
+    if (isUpstreamFailure(result)) {
+      throw failure(result);
     }
     if (!Array.isArray(result?.output) || !result.output.length || result.output.some(item =>
       !item || typeof item !== 'object' || typeof item.type !== 'string' ||
@@ -276,6 +213,8 @@ async function compactResponse(upstream, { idleMs = 60_000 } = {}) {
 async function modelsFor(target, key) {
   const response = await requestProvider(target, key, '/models', null, AbortSignal.timeout(20000));
   const result = await parseBody(response, 4 * 1024 * 1024);
+  if (isUpstreamFailure(result)) throw upstreamError(response.statusCode, result,
+    { secret: key, operation: '/models', stream: true, log: true });
   const items = Array.isArray(result) ? result : result?.data;
   if (!Array.isArray(items)) throw new ProviderError('接口未返回模型列表，请手动填写模型。');
   const models = new Set();
@@ -479,9 +418,11 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       if (stop.aborted) abort();
     });
   }
-  function onFailure(event, compacting = false, primary = true) {
-    if (!primary) return;
-    handle.error = compacting ? compactionError(streamError(event)) : streamError(event);
+  function onFailure(event, compacting = false, primary = true, options) {
+    const error = streamError(event, options);
+    if (compacting) compactionError(error);
+    if (!primary) return error;
+    handle.error = error;
     // Once generated output has been exposed, retrying could repeat tool work.
     // Context errors are handled by the bridge's compaction recovery instead.
     if (handle.error.retryable) {
@@ -489,6 +430,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       failure.abort();
       lifetime.abort();
     }
+    return error;
   }
   const server = createServer((req, res) => {
     if (req.method !== 'POST' || req.headers.authorization !== 'Bearer ' + token ||
@@ -506,6 +448,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
     const primaryRequest = probe || scope !== 'child';
     let summaryLimit, summaryTimer;
     let sourceFailure;
+    let responseStatus;
     async function relay() {
       const body = await parseBody(req, 48 * 1024 * 1024);
       const mainRequest = !probe && scope === 'main' && req.url === '/v1/responses';
@@ -623,14 +566,17 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
           const upstream = await requestProvider(target, secret, path, value, attemptSignal,
             path === '/responses/compact' ? { ...headers, accept: 'application/json' } : headers,
             compactionRequest ? { headerTimeoutMs: null } : undefined);
+          responseStatus = upstream.statusCode;
           return path.endsWith('/compact') ? compactResponse(upstream,
-            { idleMs: Math.max(1, requestDeadline - Date.now()) }) : primeModelStream(upstream, streamError);
+            { idleMs: Math.max(1, requestDeadline - Date.now()), secret }) : primeModelStream(upstream,
+              event => streamError(event, { httpStatus: upstream.statusCode, secret, operation: path }));
         },
         { signal: stop, state: retryState, deadline: requestDeadline,
           ...(compactionRequest ? { timeoutError: summaryTimeout } : {}),
           onRetry: detail => { if (primaryRequest) retryEvents.dispatchEvent(new CustomEvent('retry', { detail })); } });
       const streamOptions = { onProgress: primaryRequest ? onProgress : undefined,
-        onFailure: event => onFailure(event, compactionRequest, primaryRequest), onCompleted,
+        onFailure: event => onFailure(event, compactionRequest, primaryRequest, { httpStatus: responseStatus, secret,
+          operation: profile.protocol === 'chat' ? '/chat/completions' : '/responses' }), onCompleted,
         idleMs: mainRequest ? 120_000 : undefined };
       const applyPolicy = nativeSummary ? summarize : send;
       if (profile.protocol === 'chat') {

@@ -1,6 +1,7 @@
 import { streamDot } from './dot-model.mjs';
 import { dotPreview } from './dot-preview.mjs';
 import { dotFailure } from './dot-errors.mjs';
+import { upstreamDiagnostics } from './upstream-errors.mjs';
 import { openSse, sendSse, endSse } from './sse.mjs';
 
 const defaults = {
@@ -170,7 +171,9 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
       if (signal.aborted) status = 'stopped';
       else {
         const failure = dotFailure(error);
-        console.warn('Dot 回复失败', { category:failure.category, seq:Number(turn.seq),
+        const { category:upstreamCategory, ...diagnostics } = upstreamDiagnostics(error) || {};
+        console.warn('Dot 回复失败', { ...diagnostics, ...(upstreamCategory ? { upstreamCategory } : {}),
+          category:failure.category, seq:Number(turn.seq),
           durationMs:Math.max(0,Date.now()-startedAt) });
         if (turn.kind === 'daily' || turn.kind === 'idle') {
           // A failed check-in is not a new conversation or an unread error.

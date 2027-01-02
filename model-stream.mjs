@@ -1,3 +1,5 @@
+import { isUpstreamFailure } from './upstream-errors.mjs';
+
 // A gateway can keep sending SSE comments after generation has stopped. Socket
 // timeouts alone cannot detect that case. This limit applies to one model HTTP
 // request, never to a tool or a whole workspace task.
@@ -70,7 +72,7 @@ export async function* responseStream(stream, options) {
     }
   }
   function completed(event) {
-    if (['response.failed', 'response.incomplete', 'error'].includes(event?.type)) options?.onFailure?.(event);
+    if (isUpstreamFailure(event)) { options?.onFailure?.(event); return true; }
     if (event?.type === 'response.completed') options?.onCompleted?.();
     return ['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event?.type);
   }

@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream';
 import { isModelProgress } from './model-stream.mjs';
+import { isUpstreamFailure } from './upstream-errors.mjs';
 
 // Some gateways return HTTP 200 and then an SSE overload/rate-limit error.
 // Keep only their empty prelude private until actual generation begins. After
@@ -10,7 +11,7 @@ export async function primeModelStream(upstream, failure) {
   let pending = '', data = [], bytes = 0;
   const decoder = new TextDecoder();
   function accept(event) {
-    if (event?.error || ['error', 'response.failed', 'response.incomplete'].includes(event?.type)) throw failure(event);
+    if (isUpstreamFailure(event)) throw failure(event);
     return isModelProgress(event) || event?.choices?.some(choice => choice.message?.content);
   }
   try {
@@ -49,7 +50,7 @@ export async function primeModelStream(upstream, failure) {
       if (raw === '[DONE]') return replay();
       let event;
       try { event = JSON.parse(raw); } catch { /* A truncated final event is retryable before exposure. */ }
-      if (event?.error || ['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event?.type) ||
+      if (isUpstreamFailure(event) || event?.type === 'response.completed' ||
           event?.choices?.some(choice => choice.finish_reason)) {
         if (accept(event)) return replay();
       }
