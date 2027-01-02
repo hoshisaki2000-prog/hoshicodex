@@ -10,6 +10,7 @@ for (const [scenario, name] of [
   ['agent_policy', 'root broker uses the managed child-agent cap without interrupting active processes'],
   ['trust', 'root broker rejects writable CLI installations and account symlink paths'],
   ['revocation', 'root broker revokes a running task when its administrator session ends'],
+  ['long_running', 'root broker permits work past thirty-one minutes and still revokes its session and tools'],
   ['cleanup', 'root broker cleans ordinary tool descendants after disconnect'],
 ]) {
   test(name, { timeout: 20000 }, () => {

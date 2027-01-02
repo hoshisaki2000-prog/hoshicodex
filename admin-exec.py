@@ -27,7 +27,9 @@ class Configuration:
     service_uid: int = -1
     service_gid: int = -1
     auth_interval: float = 5
-    runtime: float = 31 * 60
+    # Production tasks end on completion, disconnect or session revocation.
+    # A caller may set a shorter limit for an isolated broker test.
+    runtime: float | None = None
 
 
 def handshake(client):
@@ -225,7 +227,7 @@ def forward(client, child, config, request, identity):
     limit = 1024 * 1024
     while True:
         now = time.monotonic()
-        if now - started >= config.runtime:
+        if config.runtime is not None and now - started >= config.runtime:
             return 1.5
         if now >= authenticate_at:
             if account(config, request['session']) != identity:
@@ -243,7 +245,9 @@ def forward(client, child, config, request, identity):
         writable = ([client] if outgoing else [])
         if incoming and not child.stdin.closed:
             writable.append(child.stdin)
-        wait = min(1, max(0, authenticate_at - now), max(0, config.runtime - (now - started)))
+        wait = min(1, max(0, authenticate_at - now))
+        if config.runtime is not None:
+            wait = min(wait, max(0, config.runtime - (now - started)))
         if client_eof:
             wait = min(wait, max(0, eof_deadline - now))
         reads, writes, _ = select.select(readable, writable, [], wait)

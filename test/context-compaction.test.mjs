@@ -546,7 +546,7 @@ test('a worker that ignores no-compaction settings cannot start a native summary
   assert.equal(f.rpc().some(request => request.method === 'thread/compact/start'), false);
 });
 
-test('replacement sessions share the original active-time budget', async t => {
+test('replacement sessions continue past thirty total and per-session active minutes', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const f = await fixture(t, () => [], { contextPolicy: rolloverPolicy });
   while (!f.requests.length) await new Promise(resolve => setImmediate(resolve));
@@ -557,13 +557,18 @@ test('replacement sessions share the original active-time budget', async t => {
   while (f.requests.length < 2 && !f.settled()) await new Promise(resolve => setImmediate(resolve));
   f.relay.error = undefined;
   assert.equal(f.requests.length, 2);
-  t.mock.timers.tick(10 * 60_000);
-  await assert.rejects(f.done, /本轮处理超时/);
-  assert.equal(f.requests.length, 2, 'rollover does not grant another thirty minutes');
+  t.mock.timers.tick(40 * 60_000);
+  assert.equal(f.settled(), false);
+  await f.continue([completed('Task completed after a long continuation')]);
+  await f.done;
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.events.filter(event => event.type === 'rollover').length, 1);
+  assert.equal(f.rpc().filter(request => request.method === 'turn/interrupt').length, 0);
 });
 
 
-test('a completed spawn receipt waits for its child before replacing the session', async t => {
+test('a completed spawn receipt waits past thirty minutes for its child before replacing the session', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const f = await fixture(t, (request, requests, relay) => {
     if (requests.length > 1) { relay.error = undefined; return [completed('Task resumed after child finished')]; }
     relay.checkpointInput = [{ type: 'message', role: 'user', content: 'Delegated task' }];
@@ -576,6 +581,7 @@ test('a completed spawn receipt waits for its child before replacing the session
     ];
   }, { contextPolicy: rolloverPolicy, scenario: 'wait-child-rollover' });
   await f.status(/等待子任务完成/);
+  t.mock.timers.tick(45 * 60_000);
   assert.equal(f.settled(), false);
   assert.equal(f.requests.length, 1);
   assert.equal(f.events.some(event => event.type === 'rollover'), false);

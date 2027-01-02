@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('admin_broker', ROOT / 'admin-exec.py')
@@ -228,6 +229,43 @@ def revocation(f):
         assert stream.read() == b''
     finally:
         f.finish(client, stream)
+
+
+def long_running(f):
+    # Advance only the broker's monotonic clock. Session expiry uses actual
+    # wall time, and the CLI and socket remain real processes and connections.
+    original_time = worker.time
+    offset = [0]
+    worker.time = SimpleNamespace(monotonic=lambda: time.monotonic() + offset[0], time=time.time)
+    config = replace(f.config, runtime=worker.Configuration().runtime)
+    assert config.runtime is None, 'production broker still has a total task deadline'
+    client, stream = f.open(config=config)
+    child_pid = None
+    try:
+        assert json.loads(stream.readline()) == {'ok': True}
+        info = json.loads(stream.readline())
+        offset[0] = 32 * 60
+        client.sendall(b'past-thirty-one-minutes\n')
+        assert stream.readline() == b'past-thirty-one-minutes\n'
+        assert alive(info['pid']), 'active CLI was stopped by elapsed task time'
+        client.sendall(b'spawn-child\n')
+        child_pid = json.loads(stream.readline())['child']
+        assert alive(child_pid)
+        with f.connect_db() as db:
+            db.execute('DELETE FROM account_sessions')
+        assert stream.read() == b'', 'elapsed time disabled session revocation'
+        for _ in range(40):
+            if not alive(info['pid']) and not alive(child_pid):
+                break
+            time.sleep(.025)
+        assert not alive(info['pid']), 'revoked long task kept its CLI alive'
+        assert not alive(child_pid), 'revoked long task kept its tool alive'
+    finally:
+        f.finish(client, stream)
+        f.join()
+        worker.time = original_time
+        if child_pid and alive(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
 
 
 def alive(pid):

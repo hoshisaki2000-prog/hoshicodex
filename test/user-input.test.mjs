@@ -160,7 +160,7 @@ test('stopping while waiting clears the prompt and makes a late answer inert', a
   assert.equal(f.requests().some(value => value.id === 900), false);
 });
 
-test('waiting for a choice pauses active timeout, idle fallback and reconnect deadlines', async t => {
+test('waiting for a choice suspends idle fallback and reconnect deadlines', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const f = await fixture(t);
   await f.advance([{ method: 'error', params: { willRetry: true, error: {} } }]);
@@ -176,21 +176,21 @@ test('waiting for a choice pauses active timeout, idle fallback and reconnect de
   await f.advance([complete]); await f.done;
 });
 
-test('answering resumes the remaining active budget without granting a fresh thirty minutes', async t => {
+test('answering resumes the same task past thirty active minutes', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const f = await fixture(t);
-  const rejected = assert.rejects(f.done, /本轮处理超时/);
   await f.advance([]);
   t.mock.timers.tick(10 * 60_000);
   await f.advance([prompt()]);
   t.mock.timers.tick(2 * 60 * 60_000);
   assert.equal(f.request.respond({ direction: { answers: ['交互体验'] } }), true);
-  t.mock.timers.tick(20 * 60_000 - 1);
+  t.mock.timers.tick(45 * 60_000);
   await f.advance([]);
   assert.equal(f.settled(), false);
-  t.mock.timers.tick(1);
-  await rejected;
+  assert.equal(f.request, null);
+  await f.advance([complete]); await f.done;
   assert.equal(f.requests().filter(value => value.method === 'turn/start').length, 1);
+  assert.equal(f.requests().filter(value => value.method === 'turn/interrupt').length, 0);
 });
 
 test('completing a turn clears pending questions without fabricating an answer', async t => {

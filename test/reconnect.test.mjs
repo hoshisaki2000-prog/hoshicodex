@@ -121,9 +121,9 @@ test('retry notices and metadata cannot extend a stalled reconnect indefinitely'
 for (const [label, progress] of [
   ['answer', { method: 'item/agentMessage/delta', params: { itemId: 'answer', delta: 'Offline progress' } }],
   ['reasoning', { method: 'item/reasoning/textDelta', params: { itemId: 'reasoning', delta: 'private-reasoning' } }],
-  ['tool', { method: 'item/started', params: { item: { id: 'tool', type: 'commandExecution', command: 'sleep 300', status: 'inProgress' } } }],
+  ['tool', { method: 'item/started', params: { item: { id: 'tool', type: 'commandExecution', command: 'sleep 2700', status: 'inProgress' } } }],
 ]) {
-  test(label + ' progress clears reconnect state and permits long work', async t => {
+  test(label + ' progress clears reconnect state and permits work past thirty minutes', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const f = await fixture(t);
     await f.advance([retry]);
@@ -132,7 +132,7 @@ for (const [label, progress] of [
     await f.advance([progress]);
     assert.equal(f.relay.error, undefined);
     assert.ok(f.events.some(event => event.text === '已重新连接，正在继续处理'));
-    t.mock.timers.tick(300_000);
+    t.mock.timers.tick(45 * 60_000);
     await f.advance([]);
     assert.equal(f.settled(), false);
     await f.advance([complete]);
@@ -159,13 +159,14 @@ test('a new disconnect after real recovery gets its own bounded wait', async t =
   assert.equal(f.events.filter(event => event.text === '正在重新连接 Codex').length, 2);
 });
 
-test('private upstream reasoning clears reconnect without requiring a public CLI delta', async t => {
+test('private upstream reasoning clears reconnect and keeps long work running without a public CLI delta', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = await fixture(t);
   await f.advance([retry]);
   t.mock.timers.tick(119_000);
   f.relay.progressEvents.dispatchEvent(new Event('progress'));
-  t.mock.timers.tick(300_000);
+  t.mock.timers.tick(45 * 60_000);
+  f.relay.progressEvents.dispatchEvent(new Event('progress'));
   await f.advance([]);
   assert.equal(f.settled(), false);
   assert.ok(f.events.some(event => event.text === '已重新连接，正在继续处理'));
@@ -250,8 +251,12 @@ test('private semantic progress preserves the active context compaction status a
   assert.equal(f.requests().filter(request => request.method === 'turn/interrupt').length, 1);
 });
 
-test('stopping during reconnect interrupts once and does not restart the task', async t => {
+test('stopping a long task during reconnect interrupts once and does not restart it', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const f = await fixture(t);
+  await f.advance([]);
+  t.mock.timers.tick(45 * 60_000);
+  assert.equal(f.settled(), false);
   const rejected = assert.rejects(f.done, error => error.name === 'AbortError');
   await f.advance([retry]);
   f.controller.abort();
@@ -260,8 +265,12 @@ test('stopping during reconnect interrupts once and does not restart the task', 
   assert.equal(f.requests().filter(request => request.method === 'turn/interrupt').length, 1);
 });
 
-test('a terminal relay failure stops reconnecting immediately', async t => {
+test('a terminal relay failure still stops a long task immediately', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const f = await fixture(t);
+  await f.advance([]);
+  t.mock.timers.tick(45 * 60_000);
+  assert.equal(f.settled(), false);
   const rejected = assert.rejects(f.done, /模型流超时/);
   await f.advance([retry]);
   f.relay.error = new Error('模型流超时');

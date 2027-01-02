@@ -195,7 +195,6 @@ async function runWithAccess({ provider, ...turn }, rootAccess, legacyHostSocket
     return runTextTurn({ provider, ...turn, instructions });
   }
   const rollover = provider.contextPolicy?.mode === 'rollover' && !turn.ephemeral;
-  const budget = { remaining: 30 * 60_000 };
   let next = turn;
   let checkpoint;
   let rounds = 0;
@@ -223,7 +222,7 @@ async function runWithAccess({ provider, ...turn }, rootAccess, legacyHostSocket
     } : turn.onEvent;
     try {
       await executeTurn({ ...next, onEvent, model: provider.model, sessionLimit: provider.sessionLimit,
-        contextPolicy: provider.contextPolicy, sessionContinuation: rounds > 0, budget, relay, rootAccess, legacyHostSocket });
+        contextPolicy: provider.contextPolicy, sessionContinuation: rounds > 0, relay, rootAccess, legacyHostSocket });
       return;
     } catch (error) {
       if (rollover && error instanceof SessionRolloverError) rolloverError = error;
@@ -239,7 +238,6 @@ async function runWithAccess({ provider, ...turn }, rootAccess, legacyHostSocket
     // executeTurn has awaited the old process's close. No tool from that
     // process can overlap work started by the replacement CLI session.
     turn.signal?.throwIfAborted();
-    if (budget.remaining <= 0) throw new Error('本轮处理超时，已停止生成。');
     const input = relay.checkpointInput;
     let progressed = false;
     for (const item of Array.isArray(input) ? input : []) {
@@ -273,7 +271,7 @@ async function executeTurn({
   cwd, threadId, prompt = '', images = [], model, effort, fastMode, onEvent, signal, relay,
   readOnly = false, ephemeral = false, codexHome, mode, messages = [], home = process.env.HOME,
   rootAccess, legacyHostSocket, contextUsage, autoCompact = 'adaptive', compactFirst = false, setProgressRequest,
-  sessionLimit, contextCalls, maxThreads, setUserInputRequest, contextPolicy, sessionContinuation = false, budget,
+  sessionLimit, contextCalls, maxThreads, setUserInputRequest, contextPolicy, sessionContinuation = false,
 }) {
   const noCompaction = contextPolicy?.mode === 'rollover' && !ephemeral;
   const planning = mode === 'plan';
@@ -382,23 +380,6 @@ async function executeTurn({
   const userInputRequests = new Map();
   const pendingTools = new Set();
   const pendingChildTerminals = new Map();
-  let turnTimer;
-  let turnTimerStarted;
-  let turnTimeRemaining = budget?.remaining ?? 30 * 60_000;
-
-  function resumeTurnTimer() {
-    if (stopping || userInputRequests.size || turnTimer) return;
-    turnTimerStarted = Date.now();
-    turnTimer = setTimeout(() => finish(new Error('本轮处理超时，已停止生成。'), true), turnTimeRemaining);
-  }
-
-  function pauseTurnTimer() {
-    if (!turnTimer) return;
-    clearTimeout(turnTimer);
-    turnTimer = undefined;
-    turnTimeRemaining = Math.max(1, turnTimeRemaining - (Date.now() - turnTimerStarted));
-  }
-
   function publishUserInput(answeredRequestId) {
     const request = userInputRequests.values().next().value;
     setUserInputRequest?.(request || null);
@@ -420,7 +401,6 @@ async function executeTurn({
     if (first === key) publishUserInput(answered ? removed.requestId : undefined);
     if (!userInputRequests.size && !stopping) {
       visibleProgress();
-      resumeTurnTimer();
       setProgressRequest?.(requestProgress);
       onEvent({ type: 'status', text: answered ? '已收到选择，正在继续处理' : '问题已结束，正在继续处理' });
     }
@@ -451,7 +431,6 @@ async function executeTurn({
     };
     answer.resetFinal();
     userInputRequests.set(key, request);
-    pauseTurnTimer();
     clearTimeout(startTimer);
     clearTimeout(idleTimer);
     idleTimer = undefined;
@@ -979,8 +958,8 @@ async function executeTurn({
         answer.itemText(params.item, method === 'item/completed');
         break;
       case 'error':
-        // Waiting is governed by the original active execution budget; late
-        // main-model reconnect notices cannot impose a shorter tool deadline.
+        // Late main-model reconnect notices cannot interrupt a pending tool
+        // or child task while its session is waiting to hand off.
         if (waitingRollover) break;
         if (relay.terminalError) return finish(compacting || automaticCompaction
           ? compactionFailure(params.error) : relay.terminalError, Boolean(params.willRetry));
@@ -1054,7 +1033,6 @@ async function executeTurn({
   const disconnect = () => finish(compacting || automaticCompaction ? compactionFailure(undefined,
     '压缩时 Codex 连接中断。已完成的操作会保留，可以换新会话接续任务。') : new Error('Codex 连接意外中断。'));
   startTimer = setTimeout(() => finish(new Error('Codex 启动超时。'), true), 60_000);
-  resumeTurnTimer();
   signal?.addEventListener('abort', abort, { once: true });
   relay.failureSignal?.addEventListener('abort', relayFailure, { once: true });
   relay.progressEvents?.addEventListener('progress', relayProgress);
@@ -1124,8 +1102,6 @@ async function executeTurn({
     failure.cliExit = diagnostic;
     console.warn('Codex 执行器提前退出', JSON.stringify(diagnostic));
   }
-  pauseTurnTimer();
-  if (budget) budget.remaining = turnTimeRemaining;
   clearUserInputs();
   clearTimeout(idleTimer);
   setProgressRequest?.(null);
@@ -1134,7 +1110,7 @@ async function executeTurn({
   relay.failureSignal?.removeEventListener('abort', relayFailure);
   relay.progressEvents?.removeEventListener('progress', relayProgress);
   relay.retryEvents?.removeEventListener('retry', relayRetry);
-  for (const timer of [startTimer, turnTimer, compactTimer, reconnectTimer, interruptTimer, terminateTimer, killTimer]) clearTimeout(timer);
+  for (const timer of [startTimer, compactTimer, reconnectTimer, interruptTimer, terminateTimer, killTimer]) clearTimeout(timer);
   lines.close();
   details.finish(!!failure || !stopping);
   if (failure) throw failure;
