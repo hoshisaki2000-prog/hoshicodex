@@ -20,7 +20,8 @@ async function unusedPort() {
   await new Promise(resolve => server.close(resolve));
   return port;
 }
-async function fixture(t, { legacy = false, production = false, blockedSandbox = false, legacyPolicy } = {}) {
+async function fixture(t, { legacy = false, production = false, blockedSandbox = false, legacyPolicy,
+  codexFixture = 'codex.mjs' } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'hoshicodex-test-'));
   const conf = join(home, 'credentials');
   mkdirSync(conf);
@@ -40,7 +41,7 @@ async function fixture(t, { legacy = false, production = false, blockedSandbox =
     previous.close();
   }
   const bin = join(home, 'fake-codex');
-  cpSync(join(root, 'test/fixtures/codex.mjs'), bin);
+  cpSync(join(root, 'test/fixtures', codexFixture), bin);
   chmodSync(bin, 0o700);
   let processChild;
   let port;
@@ -117,6 +118,69 @@ async function done(client, id) {
   }
   throw new Error('Offline turn did not finish.');
 }
+
+test('only administrators manage the persisted per-account task concurrency limit', async t => {
+  const site = await fixture(t, { codexFixture: 'isolation-codex.mjs' });
+  const admin = site.client(), member = site.client();
+  assert.equal((await admin.request('admin/tasks')).status, 401);
+  await admin.request('setup', { username: 'owner', password,
+    setupToken: readFileSync(join(site.conf, 'setup-token'), 'utf8') });
+  site.provision();
+  assert.equal((await member.request('register', { username: 'member', password })).status, 201);
+  assert.deepEqual((await admin.request('admin/tasks')).data, { maxConcurrentTasks: 2 });
+  assert.equal((await member.request('admin/tasks')).status, 403);
+  for (const maxConcurrentTasks of [1, 20, 21]) {
+    assert.equal((await member.request('admin/tasks', { maxConcurrentTasks }, 'PATCH')).status, 403);
+  }
+  assert.deepEqual((await admin.request('admin/tasks', { maxConcurrentTasks: 7 }, 'PATCH')).data,
+    { maxConcurrentTasks: 7 });
+  for (const body of [{}, { maxConcurrentTasks: 0 }, { maxConcurrentTasks: 21 },
+    { maxConcurrentTasks: -1 }, { maxConcurrentTasks: 1.5 }, { maxConcurrentTasks: '4' },
+    { maxConcurrentTasks: true }, { maxConcurrentTasks: null }, { max_concurrent_tasks: 4 },
+    { maxConcurrentTasks: 4, registrationOpen: false }, []]) {
+    assert.equal((await admin.request('admin/tasks', body, 'PATCH')).status, 400);
+    assert.deepEqual((await admin.request('admin/tasks')).data, { maxConcurrentTasks: 7 });
+  }
+  for (const maxConcurrentTasks of [1, 20, 3]) {
+    assert.deepEqual((await admin.request('admin/tasks', { maxConcurrentTasks }, 'PATCH')).data,
+      { maxConcurrentTasks });
+  }
+  for (const client of [admin, member]) {
+    for (const override of [{ maxConcurrentTasks: 20 }, { max_concurrent_tasks: 20 },
+      { taskPolicy: { maxConcurrentTasks: 20 } }]) {
+      assert.equal((await client.request('send', { requestId: randomUUID(), prompt: 'override', ...override })).status, 403);
+      assert.equal((await client.request('preferences', override, 'PATCH')).status, 400);
+    }
+  }
+  const send = client => client.request('send', { requestId: randomUUID(), prompt: 'keep this task running' });
+  await admin.request('admin/tasks', { maxConcurrentTasks: 1 }, 'PATCH');
+  const first = await send(member), own = await send(admin);
+  assert.equal(first.status, 200);
+  assert.equal(own.status, 200, 'the administrator has an independent task count');
+  assert.equal((await send(member)).status, 429);
+  await admin.request('admin/tasks', { maxConcurrentTasks: 3 }, 'PATCH');
+  const second = await send(member), third = await send(member);
+  assert.equal(second.status, 200);
+  assert.equal(third.status, 200, 'raising the limit reaches an already-open workspace');
+  assert.equal((await send(member)).status, 429);
+  await admin.request('admin/tasks', { maxConcurrentTasks: 1 }, 'PATCH');
+  for (const task of [first, second, third]) {
+    assert.equal((await member.request('chats/' + task.data.id)).data.chat.running, true);
+  }
+  const blocked = await send(member);
+  assert.equal(blocked.status, 429);
+  assert.match(blocked.data.error, /1/, 'the message identifies the current configured limit');
+  for (const task of [first, second, third]) {
+    assert.equal((await member.request('chats/' + task.data.id + '/stop', {})).status, 200);
+  }
+  assert.equal((await admin.request('chats/' + own.data.id)).data.chat.running, true);
+  await admin.request('chats/' + own.data.id + '/stop', {});
+  await admin.request('admin/tasks', { maxConcurrentTasks: 3 }, 'PATCH');
+  await site.restart();
+  assert.deepEqual((await admin.request('admin/tasks')).data, { maxConcurrentTasks: 3 });
+  assert.equal((await member.request('admin/tasks', { maxConcurrentTasks: 20 }, 'PATCH')).status, 403);
+  assert.deepEqual((await admin.request('admin/tasks')).data, { maxConcurrentTasks: 3 });
+});
 
 test('only administrators manage the persisted child-agent limit used by every new CLI process', async t => {
   const site = await fixture(t);

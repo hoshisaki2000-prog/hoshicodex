@@ -11,6 +11,7 @@ import { createUpdates, version } from './updates.mjs';
 import { sandboxStatus } from './codex-sandbox.mjs';
 import { adminExecution, adminRuntime, runAdminTurn } from './admin-runner.mjs';
 import { createAgentPolicy } from './agent-policy.mjs';
+import { createTaskPolicy } from './task-policy.mjs';
 
 process.umask(0o077);
 function panelOrigin(value) {
@@ -45,6 +46,7 @@ const accounts = createAccounts({ db, configured: providers.configured,
   legacyHash: credential('PANEL_HASH_FILE', 'password-hash'),
 });
 const agentPolicy = createAgentPolicy(db, ApiError);
+const taskPolicy = createTaskPolicy(db, ApiError);
 const workspaces = new Map();
 let closing = false;
 const updates = createUpdates(ApiError, () => providers.testing || [...workspaces.values()].some(space => space.busy));
@@ -64,6 +66,7 @@ function spaceFor(user) {
     space = createWorkspace({ home: join(dataHome, user.home), providers, ApiError, origin,
       authenticated: key => accounts.authenticate(key)?.id === user.id,
       updates, initialPolicy: initialTaskPolicy(), isAdmin: admin,
+      taskLimit: () => taskPolicy.current().maxConcurrentTasks,
       runTask: async ({ sessionKey, ...turn }) => {
         // Read for each new CLI process, including queued and persistent turns.
         // Request bodies and personal preferences never select this value.
@@ -138,6 +141,8 @@ async function handle(req, res) {
     accounts.requireAdmin(user);
     if (path === '/api/admin/agents' && method === 'GET') return json(res, agentPolicy.current());
     if (path === '/api/admin/agents' && method === 'PATCH') return json(res, agentPolicy.update(body));
+    if (path === '/api/admin/tasks' && method === 'GET') return json(res, taskPolicy.current());
+    if (path === '/api/admin/tasks' && method === 'PATCH') return json(res, taskPolicy.update(body));
     if (path === '/api/admin/users' && method === 'GET') {
       return json(res, { users: accounts.users().map(accounts.publicUser), ...accounts.status() });
     }
