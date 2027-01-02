@@ -413,7 +413,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     job.onEvent = onEvent;
     try {
       const progress = '需要使用工具时，请在首次操作前通过 commentary 用一句话向用户说明正在做什么。多步骤任务每完成一个关键阶段，简短说明实际发现和下一步。只描述公开的操作和结果，避免泄露凭据、原始日志或内部推理。最终答复使用 final_answer。简单问答直接回答。';
-      const clarify = '当用户目标不明确、存在会显著影响结果的多个方向，或需要用户作出偏好选择时，先简短说明要确认的事项，再使用 request_user_input 提供几个清晰选项并等待回答，收到选择后再按该方向执行。已有明确授权和上下文时直接推进，避免重复询问常规实施步骤。用户输入工具不可用时，在回复中列出选项并等待下一条用户消息，不替用户选择。';
+      const clarify = '当用户目标不明确、存在会显著影响结果的多个方向，或需要用户作出偏好选择时，先简短说明要确认的事项，再使用 request_user_input 提供几个清晰选项并等待回答，收到选择后再按该方向执行。一旦向用户提出方向选择，必须立即等待；未收到答案前不得运行命令、启动子智能体、自动续做或替用户选择。仅在回复正文列出选项不等于已调用提问工具。用户输入工具不可用时，在 final_answer 中列出选项并结束本轮，等待下一条用户消息。已有明确授权和上下文时直接推进，避免重复询问常规实施步骤。';
       options.instructions = [progress, clarify, options.instructions].filter(Boolean).join('\n\n');
       const turn = {
         cwd: workspace, home, codexHome: join(home, '.codex'), threadId, prompt, images, messages: history, ...options,

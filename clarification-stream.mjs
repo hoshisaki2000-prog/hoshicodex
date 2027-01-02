@@ -1,0 +1,216 @@
+import { createClarificationCall, findUserInputTool, isUserInputCall } from './clarification.mjs';
+import { ModelStreamError } from './model-stream.mjs';
+import { isUpstreamFailure } from './upstream-errors.mjs';
+
+const publicItem = item => ['message', 'reasoning'].includes(item?.type);
+const outputText = item => item?.type === 'message' && item.role === 'assistant' &&
+  Array.isArray(item.content) && item.content.some(part => part?.type === 'output_text')
+  ? item.content.filter(part => part?.type === 'output_text').map(part => part.text || '').join('\n') : null;
+
+// A plain-text choice can precede executable calls in the same model response.
+// Keep text streaming, but do not expose any executable item until the complete
+// response has established whether the user needs to choose first.
+export async function* guardClarificationStream(source, body) {
+  if (!findUserInputTool(body)) { yield* source; return; }
+  const items = new Map();
+  const itemKeys = new Map();
+  const indexes = new Map();
+  const buffered = [];
+  const text = new Map();
+  const fragments = new Map();
+  const toolArguments = new Map();
+  const decoder = new TextDecoder();
+  let nextIndex = 0;
+  let sequence = 0;
+  let pending = '';
+  let ended = false;
+
+  function keyOf(event) {
+    const id = event.item?.id || event.item_id;
+    if (itemKeys.has(id)) return itemKeys.get(id);
+    if (Number.isSafeInteger(event.output_index) && event.output_index >= 0) return event.output_index;
+    return id;
+  }
+  function remember(event) {
+    const key = keyOf(event);
+    if (key === undefined) return key;
+    if (event.item?.id || event.item_id) itemKeys.set(event.item?.id || event.item_id, key);
+    if (event.item) items.set(key, publicItem(event.item) ? event.item : { ...items.get(key), ...event.item });
+    const argumentField = /^response\.function_call_arguments\./.test(event.type) ? 'arguments' :
+      /^response\.custom_tool_call_input\./.test(event.type) ? 'input' : null;
+    if (argumentField) {
+      let value = toolArguments.get(key);
+      if (!value) toolArguments.set(key, value = {});
+      if (event.type.endsWith('.delta') && typeof event.delta === 'string') value[argumentField] =
+        (value[argumentField] || '') + event.delta;
+      if (event.type.endsWith('.done') && typeof event[argumentField] === 'string' && event[argumentField]) {
+        value[argumentField] = event[argumentField];
+      }
+    }
+    if (event.type === 'response.output_item.done') {
+      for (const field of ['arguments', 'input']) {
+        if (typeof event.item?.[field] !== 'string' || !event.item[field]) continue;
+        let value = toolArguments.get(key);
+        if (!value) toolArguments.set(key, value = {});
+        value[field] = event.item[field];
+      }
+    }
+    if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') {
+      let parts = fragments.get(key);
+      if (!parts) fragments.set(key, parts = new Map());
+      const part = event.content_index ?? 0;
+      parts.set(part, (parts.get(part) || '') + event.delta);
+    }
+    if (event.type === 'response.output_text.done' && typeof event.text === 'string') {
+      let parts = fragments.get(key);
+      if (!parts) fragments.set(key, parts = new Map());
+      parts.set(event.content_index ?? 0, event.text);
+    }
+    if (event.type === 'response.output_item.done') {
+      const complete = outputText(event.item);
+      if (complete !== null) text.set(key, complete);
+    }
+    return key;
+  }
+  function indexFor(key) {
+    if (!indexes.has(key)) indexes.set(key, nextIndex++);
+    return indexes.get(key);
+  }
+  function emit(event, key = keyOf(event)) {
+    const result = { ...event, sequence_number: sequence++ };
+    if (key !== undefined && (result.item || result.item_id ||
+        (Number.isSafeInteger(result.output_index) && result.output_index >= 0))) result.output_index = indexFor(key);
+    return 'event: ' + result.type + '\ndata: ' + JSON.stringify(result) + '\n\n';
+  }
+  function executable(event, key) {
+    if (event.item) return !publicItem(event.item);
+    if (items.has(key)) return !publicItem(items.get(key));
+    return /^response\.(?:function_call_arguments|custom_tool_call_input|.*_call)[.]/.test(event.type || '');
+  }
+  function finalItems(event) {
+    if (Array.isArray(event.response?.output)) {
+      for (const [originalIndex, item] of event.response.output.entries()) {
+        const key = itemKeys.get(item.id) ?? originalIndex;
+        const previous = items.get(key);
+        items.set(key, publicItem(item) ? item : { ...previous, ...item });
+        for (const field of ['arguments', 'input']) {
+          if (typeof item[field] !== 'string' || !item[field]) continue;
+          let value = toolArguments.get(key);
+          if (!value) toolArguments.set(key, value = {});
+          value[field] = item[field];
+        }
+        if (item.id) itemKeys.set(item.id, key);
+        const complete = outputText(item);
+        if (complete !== null) text.set(key, complete);
+      }
+    }
+    for (const [key, item] of items) {
+      const values = toolArguments.get(key);
+      if (!values) continue;
+      const complete = { ...item };
+      for (const field of ['arguments', 'input']) {
+        if (typeof values[field] === 'string' && values[field]) complete[field] = values[field];
+      }
+      items.set(key, complete);
+    }
+    return [...items.entries()];
+  }
+  function questionText() {
+    return [...new Set([...items.keys(), ...fragments.keys(), ...text.keys()])].map(key => text.has(key) ? text.get(key) :
+      [...(fragments.get(key) || new Map()).entries()].sort((a, b) => a[0] - b[0]).map(([, value]) => value).join('\n')).filter(Boolean).join('\n\n');
+  }
+  function* complete(event) {
+    const entries = finalItems(event);
+    const native = entries.filter(([, item]) => isUserInputCall(item));
+    const synthetic = native.length ? null : createClarificationCall(body, questionText());
+    const asking = native.length > 0 || synthetic;
+    const allowed = new Set(entries.filter(([, item]) => !asking || publicItem(item) || isUserInputCall(item)).map(([key]) => key));
+    const started = new Set();
+    const released = new Set();
+    function* start(key, item) {
+      if (started.has(key)) return;
+      started.add(key);
+      yield emit({ type: 'response.output_item.added', output_index: 0,
+        item: { ...item, status: 'in_progress', ...(item.type === 'function_call' ? { arguments: '' } : {}) } }, key);
+    }
+    for (const entry of buffered) {
+      if (!allowed.has(entry.key)) continue;
+      const item = items.get(entry.key);
+      if (entry.event.type === 'response.output_item.added') started.add(entry.key);
+      else yield* start(entry.key, item);
+      let value = entry.event;
+      if (value.type === 'response.output_item.done') value = { ...value, item };
+      else if (value.type === 'response.function_call_arguments.done') value = { ...value, arguments: item.arguments };
+      else if (value.type === 'response.custom_tool_call_input.done') value = { ...value, input: item.input };
+      yield emit(value, entry.key);
+      if (entry.event.type === 'response.output_item.done') released.add(entry.key);
+    }
+    for (const [key, item] of entries) {
+      if (!allowed.has(key)) continue;
+      indexFor(key);
+      // Compatible gateways may include a finished call only in the final
+      // output array. Give the CLI the same item lifecycle in that case.
+      if (!publicItem(item) && !released.has(key)) {
+        yield* start(key, item);
+        yield emit({ type: 'response.output_item.done', output_index: 0, item }, key);
+      }
+    }
+    if (synthetic) {
+      const key = 'clarification:' + synthetic.id;
+      items.set(key, synthetic);
+      allowed.add(key);
+      indexFor(key);
+      yield emit({ type: 'response.output_item.added', output_index: 0,
+        item: { ...synthetic, status: 'in_progress', arguments: '' } }, key);
+      yield emit({ type: 'response.output_item.done', output_index: 0, item: synthetic }, key);
+    }
+    const output = [...items.entries()].filter(([key]) => allowed.has(key))
+      .sort(([a], [b]) => indexFor(a) - indexFor(b)).map(([, item]) => item);
+    yield emit({ ...event, response: { ...event.response, output } });
+  }
+  function* frame(raw) {
+    const lines = raw.split('\n').map(line => line.replace(/\r$/, ''));
+    const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).replace(/^ /, '')).join('\n');
+    if (!data) { yield raw + '\n\n'; return; }
+    if (data === '[DONE]') { ended = true; yield 'data: [DONE]\n\n'; return; }
+    let event;
+    try { event = JSON.parse(data); }
+    catch { throw new ModelStreamError('模型服务返回了无效的流式数据，请检查接口协议。'); }
+    const key = remember(event);
+    if (event.type === 'response.completed' && !isUpstreamFailure(event) &&
+        (event.response?.status == null || event.response.status === 'completed')) {
+      yield* complete(event);
+      ended = true;
+      return;
+    }
+    if (['response.failed', 'response.incomplete', 'error'].includes(event.type) || isUpstreamFailure(event)) {
+      if (Array.isArray(event.response?.output)) event = { ...event, response: {
+        ...event.response, output: event.response.output.filter(publicItem),
+      } };
+      yield emit(event);
+      ended = true;
+      return;
+    }
+    if (executable(event, key)) { buffered.push({ key, event }); return; }
+    // The prelude must not expose an executable item carried by a gateway's
+    // full response snapshot before its successful terminal event.
+    if (Array.isArray(event.response?.output)) event = { ...event, response: {
+      ...event.response, output: event.response.output.filter(publicItem),
+    } };
+    yield emit(event, key);
+  }
+
+  for await (const chunk of source) {
+    pending += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
+    let end;
+    while ((end = pending.search(/\r?\n\r?\n/)) >= 0) {
+      const match = pending.slice(end).match(/^\r?\n\r?\n/)[0];
+      const raw = pending.slice(0, end);
+      pending = pending.slice(end + match.length);
+      yield* frame(raw);
+      if (ended) return;
+    }
+  }
+  pending += decoder.decode();
+  if (pending.trim()) yield* frame(pending);
+}

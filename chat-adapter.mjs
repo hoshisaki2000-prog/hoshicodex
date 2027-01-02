@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { modelLines, ModelStreamError } from './model-stream.mjs';
 import { isUpstreamFailure, ProviderError } from './upstream-errors.mjs';
+import { createClarificationCall, isUserInputCall } from './clarification.mjs';
 
 const invalid = () => new Error('模型服务返回了无法识别的对话内容。');
 const outputPart = text => ({ type: 'output_text', annotations: [], text });
@@ -236,7 +237,13 @@ async function relay(upstream, res, model, tools, probe, options) {
     emit('response.incomplete', { response });
     return;
   }
-  const items = Array.from(calls.values(), call => toolOutput(call, tools));
+  let items = Array.from(calls.values(), call => toolOutput(call, tools));
+  const questions = items.filter(isUserInputCall);
+  const fallback = !probe && !questions.length && createClarificationCall({ tools: [...tools.values()], tool_choice: options.toolChoice }, text);
+  // Clarification owns this response: commands and child agents generated in
+  // the same batch must wait for a subsequent model response after the answer.
+  if (questions.length) items = questions;
+  else if (fallback) items = [fallback];
   for (const item of items) {
     const output_index = response.output.length;
     const key = item.type === 'function_call' ? 'arguments' : 'input';
@@ -263,7 +270,7 @@ export async function handleChat({ body, res, request, probe = false, onProgress
       res.end(JSON.stringify({ error: { message: '模型服务拒绝请求。', type: 'api_error' } }));
       return;
     }
-    await relay(upstream, res, body.model, tools, probe, { onProgress, onFailure, onCompleted, idleMs });
+    await relay(upstream, res, body.model, tools, probe, { onProgress, onFailure, onCompleted, idleMs, toolChoice: body.tool_choice });
     res.end();
   } catch (error) {
     // Let the owning relay preserve phase deadlines and interrupted-stream

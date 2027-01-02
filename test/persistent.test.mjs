@@ -95,6 +95,141 @@ for (const scenario of ['repeating', 'blocked', 'config changed', 'unconfirmed']
   });
 }
 
+for (const control of ['missing', 'continue', 'done']) {
+  test('persistent mode waits for an unanswered direction choice despite a ' + control + ' marker', async t => {
+    const events = [];
+    let turns = 0;
+    const question = '这轮想优先推进哪个方向？\n\n' +
+      '- 完成桌面版，修复问题并打包\n' +
+      '- 扩充桌面版玩法，加入新关卡\n' +
+      '- 打磨战斗手感、画面和操作引导\n' +
+      '- 继续做手机版网页游戏';
+    await runPersistent(async turn => {
+      turns++;
+      assert.equal(turns, 1, 'a question must never start an automatic continuation');
+      turn.onEvent({ type: 'delta', text: question +
+        (control === 'missing' ? '' : '\n' + marker(turn) + control + ']]') });
+    }, { prompt: '继续优化项目', instructions: '', messages: [], images: [],
+      signal: t.signal, onEvent: event => events.push(event) }, () => {});
+    assert.equal(turns, 1);
+    assert.equal(events.at(-1).value.state, 'blocked');
+    assert.match(events.at(-1).value.note, /等待你的选择/);
+    assert.equal(events.findLast(event => event.type === 'delta').text, question);
+    assert.equal(events.some(event => event.type === 'status' && event.text === '准备接续任务'), false);
+  });
+}
+
+test('persistent mode continues after an ordinary implementation list', async t => {
+  const events = [];
+  let turns = 0;
+  await runPersistent(async turn => {
+    turns++;
+    const result = turns === 1 ? '已完成本轮改进：\n\n- 修复桌面版布局\n- 优化移动端操作\n\n接下来验证发布包。' : '发布包验证完成。';
+    turn.onEvent({ type: 'delta', text: result + '\n' + marker(turn) +
+      (turns === 1 ? 'continue]]' : 'done]]') });
+  }, { prompt: '持续优化项目', instructions: '', messages: [], images: [],
+    signal: t.signal, onEvent: event => events.push(event) }, () => {});
+  assert.equal(turns, 2);
+  assert.equal(events.at(-1).value.state, 'completed');
+});
+
+for (const asksAgain of [false, true]) {
+  test('persistent mode ' + (asksAgain ? 'waits for a new question after a prior answer' : 'completes after an answered question remains in the transcript'), async t => {
+    const events = [];
+    let turns = 0;
+    const question = '你希望先优化哪个方向？';
+    const options = '- 改善界面\n- 优化性能';
+    await runPersistent(async turn => {
+      turns++;
+      assert.equal(turns, 1);
+      turn.onEvent({ type: 'delta', text: question + '\n\n' + options });
+      turn.onEvent({ type: 'userInput', request: { requestId: 'answered-request',
+        questions: [{ question }] } });
+      turn.onEvent({ type: 'userInput', request: null, answeredRequestId: 'answered-request' });
+      turn.onEvent({ type: 'delta', text: '\n\n已按你的选择改善界面。' +
+        (asksAgain ? '\n\n接下来你想先选择哪一项？\n\n- 优化导航\n- 改善配色' : '') +
+        '\n' + marker(turn) + 'done]]' });
+    }, { prompt: '持续优化项目', instructions: '', messages: [], images: [],
+      signal: t.signal, onEvent: event => events.push(event) }, () => {});
+    assert.equal(turns, 1);
+    assert.equal(events.at(-1).value.state, asksAgain ? 'blocked' : 'completed');
+  });
+}
+
+for (const resolution of ['cleared', 'replaced', 'wrong answer id']) {
+  for (const control of ['continue', 'done']) {
+    test('persistent mode keeps an unanswered question blocked after ' + resolution + ' with a ' + control + ' marker', async t => {
+      const events = [];
+      let turns = 0;
+      const question = '你希望先优化哪个方向？';
+      await runPersistent(async turn => {
+        turns++;
+        assert.equal(turns, 1, 'request cleanup must not authorize a continuation');
+        turn.onEvent({ type: 'delta', text: question + '\n\n- 改善界面\n- 优化性能' });
+        turn.onEvent({ type: 'userInput', request: { requestId: 'unanswered-request',
+          questions: [{ question }] } });
+        turn.onEvent({ type: 'userInput', request: resolution === 'replaced' ? {
+          requestId: 'different-request', questions: [{ question: '需要补充什么信息？' }],
+        } : null, ...(resolution === 'wrong answer id' ? { answeredRequestId: 'different-request' } : {}) });
+        turn.onEvent({ type: 'delta', text: '\n' + marker(turn) + control + ']]' });
+      }, { prompt: '持续优化项目', instructions: '', messages: [], images: [],
+        signal: t.signal, onEvent: event => events.push(event) }, () => {});
+      assert.equal(turns, 1);
+      assert.equal(events.at(-1).value.state, 'blocked');
+      assert.match(events.at(-1).value.note, /等待你的选择/);
+      assert.equal(events.some(event => event.type === 'status' && event.text === '准备接续任务'), false);
+    });
+  }
+}
+
+for (const control of ['continue', 'done', 'no body']) {
+  test('persistent mode waits for a native question absent from the final body with ' + control, async t => {
+    const events = [];
+    let turns = 0;
+    const question = '先处理哪个方向？';
+    await runPersistent(async turn => {
+      turns++;
+      assert.equal(turns, 1);
+      turn.onEvent({ type: 'userInput', request: { requestId: 'tool-only-question', questions: [{
+        question, options: [{ label: '改善界面', description: '优化常用页面' },
+          { label: '优化性能', description: '缩短等待时间' }],
+      }] } });
+      turn.onEvent({ type: 'userInput', request: null });
+      if (control !== 'no body') {
+        turn.onEvent({ type: 'delta', text: '稍后继续处理。\n' + marker(turn) + control + ']]' });
+      }
+    }, { prompt: '持续优化项目', instructions: '', messages: [], images: [],
+      signal: t.signal, onEvent: event => events.push(event) }, () => {});
+    assert.equal(turns, 1);
+    assert.equal(events.at(-1).value.state, 'blocked');
+    assert.match(events.at(-1).value.note, /等待你的选择/);
+    const body = events.findLast(event => event.type === 'delta').text;
+    if (control === 'no body') {
+      assert.match(body, /先处理哪个方向/);
+      assert.match(body, /改善界面：优化常用页面/);
+      assert.match(body, /优化性能：缩短等待时间/);
+    } else assert.equal(body, '稍后继续处理。');
+    assert.equal(events.some(event => event.type === 'status' && event.text === '准备接续任务'), false);
+  });
+}
+
+test('persistent mode completes after an explicit answer to a tool-only question', async t => {
+  const events = [];
+  let turns = 0;
+  await runPersistent(async turn => {
+    turns++;
+    assert.equal(turns, 1);
+    turn.onEvent({ type: 'userInput', request: { requestId: 'tool-only-question', questions: [{
+      question: '先处理哪个方向？',
+    }] } });
+    turn.onEvent({ type: 'userInput', request: null, answeredRequestId: 'tool-only-question' });
+    turn.onEvent({ type: 'delta', text: '已按你的选择完成界面改进。\n' + marker(turn) + 'done]]' });
+  }, { prompt: '持续优化项目', instructions: '', messages: [], images: [],
+    signal: t.signal, onEvent: event => events.push(event) }, () => {});
+  assert.equal(turns, 1);
+  assert.equal(events.at(-1).value.state, 'completed');
+});
+
 test('persistent compaction clears the previous round usage from saved details and later continuations', async t => {
   const events = [];
   let rounds = 0;

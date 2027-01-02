@@ -1,12 +1,14 @@
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mergeRounds } from './turn-details.mjs';
+import { parseClarificationQuestions } from './clarification.mjs';
 
 // The final line is a turn-local control message. A fresh identifier keeps
 // quoted history, attachments and prior runs from requesting another round.
 function instructions(prefix) {
   return [
     '持久模式。持续推进用户本次目标，执行并验证所有已授权的步骤。不要停在计划或承诺上。每轮先核实已有进展，避免重复执行已成功的操作。不要扩展目标或权限。',
+    '需要用户选择方向或补充关键信息时，先提问并等待明确回答。问题尚未回答时不得调用其他工具或启动子智能体；只能标记 blocked，不能标记 continue 或自行选择。',
     '每轮给出简短可见的结果，最后单独一行输出以下三个状态之一，不要使用 Markdown 包裹。只在主对话最终答复中使用本轮标记。',
     prefix + 'done]] 目标已经完成，已给出最终结果。简单问题直接回答并选此项。',
     prefix + 'continue]] 已有实际进展，还有明确可自主执行的步骤。简述进展和下一步，系统将自动续做。',
@@ -48,6 +50,9 @@ export async function runPersistent(runTask, turn, pauseReason) {
     let raw = '';
     let visible = '';
     let details = previous;
+    const unansweredInputs = new Map();
+    const resolvedQuestions = new Set();
+    const questionKey = question => question.question.trim().replace(/\s+/g, ' ');
     function publish(complete = false) {
       const next = visibleText(raw, prefix, complete);
       if (next === visible) return;
@@ -66,6 +71,14 @@ export async function runPersistent(runTask, turn, pauseReason) {
       compactFirst: round === 1 && turn.compactFirst,
       instructions: turn.instructions + '\n\n' + instructions(prefix),
       onEvent(event) {
+        if (event.type === 'userInput') {
+          const answered = unansweredInputs.get(event.answeredRequestId);
+          if (answered) {
+            for (const question of answered.questions) resolvedQuestions.add(questionKey(question));
+            unansweredInputs.delete(event.answeredRequestId);
+          }
+          if (event.request) unansweredInputs.set(event.request.requestId, event.request);
+        }
         if (event.type === 'thread') threadId = event.threadId;
         if (event.type === 'calls') contextCalls = event.calls;
         if (event.type === 'details') {
@@ -80,9 +93,23 @@ export async function runPersistent(runTask, turn, pauseReason) {
     });
     signal.throwIfAborted();
     publish(true);
+    if (unansweredInputs.size && !visible.trim()) {
+      // Terminal cleanup can retire a native prompt without answering it. Keep
+      // its public question visible even when there was no assistant body.
+      raw = [...unansweredInputs.values()].flatMap(request => request.questions).map(question =>
+        question.question + (question.options?.length ? '\n\n' + question.options.map(option =>
+          '- ' + option.label + (option.description ? '：' + option.description : '')).join('\n') : '')).join('\n\n');
+      publish(true);
+    }
     const answer = visible.trim();
     if (!answer) throw new Error('模型未返回正文，请检查接口和模型。');
     const final = raw.trimEnd();
+    if (unansweredInputs.size) return status('blocked', '等待你的选择，回复后继续当前任务。');
+    // A text-only runner can ask for a choice without a structured tool call.
+    // Never let a missing or contradictory control marker choose for the user.
+    if (parseClarificationQuestions(answer)?.some(question => !resolvedQuestions.has(questionKey(question)))) {
+      return status('blocked', '等待你的选择，回复后继续当前任务。');
+    }
     if (final.endsWith(prefix + 'done]]')) return status('completed');
     if (final.endsWith(prefix + 'blocked]]')) return status('blocked', '请查看上方回复，补充信息后可继续。');
     const missing = !final.endsWith(prefix + 'continue]]');

@@ -40,6 +40,8 @@ function responseEvents(text) {
 async function fixture(t, { protocol = 'responses', respond } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'hoshi-provider-compact-'));
   mkdirSync(join(home, '.codex'));
+  // Keep offline CLI integration tests independent of plugin registry clones.
+  writeFileSync(join(home, '.codex', 'config.toml'), '[features]\nplugins = false\nremote_plugin = false\n');
   const saved = Object.fromEntries(['NODE_ENV', 'CODEX_BIN', 'PANEL_MASTER_FILE'].map(key => [key, process.env[key]]));
   process.env.PANEL_MASTER_FILE = join(home, 'master');
   writeFileSync(process.env.PANEL_MASTER_FILE, randomBytes(32));

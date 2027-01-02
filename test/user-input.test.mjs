@@ -97,6 +97,7 @@ test('a question remains pending until an explicit, valid answer resumes the sam
   assert.equal(request.respond({ direction: { answers: ['响应速度'] } }), false);
   await f.advance([]);
   assert.equal(f.request, null);
+  assert.equal(f.events.find(event => event.type === 'userInput' && event.answeredRequestId)?.answeredRequestId, request.requestId);
   assert.deepEqual(f.requests().find(value => value.id === 900),
     { id: 900, result: { answers: { direction: { answers: ['交互体验'] } } } });
   assert.equal(f.requests().find(value => value.method === 'thread/start').params.config['features.default_mode_request_user_input'], true);
@@ -129,6 +130,7 @@ test('resolution matches both the thread and exact RPC id and expires the answer
   assert.equal(f.request, request);
   await f.advance([{ method: 'serverRequest/resolved', params: { requestId: 900 } }]);
   assert.equal(f.request, null);
+  assert.equal(f.events.some(event => event.type === 'userInput' && event.answeredRequestId), false);
   assert.equal(request.respond({ direction: { answers: ['交互体验'] } }), false);
   await f.advance([complete]); await f.done;
 });
@@ -196,6 +198,7 @@ test('completing a turn clears pending questions without fabricating an answer',
   await f.advance([prompt()]); const request = f.request;
   await f.advance([complete]); await f.done;
   assert.equal(f.request, null);
+  assert.equal(f.events.some(event => event.type === 'userInput' && event.answeredRequestId), false);
   assert.equal(request.respond({ direction: { answers: ['交互体验'] } }), false);
   assert.equal(f.requests().some(value => value.id === 900), false);
 });
