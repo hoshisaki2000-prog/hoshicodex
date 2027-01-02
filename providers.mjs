@@ -11,6 +11,7 @@ import { pipeline } from 'node:stream/promises';
 import { runTurn } from './codex-bridge.mjs';
 import { handleChat } from './chat-adapter.mjs';
 import { modelLines, responseStream, ModelStreamError } from './model-stream.mjs';
+import { guardClarificationStream } from './clarification-stream.mjs';
 import { compactAt, compactAfterCalls, estimateCalls, defaultSessionLimit } from './context-policy.mjs';
 import { retryAfter, withUpstreamRetry } from './upstream-retry.mjs';
 import { primeModelStream } from './upstream-preflight.mjs';
@@ -609,7 +610,9 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       }
       res.writeHead(upstream.statusCode, resultHeaders);
       const source = !compact && resultHeaders['content-type'].includes('text/event-stream')
-        ? Readable.from(responseStream(upstream, streamOptions), { objectMode: false }) : upstream;
+        ? Readable.from(!probe && !nativeSummary
+          ? guardClarificationStream(responseStream(upstream, streamOptions), body)
+          : responseStream(upstream, streamOptions), { objectMode: false }) : upstream;
       const text = Readable.from(redact(source, secret), { objectMode: false });
       text.on('error', error => {
         // pipeline closes the response before rejecting. Remember an upstream

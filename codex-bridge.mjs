@@ -30,7 +30,7 @@ function contextFailure(error) {
 const modeInstructions = new Map([
   ['plan', '本轮只读。先检查现有情况，再给出可执行的方案、具体步骤和验证方法。请在最终回复中列出需要用户决定的问题。'],
   ['goal', '把本轮用户请求作为目标。明确完成条件，在授权范围内按步骤执行并核验结果，说明已完成项及仍存在的阻碍。目标仅限本轮。'],
-  ['team', '本轮主智能体请调用 spawn_agent，委派一个独立的子任务或复核工作，等待结果并在最终回复中汇总。子智能体只完成分配的工作。工具不可用时如实说明。'],
+  ['team', '本轮主智能体请调用 spawn_agent，委派一个独立的子任务或复核工作，等待结果并在最终回复中汇总。需要用户选择方向时，必须先提问并等待回答，确认方向后再委派。子智能体只完成分配的工作。工具不可用时如实说明。'],
 ]);
 
 // Neither the RPC error message nor the child process's stderr is safe to send to a browser.
@@ -302,12 +302,12 @@ async function executeTurn({
     turnTimeRemaining = Math.max(1, turnTimeRemaining - (Date.now() - turnTimerStarted));
   }
 
-  function publishUserInput() {
+  function publishUserInput(answeredRequestId) {
     const request = userInputRequests.values().next().value;
     setUserInputRequest?.(request || null);
     onEvent({ type: 'userInput', request: request ? {
       requestId: request.requestId, questions: request.questions,
-    } : null });
+    } : null, ...(answeredRequestId ? { answeredRequestId } : {}) });
   }
 
   function clearUserInputs() {
@@ -318,8 +318,9 @@ async function executeTurn({
 
   function removeUserInput(key, answered = false) {
     const first = userInputRequests.keys().next().value;
+    const removed = userInputRequests.get(key);
     if (!userInputRequests.delete(key)) return;
-    if (first === key) publishUserInput();
+    if (first === key) publishUserInput(answered ? removed.requestId : undefined);
     if (!userInputRequests.size && !stopping) {
       visibleProgress();
       resumeTurnTimer();
