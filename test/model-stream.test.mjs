@@ -154,19 +154,26 @@ for (const reason of ['stop', 'tool_calls', 'length', 'content_filter']) {
   });
 }
 
-test('a truncated Chat tool call followed by DONE is rejected', { timeout: 2000 }, async t => {
-  const upstream = Readable.from([frame({ choices: [{ delta: {
+const readCall = { tool_calls: [{ index: 0, function: { name: 'read', arguments: '{"path":"a"}' } }] };
+for (const [label, raw, tool_choice] of [
+  ['a truncated tool call followed by DONE', frame({ choices: [{ delta: {
     tool_calls: [{ index: 0, function: { name: 'read', arguments: '{"path":' } }],
-  } }] }) + 'data: [DONE]\n\n']);
-  upstream.statusCode = 200;
-  const server = createServer((req, res) => {
-    handleChat({ body: { model: 'test', tools: [{ type: 'function', name: 'read' }] }, res,
-      request: async () => upstream }).catch(() => res.destroy());
+  } }] }) + 'data: [DONE]\n\n'],
+  ['a JSON tool without a finish reason', JSON.stringify({ choices: [{ message: readCall }] })],
+  ['a call despite tool_choice none', frame({ choices: [{ delta: readCall, finish_reason: 'tool_calls' }] }), 'none'],
+]) {
+  test('Chat rejects ' + label, { timeout: 2000 }, async t => {
+    const upstream = Readable.from([raw]);
+    upstream.statusCode = 200;
+    const server = createServer((req, res) => {
+      handleChat({ body: { model: 'test', tools: [{ type: 'function', name: 'read' }], tool_choice }, res,
+        request: async () => upstream }).catch(() => res.destroy());
+    });
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const response = await fetch('http://127.0.0.1:' + server.address().port);
+    const result = await response.text();
+    assert.match(result, /response.failed/);
+    assert.doesNotMatch(result, /response.output_item.done/);
   });
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const response = await fetch('http://127.0.0.1:' + server.address().port);
-  const result = await response.text();
-  assert.match(result, /response.failed/);
-  assert.doesNotMatch(result, /response.output_item.done/);
-});
+}

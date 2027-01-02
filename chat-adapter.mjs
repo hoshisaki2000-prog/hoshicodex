@@ -237,6 +237,9 @@ async function relay(upstream, res, model, tools, probe, options) {
     emit('response.incomplete', { response });
     return;
   }
+  // Some gateways return an unfinished JSON message despite stream=true.
+  // A parseable message alone does not confirm that its calls can run.
+  if (calls.size && !['tool_calls', 'stop', 'function_call'].includes(finish)) throw invalid();
   let items = Array.from(calls.values(), call => toolOutput(call, tools));
   const questions = items.filter(isUserInputCall);
   const fallback = !probe && !questions.length && createClarificationCall({ tools: [...tools.values()], tool_choice: options.toolChoice }, text);
@@ -258,7 +261,7 @@ async function relay(upstream, res, model, tools, probe, options) {
 }
 
 export async function handleChat({ body, res, request, probe = false, onProgress, onFailure, onCompleted, idleMs }) {
-  const tools = probe ? new Map() : decodeTools(body);
+  const tools = probe || body.tool_choice === 'none' ? new Map() : decodeTools(body);
   const upstream = await request(toChat(body, tools));
   const cancel = () => upstream.destroy();
   res.once('close', cancel);

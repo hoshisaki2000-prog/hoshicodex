@@ -66,6 +66,23 @@ test('a single-user upgrade preserves legacy login SQL and the saved administrat
   assert.equal(f.db.prepare("SELECT value FROM preferences WHERE name='password-hash'").get().value, savedHash);
 });
 
+test('concurrent password changes from one session cannot silently overwrite one another', async t => {
+  const f = database(t);
+  const accounts = f.accounts({ legacyHash: passwordHash(password) });
+  const admin = await accounts.login({ username: 'admin', password });
+  let key;
+  accounts.session({ setHeader(name, value) {
+    key = digest(value.match(/__Host-codex_session=([a-f0-9]+)/)[1]);
+  } }, '', admin);
+  const values = ['first-password-change', 'second-password-change'];
+  const results = await Promise.allSettled(values.map(newPassword =>
+    accounts.changePassword(admin, key, { currentPassword: password, newPassword })));
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(results.find(result => result.status === 'rejected').reason.status, 409);
+  const chosen = values[results.findIndex(result => result.status === 'fulfilled')];
+  assert.equal((await accounts.login({ username: 'admin', password: chosen })).id, admin.id);
+});
+
 test('v0.4.0 sessions move once and revoked cookies stay revoked after restart', t => {
   const f = database(t);
   f.db.exec(`CREATE TABLE users (

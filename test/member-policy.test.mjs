@@ -154,6 +154,35 @@ test('live task-limit changes preserve active tasks, same-chat queues and interr
   await f.call(6);
 });
 
+test('a late stop or interrupt cannot cancel the next reply or drop its queue', { timeout: 5000 }, async t => {
+  const f = fixture(t);
+  const alice = f.open('alice');
+  const { id } = await send(alice, 'original task');
+  const path = 'chats/' + id;
+  const first = await f.call(0);
+  const original = (await alice.request(path)).messages.at(-1).id;
+  await send(alice, 'next task', { chatId: id, followUp: 'queue' });
+  await send(alice, 'still queued', { chatId: id, followUp: 'queue' });
+  first.complete();
+  const next = await f.call(1);
+  const current = (await alice.request(path)).messages.at(-1).id;
+  const interrupt = { requestId: randomUUID(), prompt: 'new direction', chatId: id, followUp: 'interrupt' };
+  await assert.rejects(alice.request(path + '/stop', { messageId: original }), { status: 409 });
+  await assert.rejects(alice.request('send', { ...interrupt, expectedMessageId: original }), { status: 409 });
+  assert.equal(next.turn.signal.aborted, false);
+  assert.equal((await alice.request(path)).chat.queue.length, 1);
+  const accepted = { ...interrupt, expectedMessageId: current };
+  await alice.request('send', accepted);
+  const replacement = await f.call(2);
+  assert.equal(next.turn.signal.aborted, true);
+  assert.equal((await alice.request('send', accepted)).id, id, 'a retried request stays idempotent');
+  assert.equal(replacement.turn.signal.aborted, false);
+  const messageId = (await alice.request(path)).messages.at(-1).id;
+  await alice.request(path + '/stop', { messageId });
+  assert.equal(replacement.turn.signal.aborted, true);
+  assert.equal((await alice.request(path)).chat.running, false);
+});
+
 test('task concurrency cannot be overridden through personal preferences or send requests', async t => {
   const f = fixture(t);
   for (const admin of [false, true]) {
@@ -255,6 +284,13 @@ test('live progress and progress requests are scoped to one running reply', { ti
   assert.equal((await progress()).live.source, 'compact');
   turn.onEvent({ type: 'compacted' });
   turn.onEvent({ type: 'pulse', source: 'tool' });
+  const pending = Promise.withResolvers();
+  turn.setProgressRequest(() => pending.promise);
+  const rejected = ask(id);
+  await assert.rejects(ask(id), { status: 429 });
+  pending.resolve(false);
+  await assert.rejects(rejected, { status: 409 });
+  assert.equal((await progress()).live.canAsk, true, 'a rejected request does not consume the cooldown');
   const request = t.mock.fn(async () => true);
   turn.setProgressRequest(request);
   const active = (await alice.request(path)).messages.at(-1);

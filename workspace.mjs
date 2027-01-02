@@ -303,11 +303,19 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     }
   }
 
+  function setUserInput(id, job, request) {
+    const changed = job.userInput?.requestId !== request?.requestId;
+    job.userInput = request;
+    if (!changed) return;
+    try { dot.onQuestion(getChat(id), Boolean(request)); }
+    catch { console.error('Dot 未能更新待回答提示'); }
+  }
+
   function finishTurn(id, job) {
     const { message, queue } = job;
     message.activity = '';
     delete message.details.userInput;
-    job.userInput = null;
+    setUserInput(id, job, null);
     message.details.endedAt = Date.now();
     message.details.elapsedMs = message.details.endedAt - message.createdAt;
     if (message.status === 'stopped' || message.status === 'error') {
@@ -392,8 +400,8 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         if (/重新连接 Codex|上游暂时不可用|提供商暂时限流/.test(event.text) && job.source !== 'compact' && !job.userInput) phase('retry');
         else if (event.text === '正在等待模型继续' || event.text === '准备接续任务') phase('waiting');
       } else if (event.type === 'details') {
-        const { policy, persistence, providerId, compactions, calls, userInput } = message.details;
-        message.details = { ...event.details, policy, persistence, providerId, compactions, calls, userInput };
+        const { policy, persistence, providerId, compactions, calls, userInput, readOnly, interruption } = message.details;
+        message.details = { ...event.details, policy, persistence, providerId, compactions, calls, userInput, readOnly, interruption };
       } else if (event.type === 'persistence') {
         message.details.persistence = event.value;
       } else if (event.type === 'notice') {
@@ -419,7 +427,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         cwd: workspace, home, codexHome: join(home, '.codex'), threadId, prompt, images, messages: history, ...options,
         signal: controller.signal, onEvent,
         setProgressRequest(request) { job.ask = request; },
-        setUserInputRequest(request) { job.userInput = request; },
+        setUserInputRequest(request) { setUserInput(id, job, request); },
       };
       if (options.mode === 'persistent') {
         await runPersistent(runTask, turn, () => {
@@ -497,10 +505,14 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       throw new ApiError(400, '后续消息处理方式无效。');
     }
     const job = jobs.get(chatId);
+    if (followUp === 'interrupt' && body.expectedMessageId !== undefined && job?.message.id !== body.expectedMessageId) {
+      throw new ApiError(409, '任务已变化，请刷新后再决定是否打断。');
+    }
     if (body.resumeFrom !== undefined) {
       const previous = chatId && latestMessage(chatId);
+      const readOnly = previous?.details?.readOnly || previous?.details?.lastProgress?.readOnly;
       if (!previous || previous.id !== body.resumeFrom || !['stopped','error'].includes(previous.status) ||
-          previous.mode !== mode || (previous.details.lastProgress?.readOnly && !options.readOnly && mode !== 'plan')) {
+          previous.mode !== mode || (readOnly && !options.readOnly && mode !== 'plan')) {
         throw new ApiError(409, '任务或权限已变化，请重新确认后继续。');
       }
       if (body.newSession) {
@@ -592,6 +604,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       createdAt, model: options.provider.model, provider: options.provider.name,
     };
     if (options.mode === 'persistent') message.details.persistence = { round: 1, state: 'running' };
+    if (options.readOnly) message.details.readOnly = true;
     if (options.contextCalls) message.details.calls = options.contextCalls;
     const paths = [];
     db.exec('BEGIN IMMEDIATE');
@@ -612,12 +625,12 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       }
       const urls = images.map(file => '/api/images/' + file.name);
       const insert = db.prepare(`INSERT INTO messages
-        (id, chatId, requestId, role, text, images, status, activity, createdAt, model, provider, mode, files)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+        (id, chatId, requestId, role, text, images, status, activity, createdAt, model, provider, mode, files, details)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
       insert.run(randomUUID(), id, requestId, 'user', prompt, JSON.stringify(urls), 'done', '', createdAt,
-        null, null, options.mode, JSON.stringify(files));
+        null, null, options.mode, JSON.stringify(files), null);
       insert.run(message.id, id, null, message.role, '', '[]', message.status, message.activity, createdAt,
-        message.model, message.provider, options.mode, '[]');
+        message.model, message.provider, options.mode, '[]', JSON.stringify(message.details));
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
@@ -811,13 +824,22 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         throw new ApiError(409, '任务状态已变化，请刷新进度。');
       }
       if (Date.now() < job.nextAskAt) throw new ApiError(429, '已询问进展，请稍候。');
-      job.nextAskAt = Date.now() + 60_000;
-      if (!await job.ask()) throw new ApiError(409, '本轮暂时无法确认进度请求，请稍后查看。');
+      job.nextAskAt = Infinity;
+      let accepted = false;
+      try {
+        accepted = await job.ask() && jobs.get(id) === job && !job.userInput && !job.controller.signal.aborted;
+      } finally {
+        job.nextAskAt = accepted ? Date.now() + 60_000 : 0;
+      }
+      if (!accepted) throw new ApiError(409, '本轮暂时无法确认进度请求，请稍后查看。');
       return json(res, { ok: true });
     }
     if (method === 'POST' && action === 'stop') {
       const job = jobs.get(id);
       if (job) {
+        if (body.messageId !== undefined && body.messageId !== job.message.id) {
+          throw new ApiError(409, '任务已变化，请刷新后再决定是否停止。');
+        }
         job.queue.length = 0;
         job.controller.abort();
         await job.finished;

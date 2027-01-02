@@ -122,7 +122,7 @@ export function createDot({ $, el, button, icon, action, api, report, toast, mob
     send.replaceChildren(sending ? el('i','spinner') : icon(busy ? 'stop' : 'up'));
   }
   function update(next) {
-    const changed = next.last && state.last?.seq !== next.last.seq;
+    const changed = next.last && next.last.seq > (state.last?.seq || 0);
     if (state.busy !== next.busy) lastStream = Date.now();
     state = next;
     applyProfile(next.profile);
@@ -152,6 +152,7 @@ export function createDot({ $, el, button, icon, action, api, report, toast, mob
     if (reading || page.hidden || document.hidden || !follow || !state.unread || dialog.open || $('#settings').open) return;
     const seq = rows.at(-1)?.seq;
     if (!seq || seq <= lastRead || (state.busy && state.busy <= seq)) return;
+    const owner = session;
     reading = true;
     try {
       const current = connection;
@@ -160,7 +161,12 @@ export function createDot({ $, el, button, icon, action, api, report, toast, mob
       lastRead = seq;
       if (result.latest === state.latest && result.busy === state.busy) update(result);
     } catch { /* Retry on reconnect or the next visit. */ }
-    finally { reading = false; }
+    finally {
+      if (owner === session) {
+        reading = false;
+        if (rows.at(-1)?.seq > seq) markSeen();
+      }
+    }
   }
   function connect() {
     connection?.close();
@@ -278,11 +284,13 @@ export function createDot({ $, el, button, icon, action, api, report, toast, mob
     if (row.chatId) {
       const card = el('button','dot-card');
       card.dataset.kind = row.kind;
-      const labels = { task:'查看结果', failure:'查看问题', attention:'等待确认', delegated:'查看进度', queued:'查看队列进度' };
+      const labels = { task:'查看结果', failure:'查看问题', attention:'等待确认', question:'打开任务回答',
+        delegated:'查看进度', queued:'查看队列进度' };
       const label = el('span','',dotPreview(row.text) || '任务');
       label.append(el('small','',labels[row.kind] || '查看任务'));
-      card.append(icon(['attention','failure'].includes(row.kind) ? 'error' : 'checkList'),label,icon('right'));
-      card.onclick = action(() => progress(row.chatId));
+      card.append(icon(['attention','failure','question'].includes(row.kind) ? 'error' : 'checkList'),label,icon('right'));
+      card.onclick = row.kind === 'question' ? () => { location.hash = '#/' + row.chatId; }
+        : action(() => progress(row.chatId));
       body.append(card);
     } else if (row.kind === 'reminder') {
       const note = el('button','dot-card');
@@ -308,7 +316,7 @@ export function createDot({ $, el, button, icon, action, api, report, toast, mob
     entry.append(body);
     if (row.status === 'running' || mine) return entry;
     const footer = el('div','dot-tools');
-    if (row.chatId) {
+    if (row.chatId && row.kind !== 'question') {
       const link = el('a','','查看任务');
       link.href = '#/' + row.chatId;
       link.append(icon('right'));
@@ -369,7 +377,8 @@ export function createDot({ $, el, button, icon, action, api, report, toast, mob
     if (before) rows = [...data.messages,...rows];
     else {
       const first = data.messages[0]?.seq;
-      const previous = data.more && first ? rows.filter(m => m.seq < first) : [];
+      const previous = data.more && first ? rows.filter(m => m.seq < first &&
+        (m.kind !== 'question' || data.questions?.includes(m.seq))) : [];
       rows = [...previous,...data.messages];
     }
     if (before || data.messages.length === rows.length) older.hidden = !data.more;
@@ -382,7 +391,10 @@ export function createDot({ $, el, button, icon, action, api, report, toast, mob
   }
   async function submit(topic = false) {
     if (sending) return;
-    if (state.busy) return api('dot/stop',{seq:state.busy});
+    if (state.busy) {
+      if (topic) return toast('Dot 正在回复，请稍后再试。');
+      return api('dot/stop',{seq:state.busy});
+    }
     const prompt = topic ? '' : input.value.trim();
     if (!topic && !prompt) return;
     if (!request || request.prompt !== prompt || request.topic !== topic) {

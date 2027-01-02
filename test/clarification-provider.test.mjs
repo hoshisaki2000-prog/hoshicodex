@@ -41,7 +41,7 @@ function responseChunks(scenario) {
     ]), frame({ type: 'response.completed', response: { id: 'resp_direction', status: 'completed', output } })];
 }
 
-async function fixture(t, protocol, scenario) {
+async function fixture(t, protocol, scenario, streamType = 'text/event-stream') {
   const home = mkdtempSync(join(tmpdir(), 'hoshi-clarification-provider-'));
   const saved = process.env.PANEL_MASTER_FILE;
   process.env.PANEL_MASTER_FILE = join(home, 'master');
@@ -66,7 +66,7 @@ async function fixture(t, protocol, scenario) {
       }
       const stream = Readable.from(chunks.map(chunk => Buffer.from(chunk)));
       stream.statusCode = 200;
-      stream.headers = { 'content-type': compact ? 'application/json' : 'text/event-stream' };
+      stream.headers = { 'content-type': compact ? 'application/json' : streamType };
       streams.push(stream);
       callback(stream);
       next();
@@ -98,6 +98,24 @@ async function fixture(t, protocol, scenario) {
       text.split('\n').filter(line => line.startsWith('data:')).map(line => JSON.parse(line.slice(5))) };
   }
   return { relay, requests, send };
+}
+
+test('a mixed-case SSE media type still gates commands behind a user choice', async t => {
+  const f = await fixture(t, 'responses', 'prose', 'Text/Event-Stream; charset=utf-8');
+  const result = await f.send();
+  assert.match(result.text, /request_user_input/);
+  assert.doesNotMatch(result.text, /call_command/);
+});
+
+for (const compacting of [false, true]) {
+  test('Responses blocks unsolicited calls during ' + (compacting ? 'a native summary' : 'tool_choice none'), async t => {
+    const f = await fixture(t, 'responses', 'native');
+    f.relay.setContextState({ threadId: 'main', compacting, mode: 'standard' });
+    await assert.rejects(f.send(input({ none: !compacting })));
+    assert.match(f.relay.error.message, /只接受文本/);
+    assert.equal(f.relay.failureSignal.aborted, true);
+    assert.equal(f.requests.length, 1);
+  });
 }
 
 for (const protocol of ['responses', 'chat']) {

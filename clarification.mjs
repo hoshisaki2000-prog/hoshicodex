@@ -4,11 +4,12 @@ import { normalizeUserInputQuestions } from './user-input.mjs';
 // A compatibility fallback for models that ask for a direction in prose even
 // though the native blocking tool is available. Only inspect public assistant
 // text, never reasoning, tool output or quoted examples.
-const listItem = /^\s{0,3}(?:[-*+•]\s+|\d{1,2}[.)、]\s+|[A-Ha-h][.)、]\s+)(\S.*)$/u;
+const listItem = /^\s{0,3}(?:[-*+•]\s+|(?:\d{1,2}|[A-Ha-h])(?:[.)]\s+|、\s*))(\S.*)$/u;
 const clean = text => text.trim().replace(/^#{1,6}\s+/, '').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
 
 function asksForChoice(text) {
   if (!text || text.length > 1000) return false;
+  if (/^我(?:们)?(?:已(?:经)?|会|将)?(?:决定|选择|倾向)/u.test(text) && !/[你您？?]/u.test(text)) return false;
   const chinese = /(?:哪(?:个|一|项|种|条|部分|方面)|什么方向|(?:先|优先)做什么|从哪(?:里|儿)开始|怎么(?:继续|推进|安排)|选(?:择|一)|决定|偏好|倾向)/u.test(text) &&
     /(?:你|您|想|希望|要|需要|请选择|选一|决定|确认|先|优先|这轮|本轮|接下来|继续|偏好|倾向)/u.test(text) &&
     /[？?：:]$|(?:请选择|请选一|选一个|选一项)/u.test(text);

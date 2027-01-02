@@ -226,6 +226,20 @@ test('Dot names a typed timeout without exposing its arbitrary message', async t
   assert.doesNotMatch(JSON.stringify([reply,f.warnings]),/private-/);
 });
 
+test('Dot honors stop even when a provider resolves successfully in the same tick', async t => {
+  const f = fixture(t, { streamReply: async () => 'last reply' });
+  f.state.configured = true;
+  f.invoke('/send',{requestId:randomUUID(),prompt:'test'});
+  const seq = f.page().busy;
+  f.invoke('/stop',{seq});
+  await settle();
+  assert.equal(f.page().messages.at(-1).status,'stopped');
+  f.invoke('/send',{requestId:randomUUID(),prompt:'follow-up'});
+  f.invoke('/stop',{seq});
+  await settle();
+  assert.equal(f.page().messages.at(-1).status,'done');
+});
+
 test('stopping Dot keeps the reply stopped without recording a provider failure', async t => {
   const f = fixture(t, { streamReply: async ({signal}) => {
     await new Promise((resolve,reject) => signal.addEventListener('abort',() =>

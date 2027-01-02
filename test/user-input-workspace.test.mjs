@@ -83,6 +83,8 @@ function fixture(t) {
           turn.signal.removeEventListener('abort', abort);
           turn.setUserInputRequest(null);
           turn.onEvent({ type: 'userInput', request: null });
+          // Codex finalizes interrupted tool activity after the abort signal.
+          if (turn.signal.aborted) turn.onEvent({ type: 'details', details: { steps: [] } });
         }
       },
     };
@@ -170,6 +172,37 @@ test('an input request survives history, progress and SSE reloads until a single
     assert.deepEqual(account.calls[0].answers, validAnswers());
   });
 
+test('Dot surfaces waiting choices privately and retires them on answer, stop or restart', async t => {
+  const f = fixture(t);
+  const alice = f.open('alice'), bob = f.open('bob');
+  await alice.request('dot/settings', { issuesOnly: true }, 'PATCH');
+  const waiting = async account => (await account.request('dot')).messages.filter(row => row.kind === 'question');
+  const task = await alice.send();
+  const notices = await waiting(alice);
+  assert.deepEqual(notices.map(row => row.chatId), [task.chatId]);
+  assert.doesNotMatch(JSON.stringify(notices), /工作方向|修复错误|补充信息/);
+  assert.deepEqual(await waiting(bob), []);
+  const db = new DatabaseSync(join(alice.home, 'state', 'panel.sqlite'));
+  const add = db.prepare("INSERT INTO dot_messages(role,kind,text,createdAt) VALUES ('assistant','reply','sample',?)");
+  for (let i = 0; i < 51; i++) add.run(Date.now());
+  db.close();
+  assert.deepEqual((await alice.request('dot')).questions, [notices[0].seq], 'older cards remain linked to live tasks');
+  await alice.request(answerPath(task), answerBody(task));
+  assert.deepEqual((await alice.request('dot')).questions, []);
+  assert.deepEqual(await waiting(alice), []);
+  assert.doesNotMatch(JSON.stringify(await alice.request('dot')), /private-answer-only/);
+  const stopped = await alice.send();
+  await alice.request('chats/' + stopped.chatId + '/stop', { messageId: stopped.messageId });
+  assert.deepEqual(await waiting(alice), []);
+  await alice.send();
+  assert.equal((await waiting(alice)).length, 1);
+  await alice.restart();
+  assert.deepEqual(await waiting(alice), []);
+  await alice.request('dot/settings', { pause: true }, 'PATCH');
+  await alice.send();
+  assert.deepEqual(await waiting(alice), []);
+});
+
 test('invalid, incomplete and stale answers cannot release a waiting task', { timeout: 5000 }, async t => {
   const account = fixture(t).open('alice');
   const task = await account.send();
@@ -222,6 +255,7 @@ test('stop clears the pending question and a late answer cannot restart the task
   assert.equal(state.chat.running, false);
   assert.equal(state.messages.at(-1).status, 'stopped');
   assert.equal(state.messages.at(-1).details.userInput, undefined);
+  assert.equal(state.messages.at(-1).details.interruption, undefined);
   await fails(account.request(answerPath(task), answerBody(task)), 409);
   assert.equal(account.calls[0].answered, false);
   assert.equal(account.calls.length, 1);
@@ -235,6 +269,7 @@ test('graceful restart and crash recovery retire pending requests while preservi
     await account.restart();
     let state = await account.request('chats/' + task.chatId);
     assert.equal(state.messages.at(-1).status, 'stopped');
+    assert.equal(state.messages.at(-1).details.interruption, 'restart');
     assert.equal(state.messages.at(-1).details.userInput, undefined);
     assert.match(state.messages.at(-1).text, /Already inspected/);
     await fails(account.request(answerPath(task), answerBody(task)), 409);
@@ -252,6 +287,26 @@ test('graceful restart and crash recovery retire pending requests while preservi
     await fails(account.request(answerPath(task), answerBody(task)), 409);
     assert.equal(account.calls.length, 1);
   });
+
+test('a crash before the first progress flush preserves the read-only restriction on resume', async t => {
+  const account = fixture(t).open('alice');
+  await account.request('preferences', { readOnly: true }, 'PATCH');
+  const task = await account.send();
+  const path = join(account.home, 'state', 'panel.sqlite');
+  const db = new DatabaseSync(path);
+  const initial = db.prepare('SELECT details FROM messages WHERE id=?').get(task.messageId).details;
+  db.close();
+  assert.equal(JSON.parse(initial).providerId, 'managed-provider');
+  await account.restart(() => {
+    const restored = new DatabaseSync(path);
+    restored.prepare("UPDATE messages SET status='running', details=? WHERE id=?").run(initial, task.messageId);
+    restored.close();
+  });
+  await account.request('preferences', { readOnly: false }, 'PATCH');
+  const resume = { requestId: randomUUID(), prompt: 'continue', chatId: task.chatId, resumeFrom: task.messageId };
+  await fails(account.request('send', resume), 409);
+  assert.equal(account.calls.length, 1);
+});
 
 test('secret answers are relayed to the waiting model without persisting or broadcasting the answer value',
   { timeout: 5000 }, async t => {

@@ -48,6 +48,10 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
   const insert = db.prepare(`INSERT INTO dot_messages(role,kind,text,createdAt,requestId,chatId,status)
     VALUES (?,?,?,?,?,?,?)`);
   const update = db.prepare('UPDATE dot_messages SET text=?, status=? WHERE seq=?');
+  // Waiting questions only exist while their original Codex turn is live.
+  db.exec("DELETE FROM dot_messages WHERE kind='question'");
+  const removeQuestion = db.prepare("DELETE FROM dot_messages WHERE kind='question' AND requestId=?");
+  const pendingQuestions = db.prepare("SELECT seq FROM dot_messages WHERE requestId GLOB 'question-*'");
   for (const row of db.prepare("SELECT seq,text FROM dot_messages WHERE status='running'").all()) {
     update.run(interruptedText(row.text),'stopped',row.seq);
   }
@@ -94,7 +98,9 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
       const current = messages.find(row => row.seq === job.seq);
       if (current) current.text = job.text;
     }
-    return { ...summary(), messages, more:rows.length > 50, settings, reminders:reminders.all() };
+    const more = rows.length > 50;
+    const questions = more ? pendingQuestions.all().map(row => row.seq) : [];
+    return { ...summary(), messages, more, questions, settings, reminders:reminders.all() };
   }
   function emit(res, data) {
     sendSse(res,'data: ' + JSON.stringify(data) + '\n\n');
@@ -185,9 +191,9 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
       }
     } finally {
       clearTimeout(timer);
-      if (signal.aborted && turn.stopReason === 'restart') {
+      if (signal.aborted) {
         status = 'stopped';
-        turn.text = interruptedText(turn.text);
+        if (turn.stopReason === 'restart') turn.text = interruptedText(turn.text);
       }
       job = undefined;
       update.run(turn.text,status,turn.seq);
@@ -286,6 +292,20 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
   timer.unref();
   tick();
 
+  function taskTitle(chat) {
+    const title = dotPreview(chat.title) || '任务';
+    return title.length > 36 ? title.slice(0,36)+'…' : title;
+  }
+  function onQuestion(chat, waiting) {
+    const requestId = 'question-' + chat.id;
+    const removed = removeQuestion.run(requestId).changes;
+    if (waiting && settings.follow && settings.pausedUntil <= Date.now() && !chat.archived) {
+      // The question and any answers stay in the original task.
+      add('assistant','question','「' + taskTitle(chat) + '」正在等你回答',{ chatId:chat.id, requestId });
+    } else if (!removed) return;
+    revision++;
+    notify();
+  }
   function onTask(chat, message) {
     revision++;
     const blocked = message.details?.persistence?.state === 'blocked';
@@ -295,11 +315,9 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
       notify();
       return;
     }
-    const safeTitle = dotPreview(chat.title) || '任务';
-    const title = safeTitle.length > 36 ? safeTitle.slice(0,36)+'…' : safeTitle;
     const kind = message.status === 'error' ? 'failure' : blocked ? 'attention' : 'task';
     const status = { failure:'执行遇到问题', attention:'需要你确认', task:'有了新结果' };
-    add('assistant',kind,'「' + title + '」' + status[kind],{ chatId:chat.id });
+    add('assistant',kind,'「' + taskTitle(chat) + '」' + status[kind],{ chatId:chat.id });
     notify();
   }
   function configure(body) {
@@ -437,5 +455,5 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
     revision++;
     notify();
   }
-  return { handle, subscribe, onTask, close, stop, onDelete, get busy() { return Boolean(job); } };
+  return { handle, subscribe, onTask, onQuestion, close, stop, onDelete, get busy() { return Boolean(job); } };
 }

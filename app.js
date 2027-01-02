@@ -1,5 +1,5 @@
 import {
-  createElement, ArrowDown, ArrowRight, ArrowUp, ChevronDown, ChevronLeft, Archive,
+  createElement, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronDown, ChevronLeft, Archive,
   Pin, PinOff, ArchiveRestore, PanelLeft, SquarePen, Search, FolderOpen, Settings,
   Bug, CodeXml, Plus, Square, LayoutTemplate, X, Menu, LogOut, Copy, Pencil, Check,
   Trash2, Ellipsis, Eye, EyeOff, LockKeyhole, Terminal, RotateCcw, Download,
@@ -13,7 +13,7 @@ import {
 } from 'lucide';
 import { markdownBlocks } from './markdown-blocks.mjs';
 import { reconcileChildren } from './dom-reconcile.mjs';
-import { initSidebar } from './sidebar.js';
+import { initHistory, initSidebar, initSidebarSize } from './sidebar.js';
 import DOMPurify from 'dompurify';
 import { setupSilk } from './silk.js';
 import { openFiles } from './workspace-files.js';
@@ -31,7 +31,7 @@ import { createUserInput } from './user-input.js';
 const $ = selector => document.querySelector(selector);
 const markdownStates = new WeakMap();
 const elements = {
-  arrowRight: ArrowRight, up: ArrowUp, down: ArrowDown, chevron: ChevronDown, back: ChevronLeft,
+  arrowLeft: ArrowLeft, arrowRight: ArrowRight, up: ArrowUp, down: ArrowDown, chevron: ChevronDown, back: ChevronLeft,
   archive: Archive, pin: Pin, unpin: PinOff, restore: ArchiveRestore, sidebar: PanelLeft,
   write: SquarePen, search: Search, folder: FolderOpen, settings: Settings, bug: Bug,
   code: CodeXml, plus: Plus, stop: Square, layout: LayoutTemplate, x: X, menu: Menu,
@@ -72,6 +72,8 @@ composer.addEventListener('focusout', event => {
   // Forget normal blurs, but retain focus lost only because that layout hid it.
   if (event.relatedTarget || event.target.getClientRects().length) composerFocus = null;
 });
+const toggleSidebar = initSidebarSize(app, $('#resize-side'));
+const resetHistory = initHistory($('#previous-page'),$('#next-page'));
 initSidebar({ app, side: $('#side'), main: app.querySelector('main'), mobile });
 let signedIn = false;
 let authState = {};
@@ -94,6 +96,7 @@ let toastTimer;
 let imageJobs = 0;
 let failedRequest;
 let destination;
+let carryDraftTo;
 let dotDraft;
 const drafts = new Map();
 const compactNext = new Set();
@@ -212,10 +215,12 @@ function showLogin(state = authState) {
   navVersion++;
   listVersion++;
   currentStream?.close();
+  details.closeReview();
   dot.reset();
   userInput.reset();
   dotDraft = null;
   destination = null;
+  carryDraftTo = null;
   dialog.close();
   prefs.reset();
   prefs.setAccount(null);
@@ -315,6 +320,7 @@ async function enter() {
   authState = me;
   prefs.setAccount(me.user);
   tools.setAccount(me.user);
+  resetHistory();
   signedIn = true;
   $('#gate').hidden = true;
   app.hidden = false;
@@ -436,8 +442,18 @@ function setHeader() {
   $('#mobile-nav').replaceChildren(icon(active ? 'back' : 'menu'));
   $('#welcome').hidden = active;
   $('#messages').hidden = !active;
+  $('#live').disabled = !messages.length;
+  updateChanges(chat?.changes);
   updateInfo();
   moveComposer();
+}
+
+function updateChanges(changes) {
+  const control = $('#review-changes');
+  control.hidden = !changes || !messages.length;
+  if (control.hidden) return;
+  control.replaceChildren(el('span','plus-lines','+'+changes.added),
+    el('span','minus-lines','−'+changes.removed),icon('diff'));
 }
 
 async function navigate() {
@@ -445,6 +461,8 @@ async function navigate() {
   const version = ++navVersion;
   const id = location.hash.match(/^#\/([a-f0-9-]{36})$/)?.[1];
   const showingDot = location.hash === '#/dot';
+  const reopen = id && chat?.id === id && details.dockedTab;
+  details.closeReview();
   if (showingDot) {
     if (!chat) inboxOffset = scroll.scrollTop;
     app.classList.remove('writing');
@@ -452,6 +470,8 @@ async function navigate() {
   }
   const target = destination?.id === id ? destination : null;
   destination = null;
+  const carryDraft = id && !chat && carryDraftTo === id;
+  carryDraftTo = null;
   currentStream?.close();
   app.classList.remove('open');
   dialog.close();
@@ -464,19 +484,21 @@ async function navigate() {
       if (nearEnd()) readingPositions.delete(chat.id);
       else readingPositions.set(chat.id,scroll.scrollTop);
     }
-    if (input.value || uploads.length || tools.files.length || tools.mode !== 'default') {
-      drafts.set(chat?.id || '', { text: input.value, uploads, files:tools.files, mode:tools.mode });
+    if (!carryDraft) {
+      if (input.value || uploads.length || tools.files.length || tools.mode !== 'default') {
+        drafts.set(chat?.id || '', { text: input.value, uploads, files:tools.files, mode:tools.mode });
+      }
+      const draft = drafts.get(id || '');
+      uploads = draft?.uploads || [];
+      input.value = draft?.text || '';
+      tools.reset(draft);
+      drafts.delete(id || '');
     }
-    const draft = drafts.get(id || '');
-    uploads = draft?.uploads || [];
-    input.value = draft?.text || '';
-    tools.reset(draft);
-    drafts.delete(id || '');
     failedRequest = null;
   }
   updateJump(false);
   messages = [];
-  chat = id ? (chats.find(c => c.id === id) || {id, title:'加载中…'}) : null;
+  chat = id ? {id, title:'加载中…', ...chats.find(c => c.id === id)} : null;
   dot.setVisible(showingDot);
   setHeader();
   renderImages();
@@ -504,6 +526,7 @@ async function navigate() {
     messages = data.messages;
     setHeader();
     $('#messages').replaceChildren(...messages.map((message, index) => makeMessage(message, index)));
+    if (reopen && !dialog.open) details.open(messages,reopen);
     syncSend();
     if (target?.messageId) jumpTo(target);
     else if (readingPositions.has(id)) {
@@ -558,6 +581,14 @@ function watch(id) {
     lastSnapshot = performance.now();
     const follow = prefs.local.autoScroll && nearEnd();
     messages[messages.length - 1] = message;
+    if (JSON.stringify(message.details.changes) !== JSON.stringify(previous.details.changes)) {
+      const counts = {added:0,removed:0};
+      for (const change of message.details.changes || []) {
+        counts.added += change.added || 0;
+        counts.removed += change.removed || 0;
+      }
+      updateChanges(message.details.changes?.length ? counts : null);
+    }
     if (JSON.stringify(message.details.usage ?? null) !== JSON.stringify(chat.usage ?? null) ||
         message.details.calls?.count !== chat.calls?.count) {
       chat.usage = message.details.usage;
@@ -671,6 +702,7 @@ function timeLabel(time) {
 }
 function taskRow(item, showTime, inbox) {
   const row = el('div', 'task' + (item.id === chat?.id ? ' active' : ''));
+  row.dataset.id = item.id;
   if (item.running && prefs.local.liveTasks) row.classList.add('in-progress');
   const link = el('a');
   link.href = '#/' + item.id;
@@ -724,21 +756,30 @@ function taskRow(item, showTime, inbox) {
 }
 function fillList(root, items, emptyMessage, showTime = true) {
   const inbox = root.id === 'tasks';
-  root.replaceChildren();
   if (inbox && !listLoaded) {
     const loading = el('div','inbox-loader');
     loading.setAttribute('aria-label','正在读取任务');
     loading.append(el('i','spinner'));
-    root.append(loading);
+    root.replaceChildren(loading);
     return;
   }
+  const rows = new Map([...root.querySelectorAll('.task')].map(row => [row.dataset.id,row]));
+  const nodes = [];
+  const focused = document.activeElement;
+  const focusId = root.contains(focused) && focused.closest('.task')?.dataset.id;
   let prev;
   for (const item of items) {
-    const live = inbox && filter === 'all' && item.running && prefs.local.liveTasks;
+    const live = (!inbox || filter === 'all') && item.running && prefs.local.liveTasks;
     const title = live ? '进行中' : item.pinned ? '已置顶' : groupName(item.updatedAt);
-    if (prev !== title && !(inbox && (live || filter === 'pinned'))) root.append(el('h3','',title));
+    if (prev !== title && !(inbox && (live || filter === 'pinned'))) nodes.push(el('h3','',title));
     prev = title;
-    root.append(taskRow(item,showTime,inbox));
+    const signature = JSON.stringify([item,item.id === chat?.id,drafts.has(item.id),prefs.local.liveTasks,previews]);
+    let row = rows.get(item.id);
+    if (row?.taskSignature !== signature) {
+      row = taskRow(item,showTime,inbox);
+      row.taskSignature = signature;
+    }
+    nodes.push(row);
   }
   if (!items.length) {
     const empty = el('div','empty',emptyMessage);
@@ -753,7 +794,12 @@ function fillList(root, items, emptyMessage, showTime = true) {
         empty.append(start);
       }
     }
-    root.append(empty);
+    nodes.push(empty);
+  }
+  reconcileChildren(root,nodes);
+  if (focusId && document.activeElement !== focused) {
+    const row = nodes.find(node => node.dataset.id === focusId);
+    row?.querySelector(focused.matches('a') ? 'a' : 'button.icon')?.focus({preventScroll:true});
   }
 }
 function renderLists() {
@@ -763,7 +809,10 @@ function renderLists() {
     archived:chats.filter(c => c.archived), week:active.filter(c => Date.now()-c.updatedAt < 7*86400000),
   };
   const empty = {all:'暂无历史任务',running:'暂无进行中的任务',pinned:'暂无置顶任务',archived:'暂无归档任务',week:'最近 7 天没有任务'};
-  fillList($('#recent'),lists[prefs.local.threadFilter] || active,empty[prefs.local.threadFilter],false);
+  const recent = lists[prefs.local.threadFilter] || active;
+  const sorted = prefs.local.liveTasks
+    ? [...recent.filter(c => c.running),...recent.filter(c => !c.running)] : recent;
+  fillList($('#recent'),sorted,empty[prefs.local.threadFilter]);
   if (mobile.matches && !chat) {
     const inbox = filter === 'all' && prefs.local.liveTasks
       ? [...lists.running, ...active.filter(c => !c.running)] : lists[filter];
@@ -905,7 +954,7 @@ async function refresh(reconcile = false) {
   if (!same) {
     renderLists();
   } else {
-    for (const time of document.querySelectorAll('#tasks .task-time')) {
+    for (const time of document.querySelectorAll('.list .task-time')) {
       time.textContent = timeLabel(Number(time.dataset.at));
     }
   }
@@ -1083,8 +1132,8 @@ function chatMenu(item) {
   });
   option(item.archived ? 'restore' : 'archive',item.archived ? '取消归档' : '归档',() => change(item,{archived:!item.archived}));
   if (item.id === chat?.id) {
-    option('team','子智能体',() => details.open(messages,'agents'));
-    option('diff','文件变更',() => details.open(messages,'changes'));
+    option('team','子智能体',() => { dialog.close(); details.open(messages,'agents'); });
+    option('diff','文件变更',() => { dialog.close(); details.open(messages,'changes'); });
     if (mobile.matches) option('folder','工作区文件',files);
     option('write','新任务',() => home(true));
     if (mobile.matches) option('settings','设置',() => prefs.open());
@@ -1109,10 +1158,11 @@ function files() {
 const actions = {
   dot: () => dot.open(),
   expand: () => expandEditor(), collapse: collapseEditor, modes: modeMenu,
-  panel: () => app.classList.toggle(mobile.matches ? 'open' : 'folded'),
+  panel: () => mobile.matches ? app.classList.toggle('open') : toggleSidebar(),
   new: () => home(true), search: () => search(), model: prefs.modelMenu, files,
   settings: () => prefs.open(), providers: () => prefs.open('providers'),
-  activity: () => details.open(messages), connection: () => prefs.open('connection'),
+  activity: () => details.dockedTab === 'activity' ? details.closeReview() : details.open(messages),
+  changes: () => details.open(messages,'changes'), connection: () => prefs.open('connection'),
   effort: prefs.effortMenu, permission: () => tools.mode === 'plan' ? toast('方案模式只读，退出该模式后可调整权限') : prefs.permissionMenu(),
   archive: () => search('archived'), switch: () => search('switch'),
   find: () => search('thread'),
@@ -1131,13 +1181,16 @@ app.addEventListener('click', action(e => {
 }));
 $('#scrim').onclick = () => app.classList.remove('open');
 document.onkeydown = e => {
-  if (!signedIn || dialog.open || $('#settings').open || $('#add-menu').open) return;
+  if (!signedIn || e.defaultPrevented || e.isComposing || dialog.open || $('#settings').open || $('#add-menu').open) return;
+  if (e.key === 'Escape' && details.dockedTab) return details.closeReview(true);
   if (e.key === 'Escape' && app.classList.contains('with-dot')) return dot.back();
   if (e.key === 'Escape') {
     if (app.classList.contains('writing')) collapseEditor();
     else app.classList.remove('open');
   }
   if (!e.metaKey && !e.ctrlKey) return;
+  if (e.key.toLowerCase() === 'b' && !mobile.matches) { e.preventDefault(); toggleSidebar(); }
+  if (e.key === ',') { e.preventDefault(); prefs.open(); }
   if (e.key.toLowerCase() === 'k') { e.preventDefault(); search(); }
   if (chat && e.key.toLowerCase() === 'f') { e.preventDefault(); search('thread'); }
   if (e.key.toLowerCase() === 'o' && e.shiftKey) { e.preventDefault(); home(true); }
@@ -1303,7 +1356,7 @@ function updateLive(row, message) {
   if (!label) return;
   label.textContent = activityLabel(message);
   const ask = row.querySelector('.progress-check');
-  ask.hidden = !message.live?.canAsk || message.live.elapsedMs < 20000;
+  ask.hidden = !!message.details.userInput || !message.live?.canAsk || message.live.elapsedMs < 20000;
 }
 
 async function askProgress(id, messageId, ask) {
@@ -1575,7 +1628,8 @@ function syncSend() {
   const title = stop ? '停止生成' : !running ? '发送' : queued ? '加入队列' : '打断并发送';
   send.setAttribute('aria-label',title);
   send.title = title;
-  send.disabled = sending || imageJobs > 0 || tools.reading || (!running && !hasDraft);
+  const loading = !!chat && (!messages.length || (running && messages.at(-1).status !== 'running'));
+  send.disabled = sending || loading || imageJobs > 0 || tools.reading || (!running && !hasDraft);
   $('#attach').disabled = sending;
   $('#dictate').disabled = sending;
   $('#mode-chip').disabled = sending;
@@ -1660,15 +1714,45 @@ input.onkeydown = e => {
     if (!send.classList.contains('stop') && !send.disabled) composer.requestSubmit();
   }
 };
+// A response may arrive after switching tasks, or while typing the next
+// message with the mobile keyboard open. Remove only the submitted draft.
+function clearSubmitted(body, original) {
+  const key = body.chatId || '';
+  const current = key === (chat?.id || '');
+  const draft = current ? {text:input.value,uploads,files:tools.files,mode:tools.mode} : drafts.get(key);
+  if (!draft) return;
+  if (draft.text.startsWith(original)) draft.text = draft.text.slice(original.length);
+  draft.uploads = draft.uploads.filter(image => !body.images.includes(image));
+  draft.files = draft.files.filter(file => !body.files.includes(file));
+  if (draft.mode === body.mode) draft.mode = 'default';
+  if (!current) {
+    if (!draft.text && !draft.uploads.length && !draft.files.length && draft.mode === 'default') drafts.delete(key);
+    renderLists();
+    return;
+  }
+  app.classList.remove('writing');
+  if (input.value !== draft.text) input.value = draft.text;
+  uploads = draft.uploads;
+  tools.reset(draft);
+  renderImages();
+  resizeInput();
+}
+
 async function submit(text, images, clear = true, files = tools.files, mode = tools.mode,
   { compactFirst = compactNext.has(chat?.id), resumeFrom, newSession } = {}) {
   if (sending || (!text && !images.length && !files.length)) return;
   const version = navVersion;
-  const body = {chatId:chat?.id || null, prompt:text,images,files,mode};
+  const original = input.value;
+  const body = {chatId:chat?.id || null, prompt:text,images:[...images],files:[...files],mode};
   if (compactFirst) body.compactFirst = true;
   if (resumeFrom) body.resumeFrom = resumeFrom;
   if (newSession) body.newSession = true;
-  if (chat?.running) body.followUp = prefs.local.followUp;
+  if (chat?.running) {
+    const active = messages.at(-1);
+    if (active?.status !== 'running') return;
+    body.followUp = prefs.local.followUp;
+    if (body.followUp === 'interrupt') body.expectedMessageId = active.id;
+  }
   const same = failedRequest && failedRequest.prompt === text && failedRequest.chatId === body.chatId &&
     failedRequest.mode === mode && failedRequest.compactFirst === body.compactFirst && failedRequest.resumeFrom === resumeFrom &&
     failedRequest.newSession === body.newSession &&
@@ -1694,27 +1778,18 @@ async function submit(text, images, clear = true, files = tools.files, mode = to
     const result = await api('send',body);
     compactNext.delete(body.chatId);
     failedRequest = null;
-    if (navVersion !== version) {
-      if (clear) drafts.delete(body.chatId || '');
-      return;
-    }
-    if (clear) {
-      app.classList.remove('writing');
-      // When the mobile keyboard stays open, keep text typed during the request.
-      if (input.value.trim() === text) input.value = '';
-      else if (text && input.value.startsWith(text)) input.value = input.value.slice(text.length);
-      uploads = [];
-      tools.reset();
-      renderImages();
-      resizeInput();
-    }
+    if (clear) clearSubmitted(body,original);
+    if (navVersion !== version) return refresh(true).catch(report);
     if (result.queued && body.followUp === 'queue') {
       toast('已加入队列');
       await refresh(true);
       return;
     }
     if (result.id === chat?.id) await navigate();
-    else location.hash = '#/' + result.id;
+    else {
+      if (!body.chatId && clear) carryDraftTo = result.id;
+      location.hash = '#/' + result.id;
+    }
     refresh().catch(report);
   } catch (error) {
     if (!error.status && navVersion === version) failedRequest = {...body,images:[...images],files:[...files]};
@@ -1731,10 +1806,12 @@ composer.onsubmit = async e => {
   if (sending || send.disabled) return;
   if (chat?.running && send.classList.contains('stop')) {
     const id = chat.id;
+    const active = messages.at(-1);
+    if (active?.status !== 'running') return;
     send.disabled = true;
     try {
-      await api('chats/' + id + '/stop',{});
-      if (chat?.id === id && chat.running) await navigate();
+      await api('chats/' + id + '/stop',{messageId:active.id});
+      if (chat?.id === id && chat.running && messages.at(-1)?.id === active.id) await navigate();
     } catch (error) { report(error); }
     finally { syncSend(); }
   } else await submit(input.value.trim(),uploads);

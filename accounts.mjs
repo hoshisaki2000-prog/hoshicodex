@@ -139,12 +139,15 @@ export function createAccounts({ db, setupToken, legacyHash, configured }) {
     return current;
   }
   async function changePassword(user, key, body) {
-    if (!await verify(body.currentPassword, byId(user.id)?.passwordHash)) throw new ApiError(400, '当前密码不正确。');
+    const previousHash = byId(user.id)?.passwordHash;
+    if (!await verify(body.currentPassword, previousHash)) throw new ApiError(400, '当前密码不正确。');
     validatePassword(body.newPassword);
     if (body.currentPassword === body.newPassword) throw new ApiError(400, '新密码与当前密码相同。');
     const passwordHash = await hash(body.newPassword);
-    if (!authenticate(key)) throw new ApiError(401, '请重新登录。');
-    db.prepare('UPDATE users SET passwordHash=? WHERE id=?').run(passwordHash, user.id);
+    if (authenticate(key)?.id !== user.id) throw new ApiError(401, '请重新登录。');
+    const change = db.prepare('UPDATE users SET passwordHash=? WHERE id=? AND passwordHash=?')
+      .run(passwordHash, user.id, previousHash);
+    if (!change.changes) throw new ApiError(409, '密码已变更，请使用最新密码重试。');
     logoutOthers(user, key);
   }
   function logoutOthers(user, key) {

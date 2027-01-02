@@ -54,6 +54,8 @@ export function createTools({ textOnly = () => false, $, el, button, icon, openS
       chip.setAttribute('aria-label','退出' + info.title);
     }
     input.placeholder = info?.placeholder || baseHint;
+    const current = $('#current-mode');
+    if (current) current.textContent = info?.title || '默认模式';
     $('#composer').classList.toggle('planning',mode === 'plan');
     for (const b of document.querySelectorAll('[data-mode-pick]')) {
       b.setAttribute('aria-pressed',String(b.dataset.modePick === mode));

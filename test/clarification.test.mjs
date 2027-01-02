@@ -24,6 +24,10 @@ test('numbered, lettered, English and wrapped choices retain the user-facing wor
     assert.equal(questions?.[0].options[0].description, '保留已有进度', prompt);
   }
   assert.equal(parseClarificationQuestions('你想选择哪项？\nA. 修复问题\nB. 优化界面')[0].options.length, 2);
+  for (const list of ['1、修复问题\n2、优化界面', 'A、修复问题\nB、优化界面']) {
+    const options = parseClarificationQuestions('你想选择哪项？\n' + list)[0].options;
+    assert.deepEqual(options.map(option => option.label), ['修复问题', '优化界面']);
+  }
   assert.equal(parseClarificationQuestions('你想选择哪项？\n\n可选方向：\n- 修复问题\n- 优化界面')[0].options.length, 2);
 });
 
@@ -31,6 +35,8 @@ test('completed work, implementation plans, quotes, code and examples are never 
   for (const text of [
     '已完成本轮改进：\n- 修复问题\n- 优化界面',
     '接下来实施：\n1. 修复问题\n2. 优化界面',
+    '我决定先做以下两项：\n1. 修复问题\n2. 优化界面',
+    '你想选择哪项？\n1.0 修复问题\n2.0 优化界面',
     '> 你希望先处理哪一项？\n> - 修复问题\n> - 优化界面',
     '```text\n' + question + '\n```',
     '~~~text\n' + question + '\n~~~',

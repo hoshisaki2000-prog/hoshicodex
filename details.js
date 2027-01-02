@@ -132,15 +132,34 @@ function when(time) {
 }
 
 export function createDetails({ $, el, icon, button, openSheet, markdown }) {
-  const sheet = $('#sheet');
+  let sheet = $('#sheet');
   const dialog = $('#dialog');
+  const review = $('#review');
+  const wide = matchMedia('(min-width: 1150px)');
   const expanded = new Map();
   const deferred = new WeakMap();
   let activityMode = 'open';
   const received = new WeakMap();
   let ticker;
   let view;
-  dialog.addEventListener('close', () => { if (!dialog.open) view = null; });
+  dialog.addEventListener('close', () => {
+    if (!dialog.open && !view?.docked) view = null;
+  });
+  function closeReview(restoreFocus = false) {
+    if (!view?.docked) return;
+    const trigger = view.trigger;
+    view = null;
+    review.hidden = true;
+    sheet.replaceChildren();
+    $('#live').setAttribute('aria-expanded','false');
+    if (restoreFocus) (trigger?.isConnected ? trigger : $('#live')).focus({preventScroll:true});
+  }
+  if (review) {
+    $('#close-review').onclick = () => closeReview(true);
+    wide.addEventListener('change',() => {
+      if (!wide.matches) closeReview(review.contains(document.activeElement));
+    });
+  }
 
   function action(className, click, ...children) {
     const b = el('button',className);
@@ -189,7 +208,7 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
   // A single timer updates both the conversation and the open sheet. SSE may
   // replace their nodes, so never keep references to detached message rows.
   function tick() {
-    const clocks = document.querySelectorAll('#messages .turn-clock[data-origin], #dialog[open] .turn-clock[data-origin]');
+    const clocks = document.querySelectorAll(':is(#messages,#dialog[open],#review) .turn-clock[data-origin]');
     if (!clocks.length) {
       clearInterval(ticker);
       ticker = undefined;
@@ -384,7 +403,7 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
   }
 
   function sync(message) {
-    if (dialog.open && view?.root.isConnected && view.messages.has(message.id)) {
+    if ((dialog.open || view?.docked) && view?.root.isConnected && view.messages.has(message.id)) {
       view.messages.set(message.id,message);
       updateTabs();
       // A selected batch or file should not redraw when another one changes.
@@ -602,8 +621,10 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
   function switchTab(tab) {
     if (tab === view.tab) return;
     // Keep the bottom sheet's controls in place when opening a shorter list.
-    const bodyHeight = view.root.offsetHeight - (sheet.scrollHeight - sheet.clientHeight);
-    view.root.style.minHeight = 'min(' + bodyHeight + 'px, 70dvh)';
+    if (!view.docked) {
+      const bodyHeight = view.root.offsetHeight - (sheet.scrollHeight - sheet.clientHeight);
+      view.root.style.minHeight = 'min(' + bodyHeight + 'px, 70dvh)';
+    }
     view.positions[view.tab] = {
       item: view.item, listTop: view.top, scrollTop: sheet.scrollTop,
       scrollLeft: view.root.querySelector('.turn-diff')?.scrollLeft || 0,
@@ -736,11 +757,24 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
 
   function open(messages, tab = 'activity', batch) {
     const singleTurn = messages.length === 1 && messages[0].role === 'assistant';
-    openSheet(batch !== undefined ? tabs[tab] : singleTurn ? '本轮详情' : '任务详情');
+    const title = batch !== undefined ? tabs[tab] : singleTurn ? '本轮详情' : '任务详情';
+    const docked = !!review && wide.matches && !dialog.open;
+    const trigger = review?.contains(document.activeElement) ? view?.trigger : document.activeElement;
+    if (docked) {
+      sheet = $('#review-body');
+      sheet.replaceChildren();
+      $('#review-title').textContent = title;
+      $('#live').setAttribute('aria-expanded','true');
+      review.hidden = false;
+    } else {
+      closeReview();
+      sheet = $('#sheet');
+      openSheet(title);
+    }
     const turns = messages.filter(message => message.role !== 'user');
     const root = el('div','turn-view');
     view = {
-      root, tab, batch, positions: {}, wrap: document.documentElement.classList.contains('wrap-diff'),
+      root, tab, batch, docked, trigger, positions: {}, wrap: document.documentElement.classList.contains('wrap-diff'),
       timelines: new Map(),
       messages: new Map(turns.map(m => [m.id,m])),
       rounds: new Map(turns.map((m,i) => [m.id,i + 1])),
@@ -754,8 +788,14 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
       updateTabs();
     }
     sheet.append(root);
+    sheet.scrollTop = 0;
     render();
+    if (docked && trigger?.matches(':focus-visible')) {
+      (view.nav?.querySelector('[aria-selected=true]') || $('#close-review')).focus({preventScroll:true});
+    }
   }
 
-  return { append, open, progress, clock, sync, setActivityMode };
+  return { append, open, progress, clock, sync, setActivityMode, closeReview,
+    get dockedTab() { return view?.docked ? view.tab : null; }
+  };
 }

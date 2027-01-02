@@ -13,6 +13,7 @@ const outputText = item => item?.type === 'message' && item.role === 'assistant'
 export async function* guardClarificationStream(source, body) {
   if (!findUserInputTool(body)) { yield* source; return; }
   const items = new Map();
+  const finished = new Set();
   const itemKeys = new Map();
   const indexes = new Map();
   const buffered = [];
@@ -31,11 +32,33 @@ export async function* guardClarificationStream(source, body) {
     if (Number.isSafeInteger(event.output_index) && event.output_index >= 0) return event.output_index;
     return id;
   }
+  function recordItem(key, item, terminal) {
+    if (item.id) itemKeys.set(item.id, key);
+    if (publicItem(item)) {
+      items.set(key, item);
+      const complete = outputText(item);
+      if (terminal && complete?.trim()) text.set(key, complete);
+      return;
+    }
+    const merged = { ...items.get(key), ...item };
+    if (terminal) {
+      finished.add(key);
+      if (['function_call', 'custom_tool_call'].includes(item.type)) merged.status = item.status ?? 'completed';
+      for (const field of ['arguments', 'input']) {
+        if (typeof item[field] !== 'string' || !item[field]) continue;
+        let value = toolArguments.get(key);
+        if (!value) toolArguments.set(key, value = {});
+        value[field] = item[field];
+      }
+    }
+    items.set(key, merged);
+  }
   function remember(event) {
     const key = keyOf(event);
     if (key === undefined) return key;
-    if (event.item?.id || event.item_id) itemKeys.set(event.item?.id || event.item_id, key);
-    if (event.item) items.set(key, publicItem(event.item) ? event.item : { ...items.get(key), ...event.item });
+    if (finished.has(key)) return key;
+    if (event.item_id) itemKeys.set(event.item_id, key);
+    if (event.item) recordItem(key, event.item, event.type === 'response.output_item.done');
     const argumentField = /^response\.function_call_arguments\./.test(event.type) ? 'arguments' :
       /^response\.custom_tool_call_input\./.test(event.type) ? 'input' : null;
     if (argumentField) {
@@ -47,28 +70,18 @@ export async function* guardClarificationStream(source, body) {
         value[argumentField] = event[argumentField];
       }
     }
-    if (event.type === 'response.output_item.done') {
-      for (const field of ['arguments', 'input']) {
-        if (typeof event.item?.[field] !== 'string' || !event.item[field]) continue;
-        let value = toolArguments.get(key);
-        if (!value) toolArguments.set(key, value = {});
-        value[field] = event.item[field];
-      }
-    }
     if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') {
       let parts = fragments.get(key);
       if (!parts) fragments.set(key, parts = new Map());
       const part = event.content_index ?? 0;
       parts.set(part, (parts.get(part) || '') + event.delta);
     }
-    if (event.type === 'response.output_text.done' && typeof event.text === 'string') {
+    const doneText = event.type === 'response.output_text.done' ? event.text :
+      event.type === 'response.content_part.done' && event.part?.type === 'output_text' ? event.part.text : null;
+    if (typeof doneText === 'string' && doneText.trim()) {
       let parts = fragments.get(key);
       if (!parts) fragments.set(key, parts = new Map());
-      parts.set(event.content_index ?? 0, event.text);
-    }
-    if (event.type === 'response.output_item.done') {
-      const complete = outputText(event.item);
-      if (complete !== null) text.set(key, complete);
+      parts.set(event.content_index ?? 0, doneText);
     }
     return key;
   }
@@ -91,17 +104,7 @@ export async function* guardClarificationStream(source, body) {
     if (Array.isArray(event.response?.output)) {
       for (const [originalIndex, item] of event.response.output.entries()) {
         const key = itemKeys.get(item.id) ?? originalIndex;
-        const previous = items.get(key);
-        items.set(key, publicItem(item) ? item : { ...previous, ...item });
-        for (const field of ['arguments', 'input']) {
-          if (typeof item[field] !== 'string' || !item[field]) continue;
-          let value = toolArguments.get(key);
-          if (!value) toolArguments.set(key, value = {});
-          value[field] = item[field];
-        }
-        if (item.id) itemKeys.set(item.id, key);
-        const complete = outputText(item);
-        if (complete !== null) text.set(key, complete);
+        recordItem(key, item, true);
       }
     }
     for (const [key, item] of items) {
@@ -125,6 +128,13 @@ export async function* guardClarificationStream(source, body) {
     const synthetic = native.length ? null : createClarificationCall(body, questionText());
     const asking = native.length > 0 || synthetic;
     const allowed = new Set(entries.filter(([, item]) => !asking || publicItem(item) || isUserInputCall(item)).map(([key]) => key));
+    // Validate the entire batch before releasing even the first command.
+    for (const [key, item] of entries) {
+      if (allowed.has(key) && ['function_call', 'custom_tool_call'].includes(item.type) &&
+          (!finished.has(key) || item.status !== 'completed')) {
+        throw new ModelStreamError('模型返回了未完成的工具调用，请检查接口协议。');
+      }
+    }
     const started = new Set();
     const released = new Set();
     function* start(key, item) {
@@ -134,10 +144,12 @@ export async function* guardClarificationStream(source, body) {
         item: { ...item, status: 'in_progress', ...(item.type === 'function_call' ? { arguments: '' } : {}) } }, key);
     }
     for (const entry of buffered) {
-      if (!allowed.has(entry.key)) continue;
+      if (!allowed.has(entry.key) || released.has(entry.key)) continue;
       const item = items.get(entry.key);
-      if (entry.event.type === 'response.output_item.added') started.add(entry.key);
-      else yield* start(entry.key, item);
+      if (entry.event.type === 'response.output_item.added') {
+        if (started.has(entry.key)) continue;
+        started.add(entry.key);
+      } else yield* start(entry.key, item);
       let value = entry.event;
       if (value.type === 'response.output_item.done') value = { ...value, item };
       else if (value.type === 'response.function_call_arguments.done') value = { ...value, arguments: item.arguments };

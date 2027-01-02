@@ -1,3 +1,85 @@
+// Only traverse entries created during this login. The first back action
+// must never leave the workspace for a different site.
+export function initHistory(previous, next) {
+  let session;
+  let end;
+  let historyIndex;
+  function move(offset) {
+    previous.disabled = next.disabled = true;
+    history.go(offset);
+  }
+  previous.onclick = () => move(-1);
+  next.onclick = () => move(1);
+  function record() {
+    let position = history.state?.position;
+    if (!session) return;
+    if (history.state?.workspace !== session) {
+      position = historyIndex + 1;
+      end = position;
+      history.replaceState({workspace:session, position},'');
+    }
+    historyIndex = position;
+    previous.disabled = position === 0;
+    next.disabled = position === end;
+  }
+  function reset() {
+    session = Date.now();
+    historyIndex = -1;
+    record();
+  }
+  window.addEventListener('popstate',event => {
+    if (event.state?.workspace && event.state.workspace !== session) reset();
+  });
+  window.addEventListener('hashchange',record);
+  return reset;
+}
+
+export function initSidebarSize(app, handle) {
+  const min = 224;
+  const maximum = () => Math.min(364, Math.floor(window.innerWidth * .31));
+  const clamp = value => Math.max(min, Math.min(value, maximum()));
+  let width;
+  try {
+    width = Number(localStorage.getItem('codex-side-width')) || 0;
+    app.classList.toggle('folded', localStorage.getItem('codex-side-folded') === '1');
+  } catch { /* Storage may be disabled in a private window. */ }
+  function render() {
+    const current = clamp(width || Math.round(window.innerWidth * .21));
+    app.style.setProperty('--sidebar-width',current + 'px');
+    handle.setAttribute('aria-valuemin',min);
+    handle.setAttribute('aria-valuemax',Math.max(min,maximum()));
+    handle.setAttribute('aria-valuenow',current);
+  }
+  function save() {
+    try { localStorage.setItem('codex-side-width',String(width)); } catch {}
+  }
+  handle.onpointerdown = event => {
+    if (event.button !== 0 || !event.isPrimary) return;
+    handle.setPointerCapture(event.pointerId);
+  };
+  handle.onpointermove = event => {
+    if (!handle.hasPointerCapture(event.pointerId)) return;
+    width = clamp(event.clientX);
+    render();
+  };
+  handle.onlostpointercapture = save;
+  handle.ondblclick = () => { width = 0; render(); save(); };
+  handle.onkeydown = event => {
+    const step = event.key === 'ArrowLeft' ? -12 : event.key === 'ArrowRight' ? 12 : 0;
+    if (!step) return;
+    event.preventDefault();
+    width = clamp(Number(handle.getAttribute('aria-valuenow')) + step);
+    render();
+    save();
+  };
+  window.addEventListener('resize',render);
+  render();
+  return () => {
+    const folded = app.classList.toggle('folded');
+    try { localStorage.setItem('codex-side-folded',folded ? '1' : '0'); } catch {}
+  };
+}
+
 // The mobile drawer shares its open class with the existing navigation actions.
 export function initSidebar({ app, side, main, mobile }) {
   const document = app.ownerDocument;

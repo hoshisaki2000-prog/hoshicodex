@@ -313,17 +313,9 @@ dialog::backdrop { background: #11131847; }
 .message-model { display: flex; align-items: center; gap: 6px; }
 .message-model::before { content: ''; width: 7px; height: 7px; border-radius: 2px; background: var(--accent); }
 .bubble { background: var(--tint); border-bottom-right-radius: 7px; }
-.crumb { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 14px; white-space: nowrap; }
-.crumb svg:last-child { width: 14px; opacity: .7; }
 #side { padding-inline: 14px; }
 #side nav { gap: 2px; padding-bottom: 13px; border-bottom: 1px solid var(--line); margin-bottom: 6px; }
 #side nav button { height: 40px; }
-#side nav button:first-child {
-  margin-bottom: 7px; background: var(--text); color: var(--bg); font-weight: 560;
-  border-radius: 12px; height: 42px;
-}
-#side nav button:first-child kbd { color: inherit; opacity: .76; }
-#side nav button:first-child:hover { opacity: .9; }
 #side svg { stroke-width: 1.7; }
 #recent .empty { display: flex; gap: 10px; align-items: center; }
 #recent .empty svg { width: 17px; }
@@ -474,7 +466,7 @@ dialog::backdrop { background: #11131847; }
   .prefs-nav { flex-shrink: 0; }
 }
 @media (max-width:760px) {
-  .crumb, .home header [data-action=files],#app:not(.home) #gear { display: none; }
+   .home header [data-action=files],#app:not(.home) #gear { display: none; }
   #composer { padding: 15px 11px 11px; }
   .tools { gap: 2px; }
   .model,.effort,.permission { padding: 6px; gap: 4px; }
@@ -736,7 +728,6 @@ dialog::backdrop,#settings::backdrop { background: #0e0e143d; backdrop-filter: b
 
   /* The measured viewport already excludes the keyboard. Leave the transcript
      its own scroll area so controls never cover selectable text. */
-  #app:not(.home) main header { border-bottom: 1px solid var(--edge); }
   #app:not(.home) #scroll { scroll-padding-block: 14px; }
   #app:not(.home) #jump { background: var(--surface); }
   #app:not(.home) #messages { line-height: 1.68; }
@@ -759,14 +750,16 @@ dialog::backdrop,#settings::backdrop { background: #0e0e143d; backdrop-filter: b
   #attach svg { width: 21px; }
   #send { margin-left: 2px; }
   #dock.compact #composer {
-    display: flex; align-items: center; padding: 7px 9px; border-radius: 23px;
-    background: var(--surface); min-height: 54px;
+    display: flex; align-items: center; padding: 7px 9px; border-radius: 28px;
+    background: var(--chrome); min-height: 54px;
+    -webkit-backdrop-filter: blur(26px) saturate(155%);
+    backdrop-filter: blur(26px) saturate(155%);
   }
   #dock.compact .tools { display: contents; }
   #dock.compact .tools :is(.model,.effort,.permission),
   #dock.compact #send:disabled:not(.stop), #dock.compact:has(.stop) #dictate,
   #dock.compact #images, #dock.compact #documents { display: none; }
-  #dock.compact #attach { order: -1; border: 0; background: var(--side); }
+  #dock.compact #attach { order: -1; border: 0; background: transparent; }
   #dock.compact #attach svg { width: 21px; height: 21px; }
   #dock.compact #prompt { height: 30px !important; min-width: 0; flex: 1; padding-inline: 8px; line-height: 30px; }
   #dock.compact #dictate { width: 36px; }

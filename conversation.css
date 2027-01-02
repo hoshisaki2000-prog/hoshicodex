@@ -286,13 +286,24 @@
   #app.with-dot #dock { padding-top: 2px; }
   #app.with-dot #dock:has(#dot-input:focus) #dot-suggestions { display: none; }
   #messages .message+.assistant { margin-top: 19px; }
-  #messages .message-info { margin-bottom: 8px; }
+  #messages .message-info { margin-bottom: 9px; }
+  #messages .message-info img { width: 21px; height: 21px; }
+  #messages .message-info strong { font-size: 14px; font-weight: 550; }
+  #messages .turn-batch { min-height: 42px; }
+  #messages .turn-card { background: var(--side); border: 1px solid var(--edge); border-radius: 19px; }
+  [data-theme=dark] #messages .turn-card { background: #262628; }
+  #messages .turn-summary[aria-expanded=true] { background: var(--hover); }
+  #messages .turn-files .turn-file { min-height: 44px; }
+  #messages .turn-file svg { display: none; }
+  #messages .turn-card .turn-files > button + button { border-top: 1px solid var(--line); }
+  #messages .bubble { border-radius: 23px; padding: 12px 17px; }
+  [data-theme=dark] #messages .bubble { background: #212123; }
   #messages .turn-work + .text { margin-top: .65em; }
   #messages .assistant > .text > * + * { margin-top: .7em; }
   #messages .message-controls { gap: 1px; }
   #messages .message-controls .icon { width: 37px; }
   #messages .message-controls time { margin-left: auto; }
-  #app:not(.home) #messages { width: calc(100% - 38px); padding-block: 14px 5px; }
+  #app:not(.home) #messages { width: calc(100% - 38px); padding-block: 14px 12px; }
 }
 @media (max-width:359px) {
   .dot-tools { gap: 4px; }

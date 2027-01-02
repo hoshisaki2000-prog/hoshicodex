@@ -236,9 +236,9 @@ for (const path of ['/responses', '/responses/compact']) {
 }
 
 test('dedicated compact accepts JSON and normalizes compatible SSE completion into JSON', async t => {
-  for (const streaming of [false, true]) {
-    const f = await fixture(t, { respond: () => streaming
-      ? { type: 'text/event-stream', chunks: responseEvents('Offline summary.') }
+  for (const type of [null, 'text/event-stream', 'Text/Event-Stream; charset=utf-8']) {
+    const f = await fixture(t, { respond: () => type
+      ? { type, chunks: responseEvents('Offline summary.') }
       : { chunks: [JSON.stringify({ output: [{ type: 'message', role: 'assistant',
           content: [{ type: 'output_text', text: 'Offline summary.' }] }] })] } });
     const result = await f.send(await f.relay(), { path: '/responses/compact' });

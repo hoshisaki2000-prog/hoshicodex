@@ -167,6 +167,8 @@ async function parseBody(stream, maxBytes) {
   }
 }
 
+const isEventStream = type => /^\s*text\/event-stream\s*(?:;|$)/i.test(type);
+
 async function compactResponse(upstream, { idleMs = 60_000, secret } = {}) {
   const failure = event => compactionError(streamError(event, { httpStatus: upstream.statusCode, secret,
     operation: '/responses/compact' }), undefined, event);
@@ -175,7 +177,7 @@ async function compactResponse(upstream, { idleMs = 60_000, secret } = {}) {
   // Validate before the CLI sees it, while the shared request deadline applies.
   try {
     let result;
-    if ((upstream.headers['content-type'] || '').includes('text/event-stream')) {
+    if (isEventStream(upstream.headers['content-type'])) {
       let data = [];
       function consume(value) {
         if (value === '[DONE]') return true;
@@ -269,9 +271,10 @@ async function* redact(stream, secret) {
   if (tail) yield tail;
 }
 
-// A probe accepts text and reasoning only, even if the remote endpoint
-// attempts to call a tool.
-export async function* probeEvents(stream, { idleMs = 60_000, maxBytes = 2 * 1024 * 1024 } = {}) {
+// A probe, context summary or explicitly text-only turn must reject tool
+// events even if the gateway ignores the requested tools policy.
+export async function* probeEvents(stream, { idleMs = 60_000, maxBytes = 2 * 1024 * 1024,
+  toolError = '测试请求只接受文本回复。' } = {}) {
   let frame = [], data = [];
   function validate() {
     if (!data.length) return false;
@@ -288,7 +291,7 @@ export async function* probeEvents(stream, { idleMs = 60_000, maxBytes = 2 * 102
     const items = [event.item, ...(event.response?.output || [])].filter(Boolean);
     if (items.some(item => !['message', 'reasoning'].includes(item.type)) ||
         /function_call|tool_call|computer_call|file_search_call|web_search_call|code_interpreter_call|image_generation_call/.test(event.type || '')) {
-      throw new ProviderError('测试请求只接受文本回复。');
+      throw new ModelStreamError(toolError);
     }
     return ['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event.type);
   }
@@ -609,7 +612,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
         }
       }
       res.writeHead(upstream.statusCode, resultHeaders);
-      const source = !compact && resultHeaders['content-type'].includes('text/event-stream')
+      const source = !compact && isEventStream(resultHeaders['content-type'])
         ? Readable.from(!probe && !nativeSummary
           ? guardClarificationStream(responseStream(upstream, streamOptions), body)
           : responseStream(upstream, streamOptions), { objectMode: false }) : upstream;
@@ -619,7 +622,12 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
         // failure that arrived first, while ignoring errors caused by a cancel.
         if (!stop.aborted) sourceFailure = error;
       });
-      await pipeline(probe ? probeEvents(text) : text, res);
+      const textOnly = probe || (!compact && (nativeSummary || body.tool_choice === 'none'));
+      const textLimits = probe ? undefined : {
+        idleMs: streamOptions.idleMs ?? 300_000, maxBytes: 16 * 1024 * 1024,
+        toolError: '当前请求只接受文本回复，模型返回了工具调用。',
+      };
+      await pipeline(textOnly ? probeEvents(text, textLimits) : text, res);
     }
     relay().catch(error => {
       if (summaryLimit?.signal.aborted) error = summaryLimit.signal.reason;

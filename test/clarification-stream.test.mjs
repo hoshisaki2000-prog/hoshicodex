@@ -148,6 +148,49 @@ test('gateways omitting full message content still use the streamed public text 
   assert.equal(calls(result)[0].item.name, 'request_user_input');
 });
 
+test('empty terminal text cannot erase an earlier question and release its command', async () => {
+  const msg = message('');
+  for (const fragment of [
+    { type: 'response.output_text.delta', delta: choice },
+    { type: 'response.content_part.done', part: { type: 'output_text', text: choice } },
+  ]) {
+    const result = await run([
+      ...itemEvents(command, 0), { ...fragment, output_index: 1, item_id: msg.id },
+      { type: 'response.output_text.done', output_index: 1, item_id: msg.id, text: ' ' },
+      { type: 'response.output_item.done', output_index: 1, item: msg }, completed([command, msg]),
+    ]);
+    assert.deepEqual(calls(result).map(event => event.item.name), ['request_user_input']);
+    assert.doesNotMatch(JSON.stringify(result), /call_command/);
+  }
+});
+
+test('duplicate and reordered tool events release exactly one completed call and ignore late arguments', async () => {
+  const [added, done] = itemEvents(command, 0);
+  const delta = { type: 'response.function_call_arguments.delta', item_id: command.id, output_index: 0 };
+  const result = await run([
+    { ...delta, delta: 'partial' }, added, added, done, done, { ...delta, delta: 'late' },
+    completed([{ ...command, arguments: '' }]),
+  ]);
+  assert.deepEqual(result.map(event => event.type), [
+    'response.output_item.added', delta.type, 'response.output_item.done', 'response.completed',
+  ]);
+  assert.deepEqual(calls(result)[0].item, command);
+});
+
+test('a completed response cannot turn a pending or failed tool into an executable command', async () => {
+  const [added] = itemEvents(command, 0);
+  for (const output of [[], [added.item], [{ ...command, status: 'failed' }], [{ ...command, status: 'incomplete' }]]) {
+    const events = [];
+    const source = Readable.from([added, completed(output)].map(frame));
+    await assert.rejects(async () => {
+      for await (const chunk of guardClarificationStream(source, body)) events.push(...eventsOf(chunk));
+    }, /工具调用/);
+    assert.deepEqual(events, []);
+  }
+  const compatible = await run([added, completed([{ ...command, status: undefined }])]);
+  assert.deepEqual(calls(compatible)[0].item, command);
+});
+
 test('an executable item carried only by completed.output is also guarded', async () => {
   const result = await run([completed([command, message()])]);
   assert.equal(calls(result).length, 1);
