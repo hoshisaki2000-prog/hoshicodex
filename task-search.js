@@ -17,20 +17,31 @@ function highlight(node, text, term) {
 
 // Keep the full transcript out of search results. The active thread is
 // already in memory, so a local search can also show every matching turn.
-function withinThread(messages, term, chat) {
+export async function withinThread(messages, term, chat, {
+  current = () => true,
+  yieldTask = () => new Promise(resolve => setTimeout(resolve,0)),
+} = {}) {
   const results = [];
-  for (const message of messages) {
+  const query = term.toLowerCase();
+  for (let index = messages.length - 1; index >= 0; index--) {
+    // Yield between bounded batches so typing and dismissal can cancel a long scan.
+    if ((messages.length - 1 - index) % 80 === 0) {
+      if (!current()) return null;
+      if (index !== messages.length - 1) await yieldTask();
+      if (!current()) return null;
+    }
+    const message = messages[index];
     if (!term && message.role !== 'user') continue;
     const text = message.text || message.files?.[0]?.name || (message.images?.length ? '图片' : '');
     if (!text) continue;
-    const at = text.toLowerCase().indexOf(term.toLowerCase());
+    const at = query ? text.toLowerCase().indexOf(query) : 0;
     if (at < 0) continue;
     results.push({
       id:chat.id, messageId:message.id, role:message.role, time:message.createdAt,
       snippet:excerpt(text,at,term.length),
     });
   }
-  return results.reverse();
+  return current() ? results : null;
 }
 
 export function openSearch({ scope, chat, chats, messages, api, el, icon, button, openSheet, field,
@@ -47,7 +58,7 @@ export function openSearch({ scope, chat, chats, messages, api, el, icon, button
   const clear = button('x','清除搜索',() => {
     input.value = '';
     input.focus();
-    update();
+    update(true);
   });
   const bar = input.parentElement;
   bar.classList.add('search-bar');
@@ -64,62 +75,106 @@ export function openSearch({ scope, chat, chats, messages, api, el, icon, button
   const byId = new Map(chats.map(item => [item.id,item]));
   let version = 0;
   let timer;
+  const rowSelector = '.search-hit, .task a, .search-more';
   function display(matches, term) {
     list.replaceChildren();
+    list.removeAttribute('aria-busy');
     if (local && !term && matches.length) list.append(el('h3','','我的提问'));
-    for (const match of matches) {
-      const item = local ? chat : byId.get(match.id);
-      if (!item) continue;
-      const hit = el('button','search-hit');
-      const label = el('span','hit-body');
-      const name = el('span','hit-title');
-      const role = match.role === 'user' ? '你' : 'Codex';
-      highlight(name,local ? role : item.title,term);
-      label.append(name);
-      if (match.snippet) {
-        const snippet = el('span','hit-excerpt');
-        const plain = match.snippet.replace(/\*\*([^*\n]+)\*\*/g,'$1').replace(/`([^`\n]+)`/g,'$1');
-        highlight(snippet,plain.toLowerCase().includes(term.toLowerCase()) ? plain : match.snippet,term);
-        label.append(snippet);
+    let offset = 0;
+    let more;
+    function appendBatch() {
+      const focusNext = document.activeElement === more;
+      more?.remove();
+      const batch = document.createDocumentFragment();
+      const end = Math.min(offset + 50,matches.length);
+      let first;
+      for (; offset < end; offset++) {
+        const match = matches[offset];
+        const item = local ? chat : byId.get(match.id);
+        if (!item) continue;
+        const hit = el('button','search-hit');
+        const label = el('span','hit-body');
+        const name = el('span','hit-title');
+        const role = match.role === 'user' ? '你' : 'Codex';
+        highlight(name,local ? role : item.title,term);
+        label.append(name);
+        if (match.snippet) {
+          const snippet = el('span','hit-excerpt');
+          const plain = match.snippet.replace(/\*\*([^*\n]+)\*\*/g,'$1').replace(/`([^`\n]+)`/g,'$1');
+          highlight(snippet,plain.toLowerCase().includes(term.toLowerCase()) ? plain : match.snippet,term);
+          label.append(snippet);
+        }
+        const shape = local ? (match.role === 'user' ? 'message' : 'terminal') : (item.archived ? 'archive' : 'message');
+        hit.append(icon(shape),label,el('time','',timeLabel(match.time ?? item.updatedAt)));
+        hit.onclick = () => select(match,term);
+        batch.append(hit);
+        first ||= hit;
       }
-      const shape = local ? (match.role === 'user' ? 'message' : 'terminal') : (item.archived ? 'archive' : 'message');
-      hit.append(icon(shape),label,el('time','',timeLabel(match.time ?? item.updatedAt)));
-      hit.onclick = () => select(match,term);
-      list.append(hit);
+      list.append(batch);
+      if (offset < matches.length) {
+        const label = '继续查看（还有 ' + (matches.length - offset) + ' 条）';
+        more = button('down',label,appendBatch);
+        more.className = 'option search-more';
+        more.append(el('span','',label));
+        list.append(more);
+      }
+      if (focusNext) first?.focus();
     }
+    appendBatch();
     if (!list.childElementCount) list.append(el('p','empty',term ? '没有匹配的消息或任务' : '暂无消息'));
   }
 
-  function update() {
+  function update(immediate = false) {
     const term = input.value.trim();
     const current = ++version;
     clearTimeout(timer);
     sheet.scrollTop = 0;
     clear.hidden = !input.value;
-    if (local) return display(withinThread(messages,term,chat),term);
+    const currentSearch = () => current === version && term === input.value.trim() && dialog.open && list.isConnected;
+    if (local) {
+      list.setAttribute('aria-busy','true');
+      list.replaceChildren(el('div','search-loading','正在查找…'));
+      timer = setTimeout(async () => {
+        if (!currentSearch()) return;
+        const matches = await withinThread(messages,term,chat,{current:currentSearch});
+        if (matches && currentSearch()) display(matches,term);
+      },immediate ? 0 : 120);
+      return;
+    }
     if (!term) {
+      list.removeAttribute('aria-busy');
       const recent = chats.filter(item => switching ? !item.archived : !archived || item.archived);
       fillList(list,recent,archived ? '还没有归档任务' : '还没有任务');
       return;
     }
+    list.setAttribute('aria-busy','true');
     list.replaceChildren(el('div','search-loading','正在查找…'));
     timer = setTimeout(async () => {
-      if (!dialog.open || !list.isConnected) return;
+      if (!currentSearch()) return;
       try {
         const params = new URLSearchParams({ q:term });
         if (archived) params.set('archived','1');
         const { results } = await api('chats/search?' + params);
-        if (current === version && list.isConnected) display(results,term);
+        if (currentSearch()) display(results,term);
       } catch {
-        if (current === version) list.replaceChildren(button('retry','重新搜索',update),'搜索失败，请重试');
+        if (currentSearch()) {
+          list.removeAttribute('aria-busy');
+          list.replaceChildren(button('retry','重新搜索',() => update(true)),'搜索失败，请重试');
+        }
       }
-    },180);
+    },immediate ? 0 : 180);
   }
-  input.oninput = update;
+  input.oninput = event => {
+    if (!event.isComposing) update();
+  };
+  input.addEventListener('compositionend',() => update());
   input.onkeydown = event => {
     if (event.isComposing || event.keyCode === 229) return;
-    const first = list.querySelector('.search-hit, .task a');
-    if (event.key === 'Enter' && first) first.click();
+    const first = list.querySelector(rowSelector);
+    if (event.key === 'Enter' && first) {
+      event.preventDefault();
+      first.click();
+    }
     if (event.key === 'ArrowDown' && first) {
       event.preventDefault();
       first.focus();
@@ -128,11 +183,11 @@ export function openSearch({ scope, chat, chats, messages, api, el, icon, button
   list.onkeydown = event => {
     if (!['ArrowUp','ArrowDown'].includes(event.key)) return;
     event.preventDefault();
-    const rows = [...list.querySelectorAll('.search-hit, .task a')];
+    const rows = [...list.querySelectorAll(rowSelector)];
     const next = rows.indexOf(event.target) + (event.key === 'ArrowUp' ? -1 : 1);
     (next < 0 ? input : rows[next])?.focus();
   };
-  update();
+  update(true);
 }
 
 export function revealMessage(row, term) {
