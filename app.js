@@ -390,7 +390,7 @@ function moveComposer() {
   if (parent !== composer.parentElement) {
     const focused = composer.contains(document.activeElement) ? document.activeElement :
       document.activeElement === document.body ? composerFocus : null;
-    parent.append(composer);
+    parent.insertBefore(composer, parent === dock ? $('#phone-bar') : null);
     focused?.focus({ preventScroll: true });
   }
   resizeInput();

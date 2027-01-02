@@ -34,6 +34,7 @@ export function watchViewport({ win = window, doc = win.document,
   const standalone = win.matchMedia?.('(display-mode: standalone)');
   const dynamic = Boolean(win.CSS?.supports?.('height', '100dvh'));
   const probe = dynamic ? doc.createElement?.('div') : undefined;
+  const bounds = dynamic ? doc.createElement?.('div') : undefined;
   if (probe) {
     // Measure the browser's own live layout, not the shell: its height may
     // already be overridden for the keyboard. Safari can report innerHeight
@@ -42,17 +43,25 @@ export function watchViewport({ win = window, doc = win.document,
     probe.setAttribute('aria-hidden', 'true');
     (doc.body || root).append(probe);
   }
+  if (bounds) {
+    // Installed iPhone apps can retain a toolbar-sized deduction in 100dvh.
+    // Use the same fixed containing block as the sheets to recover that space.
+    bounds.style.cssText = 'position:fixed;inset:0;width:0;visibility:hidden;pointer-events:none';
+    bounds.setAttribute('aria-hidden', 'true');
+    (doc.body || root).append(bounds);
+  }
   const listeners = [];
   const timers = new Set();
   let baseline = 0;
   let width = 0;
   let previous;
+  let previousDynamic;
   let frame;
   let frameTimeout;
   let disposed = false;
 
-  function applyLayout(next) {
-    if (dynamic && !next?.keyboard) {
+  function applyLayout(next, useDynamic = dynamic) {
+    if (useDynamic) {
       root.style.removeProperty('--layout-height');
       root.style.removeProperty('--view-height');
       root.style.removeProperty('--view-top');
@@ -66,7 +75,14 @@ export function watchViewport({ win = window, doc = win.document,
 
   function update() {
     if (disposed) return;
-    const height = [probe?.getBoundingClientRect().height, win.innerHeight, root.clientHeight, visual?.height].find(positive);
+    const cssHeight = probe?.getBoundingClientRect().height;
+    const installed = standalone?.matches || win.navigator?.standalone === true;
+    const zoomed = Number.isFinite(visual?.scale) && Math.abs(visual.scale - 1) > .02;
+    const samples = [cssHeight, win.innerHeight, root.clientHeight, visual?.height];
+    const height = installed
+      ? Math.max(0, ...[cssHeight, win.innerHeight, root.clientHeight,
+        bounds?.getBoundingClientRect().height, zoomed ? undefined : visual?.height].filter(positive))
+      : samples.find(positive);
     if (!height) return;
     const nextWidth = win.innerWidth;
     if (positive(nextWidth) && width && Math.abs(nextWidth - width) > 40) baseline = 0;
@@ -76,6 +92,8 @@ export function watchViewport({ win = window, doc = win.document,
       visualHeight: visual?.height, visualTop: visual?.offsetTop, scale: visual?.scale,
       focused: editable(doc.activeElement), touch: win.navigator?.maxTouchPoints > 0 || coarse?.matches,
     });
+    const useDynamic = dynamic && !next.keyboard &&
+      (!installed || !positive(cssHeight) || height <= cssHeight + 1);
     // iOS may independently scroll the root to reveal a focused control, even
     // with overflow:hidden. That scroll must not be added to visualViewport's
     // keyboard offset. Keep scrolling inside the conversation/editor/sheets.
@@ -88,10 +106,12 @@ export function watchViewport({ win = window, doc = win.document,
       scroller.scrollTop = 0;
       scroller.scrollLeft = 0;
     }
-    if (previous && Object.keys(next).every(key => next[key] === previous[key])) return next;
+    if (previous && useDynamic === previousDynamic &&
+      Object.keys(next).every(key => next[key] === previous[key])) return next;
     const follow = beforeChange();
-    applyLayout(next);
+    applyLayout(next, useDynamic);
     previous = next;
+    previousDynamic = useDynamic;
     onChange(next, follow);
     return next;
   }
@@ -140,12 +160,15 @@ export function watchViewport({ win = window, doc = win.document,
   listen(coarse, 'change', settle);
   const observer = probe && win.ResizeObserver ? new win.ResizeObserver(schedule) : undefined;
   observer?.observe(probe);
+  if (bounds) observer?.observe(bounds);
+  observer?.observe(root);
   update();
   return { update, dispose() {
     disposed = true;
     for (const remove of listeners) remove();
     observer?.disconnect();
     probe?.remove();
+    bounds?.remove();
     if (dynamic) applyLayout();
     for (const timer of timers) win.clearTimeout(timer);
     timers.clear();

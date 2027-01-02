@@ -12,16 +12,19 @@ const chromePath = [process.env.CHROME_BIN, '/opt/google/chrome/chrome', '/usr/b
   '/usr/bin/chromium', '/usr/bin/chromium-browser', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']
   .find(path => path && existsSync(path));
 
-test('phone shell and sheets fill the dynamic viewport and restore it after editing',
-  { skip: !chromePath, timeout: 30_000 }, async t => {
+for (const installed of [false, true]) test(installed
+  ? 'installed iPhone fills its fixed bounds when dvh and JavaScript are short, including sheets and keyboard recovery'
+  : 'phone shell and sheets fill the dynamic viewport and restore it after editing',
+  { skip: !chromePath, timeout: 60_000 }, async t => {
     const [template, modules] = await Promise.all([
       readFile(new URL('../index.html', import.meta.url), 'utf8'),
       build({ absWorkingDir: root, entryPoints: { app: 'app.js', style: 'shell.css' },
         outdir: 'dist', bundle: true, write: false, format: 'esm', loader: { '.woff2': 'dataurl' } }),
     ]);
     const html = template.replace('<head>', `<head>
-      <style>:root:not(.keyboard) { --bottom: 34px; }</style>
-      <script>(${mockMobileMetrics})()</script>`);
+      <style>:root:not(.keyboard) { --bottom: 34px; }
+        ${installed ? ':root:not(.unused) { --layout-height: calc(100dvh - 58px); }' : ''}</style>
+      <script>(${mockMobileMetrics})(${JSON.stringify({ installed, cssInset: installed ? 58 : 0 })})</script>`);
     const assets = Object.fromEntries(modules.outputFiles.map(file => ['/' + file.path.split('/').pop(), file.contents]));
     const replies = {
       '/api/me': { authenticated: true, configured: true, user: { id: 'mobile-viewport-test', username: 'test', role: 'member' } },
@@ -81,8 +84,8 @@ test('phone shell and sheets fill the dynamic viewport and restore it after edit
     await command('Target.activateTarget', { targetId });
     await call('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
-    const size = height => call('Emulation.setDeviceMetricsOverride', {
-      width: 393, height, mobile: true, deviceScaleFactor: 1,
+    const size = (height, width = 393) => call('Emulation.setDeviceMetricsOverride', {
+      width, height, mobile: true, deviceScaleFactor: 1,
     });
     await size(852);
     await call('Page.navigate', { url: 'http://127.0.0.1:' + server.address().port });
@@ -106,7 +109,7 @@ test('phone shell and sheets fill the dynamic viewport and restore it after edit
     const measure = () => evalPage(`(${measureShell})()`);
     const atRest = async (label, height, { toolbar = true } = {}) => {
       const state = await measure();
-      assert.equal(state.cssHeight, height, label);
+      assert.equal(state.cssHeight, height - (installed ? 58 : 0), label);
       assert.equal(state.appTop, 0, label);
       assert.equal(state.appBottom, height, `${label}: ${JSON.stringify(state)}`);
       assert.equal(state.dockBottom, height, label);
@@ -145,9 +148,11 @@ test('phone shell and sheets fill the dynamic viewport and restore it after edit
 
     // Browser chrome can change the CSS viewport before it updates innerHeight.
     await size(766);
+    if (installed) await evalPage('setMobileMetrics({ innerHeight:708, clientHeight:708, visualHeight:708 })');
     await settle();
     assert.equal((await atRest('expanded browser chrome', 766, { toolbar: false })).settingsBottom, 759);
     await size(852);
+    if (installed) await evalPage('setMobileMetrics({ innerHeight:794, clientHeight:794, visualHeight:794 })');
     await settle();
     assert.equal((await atRest('retracted browser chrome', 852, { toolbar: false })).settingsBottom, 845);
 
@@ -170,16 +175,53 @@ test('phone shell and sheets fill the dynamic viewport and restore it after edit
     await atRest('inbox after closing settings', 852);
     assert.equal(await evalPage(`document.activeElement === document.querySelector(${JSON.stringify(settingsButton)})`), true);
 
+    if (installed) {
+      // The same geometry in a browser tab represents visible browser controls.
+      // Only installed mode may fill beyond dvh, and changing mode must release it.
+      await evalPage('setMobileMetrics({ installed:false, visualHeight:794, visualTop:0 })');
+      await settle();
+      const tab = await measure();
+      assert.equal(tab.appBottom, 794, 'ordinary Safari preserves space for browser controls');
+      await evalPage('setMobileMetrics({ installed:true })');
+      await settle();
+      await atRest('installed mode restored after a browser mode change', 852);
+    }
+
+    // Landscape crosses the desktop breakpoint and moves the home composer.
+    // Returning to portrait must put it above the bottom navigation again.
+    await size(393, 852);
+    await settle();
+    await wait("document.querySelector('#center-slot #composer')");
+    await size(852);
+    await settle();
+    await wait("document.querySelector('#dock #composer')");
+    await atRest('portrait after crossing the desktop breakpoint', 852);
+    assert.equal(await evalPage(`document.querySelector('#composer').nextElementSibling.id`), 'phone-bar');
+
     await call('Browser.close');
   });
 
-function mockMobileMetrics() {
-  let state = { innerHeight: 794, visualHeight: 794, visualTop: 0 };
+function mockMobileMetrics({ installed = false, cssInset = 0 } = {}) {
+  let state = { installed, innerHeight: 794, clientHeight: 794, visualHeight: 794, visualTop: 0 };
   Object.defineProperty(window, 'innerHeight', { configurable: true, get: () => state.innerHeight });
+  Object.defineProperty(navigator, 'standalone', { configurable: true, get: () => state.installed });
+  if (installed) Object.defineProperty(document.documentElement, 'clientHeight', {
+    configurable: true, get: () => state.clientHeight,
+  });
   Object.defineProperty(window.visualViewport, 'height', { configurable: true, get: () => state.visualHeight });
   Object.defineProperty(window.visualViewport, 'offsetTop', { configurable: true, get: () => state.visualTop });
+  if (cssInset) {
+    const getRect = Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect = function () {
+      const rect = getRect.call(this);
+      // Model WebKit's short dvh report while fixed inset:0 still reaches the
+      // full containing block, even when every JavaScript size is also stale.
+      return this.style?.height === '100dvh'
+        ? new DOMRect(rect.x, rect.y, rect.width, rect.height - cssInset) : rect;
+    };
+  }
   window.setMobileMetrics = next => {
-    state = next;
+    state = { ...state, ...next };
     visualViewport.dispatchEvent(new Event('resize'));
   };
 }

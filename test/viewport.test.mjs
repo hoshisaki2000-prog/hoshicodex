@@ -68,7 +68,7 @@ class Target {
   }
 }
 
-function fixture({ dynamic = false } = {}) {
+function fixture({ dynamic = false, installed = false, legacyInstalled = false } = {}) {
   const root = { clientHeight: 844, style: { values: new Map(),
     setProperty(name, value) { this.values.set(name, value); },
     getPropertyValue(name) { return this.values.get(name) || ''; },
@@ -83,27 +83,30 @@ function fixture({ dynamic = false } = {}) {
   const visualViewport = Object.assign(new Target(), { height: 844, width: 390, offsetTop: 0, scale: 1 });
   const frames = new Map(), timers = new Map();
   let next = 0;
+  const display = Object.assign(new Target(), { matches: installed });
   const win = Object.assign(new Target(), { document: doc, visualViewport, innerWidth: 390, innerHeight: 844,
     scrollX: 0, scrollY: 0,
     scrollTo({ left, top }) { this.scrollX = left; this.scrollY = top; root.scrollTop = top; root.scrollLeft = left; },
-    navigator: { maxTouchPoints: 5 },
-    matchMedia: query => ({ matches: query.includes('coarse'), addEventListener() {}, removeEventListener() {} }),
+    navigator: { maxTouchPoints: 5, standalone: legacyInstalled },
+    matchMedia: query => query.includes('standalone') ? display
+      : ({ matches: query.includes('coarse'), addEventListener() {}, removeEventListener() {} }),
     requestAnimationFrame(callback) { const id = ++next; frames.set(id, callback); return id; },
     cancelAnimationFrame(id) { frames.delete(id); },
     setTimeout(callback) { const id = ++next; timers.set(id, callback); return id; },
     clearTimeout(id) { timers.delete(id); },
   });
-  const css = { height: 844, children: new Set(), observer: null };
+  const css = { height: 844, boundsHeight: 844, children: new Set(), observer: null };
   if (dynamic) {
     win.CSS = { supports: (property, value) => property === 'height' && value === '100dvh' };
     win.ResizeObserver = class {
       constructor(notify) { this.notify = notify; }
-      observe(node) { assert.ok(css.children.has(node)); css.observer = this.notify; }
+      observe(node) { assert.ok(node === root || css.children.has(node)); css.observer = this.notify; }
       disconnect() { css.observer = null; }
     };
     doc.body = { append: element => css.children.add(element) };
-    doc.createElement = () => ({ style: {}, setAttribute() {}, getBoundingClientRect: () => ({ height: css.height }),
-      remove() { css.children.delete(this); } });
+    doc.createElement = () => ({ style: {}, setAttribute() {},
+      getBoundingClientRect() { return { height: /height:\s*100dvh/.test(this.style.cssText)
+        ? css.height : css.boundsHeight }; }, remove() { css.children.delete(this); } });
   }
   function flush() {
     for (let i = 0; frames.size && i < 20; i++) {
@@ -114,7 +117,7 @@ function fixture({ dynamic = false } = {}) {
   }
   const input = (extra = {}) => ({ tagName: 'TEXTAREA', type: 'textarea', disabled: false, readOnly: false,
     isContentEditable: false, matches: () => false, closest: () => null, ...extra });
-  return { win, doc, root, visualViewport, frames, timers, flush, input, css,
+  return { win, doc, root, visualViewport, frames, timers, flush, input, css, display,
     height: () => root.style.getPropertyValue('--view-height'),
     layout: () => root.style.getPropertyValue('--layout-height'),
     top: () => root.style.getPropertyValue('--view-top'),
@@ -138,6 +141,90 @@ test('dynamic CSS remains in control at rest even when Safari reports a stale sm
   expectBox(changes.at(-1), { layoutHeight: 812, height: 812 });
   f.win.emit('pageshow'); f.flush();
   cssControlsSize();
+});
+
+test('installed iPhone fills fixed viewport bounds when CSS and every JavaScript height are short', t => {
+  const f = fixture({ dynamic: true, installed: true });
+  f.css.height = f.win.innerHeight = f.root.clientHeight = f.visualViewport.height = 786;
+  const changes = [];
+  const viewport = watchViewport({ win: f.win, doc: f.doc, onChange(view) { changes.push(view); } });
+  t.after(() => viewport.dispose());
+  assert.deepEqual([f.layout(), f.height(), f.top(), f.keyboard()], ['844px', '844px', '0px', false]);
+  expectBox(changes.at(-1), { height: 844 });
+  // Only the fixed containing block catches up; neither dvh nor JS emits resize.
+  f.css.boundsHeight = 864;
+  f.css.observer(); f.flush();
+  assert.equal(f.height(), '864px');
+  expectBox(changes.at(-1), { height: 864, layoutHeight: 864 });
+});
+
+test('legacy navigator.standalone uses the full installed viewport', t => {
+  const f = fixture({ dynamic: true, legacyInstalled: true });
+  f.css.height = 786;
+  const viewport = watchViewport({ win: f.win, doc: f.doc });
+  t.after(() => viewport.dispose());
+  assert.equal(f.height(), '844px');
+  assert.equal(f.keyboard(), false);
+});
+
+test('ordinary Safari keeps the smaller dynamic viewport while browser controls occupy the remaining space', t => {
+  const f = fixture({ dynamic: true });
+  f.css.height = 786;
+  const changes = [];
+  const viewport = watchViewport({ win: f.win, doc: f.doc, onChange(view) { changes.push(view); } });
+  t.after(() => viewport.dispose());
+  assert.deepEqual([f.layout(), f.height(), f.top(), f.keyboard()], ['', '', '', false]);
+  expectBox(changes.at(-1), { height: 786, layoutHeight: 786 });
+});
+
+test('installed pixel fitting is cleared when CSS catches up or display mode changes at the same height', t => {
+  const f = fixture({ dynamic: true, installed: true });
+  f.css.height = 786;
+  const viewport = watchViewport({ win: f.win, doc: f.doc });
+  t.after(() => viewport.dispose());
+  assert.equal(f.height(), '844px');
+  f.css.height = 844;
+  f.css.observer(); f.flush();
+  assert.equal(f.height(), '', 'the same measured height must still release the pixel override');
+  f.css.height = 786;
+  f.css.observer(); f.flush();
+  assert.equal(f.height(), '844px');
+  f.display.matches = false;
+  f.display.emit('change'); f.flush();
+  assert.equal(f.height(), '', 'returning to a browser tab restores CSS sizing');
+});
+
+test('installed short-dvh fitting preserves keyboard offsets, restores on blur and resets after rotation', t => {
+  const f = fixture({ dynamic: true, installed: true });
+  f.css.height = 786;
+  const viewport = watchViewport({ win: f.win, doc: f.doc });
+  t.after(() => viewport.dispose());
+  f.doc.activeElement = f.input();
+  f.visualViewport.height = 500;
+  f.visualViewport.offsetTop = 40;
+  f.doc.emit('focusin'); f.visualViewport.emit('resize'); f.flush();
+  assert.deepEqual([f.layout(), f.height(), f.top(), f.keyboard()], ['844px', '500px', '40px', true]);
+  f.doc.activeElement = null;
+  f.doc.emit('focusout'); f.flush();
+  assert.deepEqual([f.layout(), f.height(), f.top(), f.keyboard()], ['844px', '844px', '0px', false]);
+  f.win.innerWidth = 844;
+  f.win.innerHeight = f.root.clientHeight = f.visualViewport.height = f.css.boundsHeight = 390;
+  f.css.height = 350;
+  f.visualViewport.offsetTop = 0;
+  f.win.emit('orientationchange'); f.flush();
+  assert.deepEqual([f.layout(), f.height(), f.top(), f.keyboard()], ['390px', '390px', '0px', false]);
+});
+
+test('installed pinch zoom never enlarges the app to the magnified visual viewport report', t => {
+  const f = fixture({ dynamic: true, installed: true });
+  f.css.height = 786;
+  f.visualViewport.height = 1055;
+  f.visualViewport.scale = .8;
+  const changes = [];
+  const viewport = watchViewport({ win: f.win, doc: f.doc, onChange(view) { changes.push(view); } });
+  t.after(() => viewport.dispose());
+  assert.equal(f.height(), '844px');
+  expectBox(changes.at(-1), { height: 844, zoomed: true });
 });
 
 test('a touch keyboard temporarily overrides dynamic CSS and blur restores CSS despite a stale keyboard sample', () => {
