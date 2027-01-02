@@ -12,6 +12,7 @@ import { setImmediate as immediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createProviders } from '../providers.mjs';
 import { ApiError } from '../http.mjs';
+import { retryPolicy } from '../upstream-retry.mjs';
 
 const frame = event => 'data: ' + JSON.stringify(event) + '\n\n';
 const completed = text => frame({ type: 'response.completed', response: { id: 'offline', status: 'completed',
@@ -176,20 +177,25 @@ test('metadata heartbeats and repeated state snapshots cannot extend the shared 
 });
 
 test('a child request timeout cannot stop or overwrite the main thread while it compacts', { timeout: 5000 }, async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { compacting: false });
+  // Start the ordinary child request first. Its three-minute budget is longer
+  // than the independent summary phase, so the main summary starts later.
+  const child = f.send({ thread: 'child', headers: { 'session-id': 'main' } }).catch(error => ({ error }));
+  const secondary = await f.next();
+  secondary.respond().write(frame({ type: 'response.created' }));
+  await f.tick(100_000);
+  f.relay.setContextState({ threadId: 'main', compacting: true, mode: 'standard' });
   const main = f.send();
-  const primary = await f.next();
+  const primary = await f.next(1);
   const mainStream = primary.respond();
   mainStream.write(frame({ type: 'response.created' }));
   const sentinel = Object.assign(new Error('safe main classification'), { compactionFailure: true });
   f.relay.error = sentinel;
   // Official child agents keep the root session while identifying their own
   // thread. That identity must not make their failure part of the main phase.
-  const child = f.send({ thread: 'child', headers: { 'session-id': 'main' } }).catch(error => ({ error }));
-  const secondary = await f.next(1);
-  secondary.respond().write(frame({ type: 'response.created' }));
-  await f.tick(60_000);
+  await f.tick(retryPolicy.budgetMs - 100_000);
   await child;
+  assert.equal(secondary.options.signal.aborted, true);
   assert.equal(f.relay.failureSignal.aborted, false);
   assert.equal(f.relay.error, sentinel);
   assert.equal(primary.options.signal.aborted, false);
@@ -220,12 +226,17 @@ test('an explicit child stream failure does not cancel a healthy main summary or
 });
 
 for (const identity of ['main', null]) {
-  test((identity || 'legacy no-identity') + ' ordinary request timeout still ends promptly', { timeout: 5000 }, async t => {
+  test((identity || 'legacy no-identity') + ' ordinary request keeps its full three-minute budget', { timeout: 5000 }, async t => {
     const f = await fixture(t, { compacting: false });
     const pending = f.send({ thread: identity }).catch(error => ({ error }));
     const entry = await f.next();
     entry.respond().write(frame({ type: 'response.created' }));
-    await f.tick(60_000);
+    await f.tick(120_000);
+    assert.equal(entry.options.signal.aborted, false);
+    assert.equal(f.relay.failureSignal.aborted, false);
+    await f.tick(retryPolicy.budgetMs - 120_000 - 1);
+    assert.equal(entry.options.signal.aborted, false);
+    await f.tick(1);
     await pending;
     assert.equal(f.relay.failureSignal.aborted, true);
     assert.equal(f.relay.error.upstreamRetryExhausted, true);

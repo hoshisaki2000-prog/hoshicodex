@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { runTurn } from './codex-bridge.mjs';
 import { upstreamReply } from './upstream-errors.mjs';
+import { retryPolicy } from './upstream-retry.mjs';
 
 // Use the panel's official CLI and the same isolated, text-only path as a
 // connection check. Dot never needs an execution tool.
@@ -10,7 +11,7 @@ export async function streamDot({provider,instructions,messages,tasks=[],signal,
   mkdirSync(checks,{recursive:true,mode:0o700});
   const temp = mkdtempSync(join(checks,'dot-'));
   let answer = '';
-  const timeout = AbortSignal.timeout(90000);
+  const timeout = AbortSignal.timeout(retryPolicy.budgetMs + 90_000);
   try {
     const cwd = join(temp,'project');
     mkdirSync(cwd,{mode:0o700});

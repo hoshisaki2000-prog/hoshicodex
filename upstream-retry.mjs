@@ -1,8 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { copyUpstreamDiagnostics, upstreamDiagnostics } from './upstream-errors.mjs';
 
-export const retryPolicy = Object.freeze({ attempts: 3, budgetMs: 60_000, maxDelayMs: 8_000,
-  rateLimitAttempts: 5, rateLimitDelayMs: 2_000, maxRateLimitDelayMs: 60_000 });
+export const retryPolicy = Object.freeze({ attempts: 15, budgetMs: 180_000, maxDelayMs: 8_000,
+  rateLimitAttempts: 15, rateLimitDelayMs: 2_000, maxRateLimitDelayMs: 10_000 });
 const previousFailures = new WeakMap();
 
 // Retry a single upstream request before its response is exposed. A successful
@@ -39,13 +39,17 @@ export async function withUpstreamRetry(request, { signal, onRetry,
       const count = state.retries + 1;
       const rateLimited = error.rateLimited === true;
       const maxAttempts = rateLimited ? Math.max(attempts, rateLimitAttempts) : attempts;
-      const backoff = rateLimited ? retryPolicy.rateLimitDelayMs * 2 ** Math.min(count - 1, 5) : count * 1000;
-      const pause = Math.max(backoff, error.retryAfterMs || 0);
-      const maxDelay = rateLimited ? retryPolicy.maxRateLimitDelayMs : retryPolicy.maxDelayMs;
-      if (count >= maxAttempts || pause > maxDelay || now() + pause >= deadline) {
+      if (count >= maxAttempts || now() >= deadline) {
         error.upstreamRetryExhausted = true;
         throw error;
       }
+      const backoff = rateLimited
+        ? Math.min(retryPolicy.rateLimitDelayMs * 2 ** Math.min(count - 1, 5), retryPolicy.maxRateLimitDelayMs)
+        : Math.min(count * 1000, retryPolicy.maxDelayMs);
+      // Retry-After can exceed the normal backoff cap. Keep the task waiting
+      // until the original deadline instead of failing early or retrying early.
+      const remainingWait = deadline - now();
+      const pause = Math.min(Math.max(backoff, error.retryAfterMs || 0), remainingWait);
       state.retries++;
       onRetry?.({ attempt: state.retries + 1, maxAttempts, delayMs: pause,
         ...(rateLimited ? { kind: 'rate_limit' } : {}) });
@@ -55,6 +59,10 @@ export async function withUpstreamRetry(request, { signal, onRetry,
         if (limit.signal.aborted) throw copyUpstreamDiagnostics(lastFailure, limit.signal.reason);
         throw waitError;
       }
+      if (pause >= remainingWait) {
+        error.upstreamRetryExhausted = true;
+        throw error;
+      }
     } finally { clearTimeout(timer); }
   }
 }
@@ -63,16 +71,16 @@ export async function withUpstreamRetry(request, { signal, onRetry,
 // bodies are never used to explain a cooldown to the user.
 export function upstreamRetryStatus(detail = {}) {
   detail ||= {};
-  const maxAttempts = Number.isSafeInteger(detail.maxAttempts) && detail.maxAttempts >= 2 && detail.maxAttempts <= 10
+  const maxAttempts = Number.isSafeInteger(detail.maxAttempts) && detail.maxAttempts >= 2 && detail.maxAttempts <= retryPolicy.attempts
     ? detail.maxAttempts : retryPolicy.attempts;
   const attempt = Number.isSafeInteger(detail.attempt) && detail.attempt >= 2 && detail.attempt <= maxAttempts
     ? detail.attempt : 2;
   if (detail.kind === 'rate_limit') {
     const seconds = Number.isFinite(detail.delayMs) && detail.delayMs >= 0
-      ? Math.ceil(Math.min(detail.delayMs, retryPolicy.maxRateLimitDelayMs) / 1000) : 2;
+      ? Math.ceil(Math.min(detail.delayMs, retryPolicy.budgetMs) / 1000) : 2;
     return '提供商暂时限流，等待' + seconds + '秒后重试（第' + attempt + '/' + maxAttempts + '次）';
   }
-  const numbers = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+  const numbers = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二', '十三', '十四', '十五'];
   return '上游暂时不可用，正在进行第' + numbers[attempt] + '次尝试，共' + numbers[maxAttempts] + '次';
 }
 

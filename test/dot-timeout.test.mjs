@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { streamDot } from '../dot-model.mjs';
 import { dotFailure } from '../dot-errors.mjs';
+import { retryPolicy } from '../upstream-retry.mjs';
 
 function fixture(t, abort) {
   const home = mkdtempSync(join(tmpdir(),'hoshi-dot-deadline-'));
@@ -15,7 +16,7 @@ function fixture(t, abort) {
   let closed = 0;
   const originalTimeout = AbortSignal.timeout;
   t.mock.method(AbortSignal,'timeout',ms => {
-    if (ms !== 90000) return originalTimeout(ms);
+    if (ms !== retryPolicy.budgetMs + 90_000) return originalTimeout(ms);
     return timeout.signal;
   });
   t.after(() => {
@@ -58,6 +59,48 @@ for (const deadlineAlsoExpired of [false,true]) {
     }),{name:'AbortError'});
     assert.equal(f.closed,1);
     assert.deepEqual(readdirSync(join(f.home,'checks')),[]);
+  });
+}
+
+for (const stopByUser of [false, true]) {
+  test('Dot permits the full upstream retry wait before ' + (stopByUser ? 'an immediate user stop' : 'its own deadline'), async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const home = mkdtempSync(join(tmpdir(), 'hoshi-dot-retry-budget-'));
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'test';
+    t.after(() => {
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+      rmSync(home, { recursive: true, force: true });
+    });
+    t.mock.method(AbortSignal, 'timeout', ms => {
+      const timeout = new AbortController();
+      setTimeout(() => timeout.abort(new DOMException('deadline', 'TimeoutError')), ms);
+      return timeout.signal;
+    });
+    const user = new AbortController();
+    let stop;
+    let closed = 0;
+    const turn = streamDot({ home, provider: { model: 'offline', openTextRelay(signal) {
+      stop = signal;
+      return new Promise(resolve => signal.addEventListener('abort', () => resolve({
+        close() { closed++; },
+      }), { once: true }));
+    } }, signal: user.signal, messages: [{ role: 'user', text: 'wait for the provider' }], onText() {} });
+    const rejected = assert.rejects(turn, { name: stopByUser ? 'AbortError' : 'TimeoutError' });
+    t.mock.timers.tick(90_000);
+    assert.equal(stop.aborted, false, 'the previous Dot timeout must not interrupt retries');
+    t.mock.timers.tick(retryPolicy.budgetMs - 90_000);
+    assert.equal(stop.aborted, false, 'Dot retains its reply allowance after the retry budget');
+    if (stopByUser) user.abort();
+    else {
+      t.mock.timers.tick(89_999);
+      assert.equal(stop.aborted, false);
+      t.mock.timers.tick(1);
+    }
+    await rejected;
+    assert.equal(closed, 1);
+    assert.deepEqual(readdirSync(join(home, 'checks')), []);
   });
 }
 

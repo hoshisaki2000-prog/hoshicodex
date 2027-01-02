@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PassThrough, Readable, Writable } from 'node:stream';
-import { setImmediate } from 'node:timers/promises';
+import timers, { setImmediate } from 'node:timers/promises';
 import { createProviders } from '../providers.mjs';
 import { ApiError } from '../http.mjs';
 
@@ -16,6 +16,10 @@ import { ApiError } from '../http.mjs';
 // the provider request so that the test cannot send messages to the network.
 async function fixture(t, protocol, reject = () => null, respond) {
   const requests = [];
+  t.mock.method(timers, 'setTimeout', async (ms, value, { signal } = {}) => {
+    signal?.throwIfAborted();
+    return value;
+  });
   t.mock.method(https, 'request', (options, callback) => {
     const req = new Writable({
       write(bytes, encoding, next) {
@@ -489,7 +493,7 @@ for (const protocol of ['responses', 'chat']) {
   });
 }
 
-test('an exhausted upstream outage aborts the CLI relay instead of multiplying CLI retries', async t => {
+test('an exhausted upstream outage aborts the CLI relay after fifteen attempts instead of multiplying CLI retries', async t => {
   const { providers, requests } = await fixture(t, 'responses', () => ({ status: 503 }));
   const relay = await providers.current().openRelay(t.signal, 'test');
   t.after(() => relay.close());
@@ -497,7 +501,33 @@ test('an exhausted upstream outage aborts the CLI relay instead of multiplying C
     headers: { authorization: 'Bearer ' + relay.token }, body: JSON.stringify({ input: 'hello' }) });
   assert.equal(response.status, 400);
   await response.text();
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 15);
   assert.equal(relay.failureSignal.aborted, true);
   assert.equal(relay.error.upstreamRetryExhausted, true);
 });
+
+for (const protocol of ['responses', 'chat']) {
+  for (const status of [409, 429]) {
+    test(protocol + ' HTTP ' + status + ' recovers on its fifteenth attempt without ending the task', async t => {
+      let attempts = 0;
+      const { providers, requests } = await fixture(t, protocol, () => ++attempts < 15
+        ? { status, error: status === 409
+          ? { type: 'upstream_error', message: 'Upstream request failed' }
+          : { code: 'rate_limit_exceeded' } }
+        : null);
+      const relay = await providers.current().openRelay(t.signal, 'test');
+      t.after(() => relay.close());
+      const notices = [];
+      relay.retryEvents.addEventListener('retry', event => notices.push(event.detail));
+      const response = await fetch(relay.url + '/responses', { method: 'POST',
+        headers: { authorization: 'Bearer ' + relay.token }, body: JSON.stringify({ input: 'hello', stream: true }) });
+      assert.equal(response.status, 200);
+      await response.text();
+      assert.equal(requests.length, 15);
+      assert.deepEqual(notices.map(value => value.attempt), Array.from({ length: 14 }, (_, index) => index + 2));
+      assert.ok(notices.every(value => value.maxAttempts === 15));
+      assert.equal(relay.failureSignal.aborted, false);
+      assert.equal(relay.error, undefined);
+    });
+  }
+}

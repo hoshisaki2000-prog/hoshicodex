@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runTurn } from '../codex-bridge.mjs';
+import { retryPolicy } from '../upstream-retry.mjs';
 
 process.env.NODE_ENV = 'test';
 const retry = { method: 'error', params: { willRetry: true, error: { message: 'private-upstream-error' } } };
@@ -16,6 +17,7 @@ async function fixture(t) {
   const controller = new AbortController();
   const failure = new AbortController();
   const progressEvents = new EventTarget();
+  const retryEvents = new EventTarget();
   const events = [];
   const checkpoints = new Map();
   let ask;
@@ -30,7 +32,7 @@ async function fixture(t) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const relay = { url: 'http://127.0.0.1:' + server.address().port + '/v1', token: 'offline-token',
-    failureSignal: failure.signal, progressEvents, close() {} };
+    failureSignal: failure.signal, progressEvents, retryEvents, close() {} };
   const previousBin = process.env.CODEX_BIN;
   process.env.CODEX_BIN = join(home, 'offline-codex');
   cpSync(join(import.meta.dirname, 'fixtures/reconnect-codex.mjs'), process.env.CODEX_BIN);
@@ -99,7 +101,7 @@ for (const final of [true,false]) {
   });
 }
 
-test('retry notices and metadata cannot extend a stalled reconnect indefinitely', async t => {
+test('retry notices and metadata preserve the full upstream budget without extending reconnect indefinitely', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = await fixture(t);
   const rejected = assert.rejects(f.done, /重新连接 Codex 超时/);
@@ -107,7 +109,18 @@ test('retry notices and metadata cannot extend a stalled reconnect indefinitely'
   await f.advance([retry]);
   t.mock.timers.tick(60_000);
   await f.advance([retry, { method: 'item/agentMessage/delta', params: { threadId: 'unrelated-child', itemId: 'child', delta: 'child progress' } }]);
+  f.relay.retryEvents.dispatchEvent(new CustomEvent('retry', { detail: { attempt: 6, maxAttempts: 15, delayMs: 10_000 } }));
   t.mock.timers.tick(59_999);
+  await f.advance([]);
+  assert.equal(f.settled(), false);
+  t.mock.timers.tick(1);
+  await f.advance([]);
+  assert.equal(f.settled(), false);
+  assert.equal(f.requests().filter(request => request.method === 'turn/interrupt').length, 0);
+  t.mock.timers.tick(retryPolicy.budgetMs - 120_000);
+  await f.advance([retry]);
+  assert.equal(f.settled(), false);
+  t.mock.timers.tick(14_999);
   await f.advance([]);
   assert.equal(f.settled(), false);
   t.mock.timers.tick(1);
@@ -116,6 +129,48 @@ test('retry notices and metadata cannot extend a stalled reconnect indefinitely'
   assert.equal(f.requests().filter(request => request.method === 'turn/start').length, 1);
   assert.equal(f.requests().filter(request => request.method === 'turn/interrupt').length, 1);
   assert.doesNotMatch(JSON.stringify(f.events), /private-|child progress/);
+});
+
+test('relay retries cancel an earlier idle fallback and ignore later idle snapshots without CLI retry notices', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await fixture(t);
+  const rejected = assert.rejects(f.done, /重新连接 Codex 超时/);
+  const idle = { method: 'thread/status/changed', params: { status: { type: 'idle' } } };
+  await f.advance([idle]);
+  t.mock.timers.tick(4000);
+  f.relay.retryEvents.dispatchEvent(new CustomEvent('retry', { detail: { attempt: 2, maxAttempts: 15 } }));
+  t.mock.timers.tick(5000);
+  await f.advance([idle]);
+  assert.equal(f.settled(), false);
+  t.mock.timers.tick(retryPolicy.budgetMs - 5000);
+  await f.advance([idle]);
+  assert.equal(f.settled(), false);
+  assert.equal(f.requests().filter(request => request.method === 'turn/interrupt').length, 0);
+  t.mock.timers.tick(14_999);
+  await f.advance([]);
+  assert.equal(f.settled(), false);
+  t.mock.timers.tick(1);
+  await rejected;
+  assert.equal(f.events.filter(event => event.text === '正在重新连接 Codex').length, 0);
+  assert.equal(f.requests().filter(request => request.method === 'turn/start').length, 1);
+  assert.equal(f.requests().filter(request => request.method === 'turn/interrupt').length, 1);
+});
+
+test('relay recovery restores the idle fallback for a completed final answer', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await fixture(t);
+  await f.advance([]);
+  f.relay.retryEvents.dispatchEvent(new CustomEvent('retry', { detail: { attempt: 2, maxAttempts: 15 } }));
+  t.mock.timers.tick(retryPolicy.budgetMs - 1);
+  f.relay.progressEvents.dispatchEvent(new Event('progress'));
+  await f.advance([{ method: 'thread/status/changed', params: { status: { type: 'idle' } } },
+    { method: 'item/completed', params: { item: complete.params.turn.items[0] } }]);
+  t.mock.timers.tick(4999);
+  assert.equal(f.settled(), false);
+  t.mock.timers.tick(1);
+  await f.done;
+  assert.equal(f.requests().filter(request => request.method === 'turn/start').length, 1);
+  assert.equal(f.requests().filter(request => request.method === 'turn/interrupt').length, 0);
 });
 
 for (const [label, progress] of [
@@ -128,7 +183,7 @@ for (const [label, progress] of [
     const f = await fixture(t);
     await f.advance([retry]);
     f.relay.error = new Error('private-stale-error');
-    t.mock.timers.tick(119_000);
+    t.mock.timers.tick(retryPolicy.budgetMs - 1000);
     await f.advance([progress]);
     assert.equal(f.relay.error, undefined);
     assert.ok(f.events.some(event => event.text === '已重新连接，正在继续处理'));
@@ -147,11 +202,11 @@ test('a new disconnect after real recovery gets its own bounded wait', async t =
   const f = await fixture(t);
   const rejected = assert.rejects(f.done, /重新连接 Codex 超时/);
   await f.advance([retry]);
-  t.mock.timers.tick(119_000);
+  t.mock.timers.tick(retryPolicy.budgetMs - 1000);
   await f.advance([{ method: 'item/agentMessage/delta', params: { itemId: 'answer', delta: 'First progress' } }]);
   t.mock.timers.tick(5000);
   await f.advance([retry]);
-  t.mock.timers.tick(119_999);
+  t.mock.timers.tick(retryPolicy.budgetMs + 14_999);
   await f.advance([]);
   assert.equal(f.settled(), false);
   t.mock.timers.tick(1);
@@ -163,7 +218,7 @@ test('private upstream reasoning clears reconnect and keeps long work running wi
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = await fixture(t);
   await f.advance([retry]);
-  t.mock.timers.tick(119_000);
+  t.mock.timers.tick(retryPolicy.budgetMs - 1000);
   f.relay.progressEvents.dispatchEvent(new Event('progress'));
   t.mock.timers.tick(45 * 60_000);
   f.relay.progressEvents.dispatchEvent(new Event('progress'));
@@ -251,19 +306,24 @@ test('private semantic progress preserves the active context compaction status a
   assert.equal(f.requests().filter(request => request.method === 'turn/interrupt').length, 1);
 });
 
-test('stopping a long task during reconnect interrupts once and does not restart it', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
-  const f = await fixture(t);
-  await f.advance([]);
-  t.mock.timers.tick(45 * 60_000);
-  assert.equal(f.settled(), false);
-  const rejected = assert.rejects(f.done, error => error.name === 'AbortError');
-  await f.advance([retry]);
-  f.controller.abort();
-  await rejected;
-  assert.equal(f.requests().filter(request => request.method === 'turn/start').length, 1);
-  assert.equal(f.requests().filter(request => request.method === 'turn/interrupt').length, 1);
-});
+for (const retrySource of ['CLI', 'relay']) {
+  test('stopping a long task during ' + retrySource + ' reconnect interrupts once and does not restart it', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const f = await fixture(t);
+    await f.advance([]);
+    t.mock.timers.tick(45 * 60_000);
+    assert.equal(f.settled(), false);
+    const rejected = assert.rejects(f.done, error => error.name === 'AbortError');
+    await f.advance(retrySource === 'CLI' ? [retry] : []);
+    if (retrySource === 'relay') {
+      f.relay.retryEvents.dispatchEvent(new CustomEvent('retry', { detail: { attempt: 2, maxAttempts: 15 } }));
+    }
+    f.controller.abort();
+    await rejected;
+    assert.equal(f.requests().filter(request => request.method === 'turn/start').length, 1);
+    assert.equal(f.requests().filter(request => request.method === 'turn/interrupt').length, 1);
+  });
+}
 
 test('a terminal relay failure still stops a long task immediately', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });

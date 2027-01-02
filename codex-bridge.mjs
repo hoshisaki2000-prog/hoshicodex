@@ -12,11 +12,13 @@ import { agentThreads } from './agent-policy.mjs';
 import { randomUUID } from 'node:crypto';
 import { constants as osConstants } from 'node:os';
 import { normalizeUserInputQuestions, validateUserInputAnswers } from './user-input.mjs';
-import { upstreamRetryStatus } from './upstream-retry.mjs';
+import { retryPolicy, upstreamRetryStatus } from './upstream-retry.mjs';
 import { copyUpstreamDiagnostics } from './upstream-errors.mjs';
 import { createSessionCheckpoint } from './session-checkpoint.mjs';
 
 const clientInfo = { name: 'hoshicodex', title: 'HoshiCodex', version };
+// Let the relay exhaust its request budget and deliver its final result first.
+const reconnectTimeoutMs = retryPolicy.budgetMs + 15_000;
 class ReconnectTimeoutError extends Error {}
 class ContextCompactionError extends Error {}
 class SessionRolloverError extends Error {}
@@ -507,6 +509,18 @@ async function executeTurn({
     killTimer = setTimeout(() => killGroup('SIGKILL'), 4000);
   }
 
+  function reconnecting(announce = true) {
+    if (stopping || waitingRollover || userInputRequests.size) return;
+    // An idle snapshot may arrive just before or during a relay retry. Keep
+    // that snapshot from shortening the bounded upstream recovery window.
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
+    if (reconnectTimer) return;
+    if (announce) onEvent({ type: 'status', text: '正在重新连接 Codex' });
+    reconnectTimer = setTimeout(() => finish(new ReconnectTimeoutError(
+      '重新连接 Codex 超时，已停止本轮。已完成的操作会保留，请稍后重试。'), true), reconnectTimeoutMs);
+  }
+
   function reconnected(announce = true) {
     if (stopping || !reconnectTimer) return;
     clearTimeout(reconnectTimer);
@@ -827,9 +841,9 @@ async function executeTurn({
       if (params.status?.type === 'active') {
         clearTimeout(idleTimer);
         idleTimer = undefined;
-      } else if (params.status?.type === 'idle' && turnId && !userInputRequests.size && !compacting && !automaticCompaction && !waitingRollover && !idleTimer) {
+      } else if (params.status?.type === 'idle' && turnId && !userInputRequests.size && !compacting && !automaticCompaction && !waitingRollover && !reconnectTimer && !idleTimer) {
         // A missing terminal notification can otherwise leave a finished
-        // thread looking busy until the thirty-minute turn limit.
+        // thread looking busy indefinitely.
         idleTimer = setTimeout(() => {
           if (relay.terminalError || (!failure && answer.hasFinal())) finish();
           else finish(new Error('会话已空闲，未收到完整结果。请核对进度后继续。'));
@@ -964,11 +978,7 @@ async function executeTurn({
         if (relay.terminalError) return finish(compacting || automaticCompaction
           ? compactionFailure(params.error) : relay.terminalError, Boolean(params.willRetry));
         if (params.willRetry) {
-          if (!userInputRequests.size && !reconnectTimer) {
-            onEvent({ type: 'status', text: '正在重新连接 Codex' });
-            reconnectTimer = setTimeout(() => finish(new ReconnectTimeoutError(
-              '重新连接 Codex 超时，已停止本轮。已完成的操作会保留，请稍后重试。'), true), 120_000);
-          }
+          reconnecting();
         } else {
           failure = turnError(params.error);
           if (contextFailure(params.error)) failure.contextWindowExceeded = true;
@@ -1028,6 +1038,7 @@ async function executeTurn({
   const relayRetry = event => {
     if (stopping) return;
     upstreamRetrying = true;
+    reconnecting(false);
     onEvent({ type: 'status', text: upstreamRetryStatus(event.detail) });
   };
   const disconnect = () => finish(compacting || automaticCompaction ? compactionFailure(undefined,

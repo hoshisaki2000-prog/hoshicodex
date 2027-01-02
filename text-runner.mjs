@@ -1,6 +1,6 @@
 // Restricted containers can still use the provider relay without starting a
 // process. This path intentionally has no filesystem or execution capabilities.
-import { upstreamRetryStatus } from './upstream-retry.mjs';
+import { retryPolicy, upstreamRetryStatus } from './upstream-retry.mjs';
 
 const failureMessage = '纯对话回复失败，请检查提供商配置或稍后重试。';
 const invalidOutput = () => new Error('纯对话兼容模式只接受文本回复。');
@@ -50,7 +50,8 @@ export async function runTextTurn({
   if (images.length) throw new Error('纯对话兼容模式暂不支持图片，请发送文字。');
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('请输入消息。');
   if (!provider?.openTextRelay) throw new Error('请先配置提供商。');
-  const timeout = AbortSignal.timeout(90_000);
+  // Give the relay its complete retry budget before the ordinary reply allowance.
+  const timeout = AbortSignal.timeout(retryPolicy.budgetMs + 90_000);
   const stop = AbortSignal.any([timeout, ...(signal ? [signal] : [])]);
   const effectiveInstructions = [textInstructions, instructions].filter(Boolean).join('\n\n');
   let relay;

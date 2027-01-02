@@ -203,7 +203,7 @@ test('numeric secrets are redacted in numeric upstream code fields', () => {
 });
 
 test('explicit upstream_error drives temporary retry despite generic request type or param', () => {
-  for (const status of [200, 400, 404, 422, 429, 502]) {
+  for (const status of [200, 400, 404, 409, 422, 429, 502]) {
     for (const inner of [{ code: 'upstream_error' }, { type: 'upstream_error' }, { status_code: 502 }]) {
       const error = upstreamError(status, { type: 'error', error: { code: 'invalid_request_error',
         type: 'invalid_request_error', message: 'Gateway request rejected.',
@@ -218,6 +218,23 @@ test('explicit upstream_error drives temporary retry despite generic request typ
       assert.equal(upstreamReply(error).message, 'Upstream failed while checking the maximum context length.');
     }
   }
+});
+
+test('HTTP 409 upstream_error is temporary without guessing that all conflicts are rate limits', () => {
+  const error = upstreamError(409, { error: { type: 'upstream_error', message: 'Upstream request failed' } });
+  assert.equal(error.retryable, true);
+  assert.equal(error.rateLimited, undefined);
+  assert.equal(upstreamDiagnostics(error).category, 'provider_unavailable');
+  assert.equal(formatUpstreamReply(upstreamReply(error)), 'HTTP 409 · type=upstream_error\n\nUpstream request failed');
+  const conflict = upstreamError(409, { error: { message: 'Conflict' } });
+  assert.equal(conflict.retryable, undefined);
+  assert.equal(upstreamDiagnostics(conflict).category, 'upstream_rejected');
+  for (const status of [401, 403]) {
+    assert.equal(upstreamError(status, { error: { type: 'upstream_error' } }).retryable, undefined);
+  }
+  const quota = upstreamError(409, { error: { code: 'insufficient_quota', type: 'upstream_error' } });
+  assert.equal(quota.retryable, false);
+  assert.equal(quota.quotaExceeded, true);
 });
 
 test('upstream message preserves whitespace, punctuation and text beyond 4096 characters with secrets redacted', t => {

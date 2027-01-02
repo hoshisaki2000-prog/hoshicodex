@@ -5,7 +5,7 @@ import https from 'node:https';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setImmediate } from 'node:timers/promises';
+import timers, { setImmediate } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { PassThrough, Readable, Writable } from 'node:stream';
 import { test } from 'node:test';
@@ -138,7 +138,7 @@ test('HTTP 429 honors Retry-After longer than the old eight-second cutoff before
   assert.equal(f.requests.length, 2);
   assert.equal(f.notices[0].delayMs, 9000);
   assert.equal(f.notices[0].kind, 'rate_limit');
-  assert.equal(f.notices[0].maxAttempts, 5);
+  assert.equal(f.notices[0].maxAttempts, 15);
   assert.equal(f.relay.failureSignal.aborted, false);
 });
 
@@ -291,12 +291,16 @@ test('a rate limit after exposed tool output never replays the pending model req
   assert.deepEqual(f.notices, []);
 });
 
-test('a continuing upstream outage stops at three attempts without exposing diagnostics', { timeout: 8000 }, async t => {
+test('a continuing upstream outage stops at fifteen attempts without exposing diagnostics', { timeout: 8000 }, async t => {
+  t.mock.method(timers, 'setTimeout', async (ms, value, { signal } = {}) => {
+    signal?.throwIfAborted();
+    return value;
+  });
   const f = await fixture(t, () => ({ status: 503, type: 'application/json', chunks: [
     JSON.stringify({ error: { code: 'server_error', message: 'private upstream diagnostic offline-test-key' } }),
   ] }));
   await f.send().catch(() => {});
-  assert.equal(f.requests.length, 3);
+  assert.equal(f.requests.length, 15);
   assert.equal(f.relay.failureSignal.aborted, true);
   assert.equal(f.relay.error.upstreamRetryExhausted, true);
   assert.doesNotMatch(f.relay.error.message, /private upstream|offline-test-key/);
@@ -390,11 +394,19 @@ for (const protocol of ['responses', 'chat']) {
   });
 }
 
-test('plain-text HTTP 502 retains the provider message when Retry-After exceeds the existing budget', async t => {
-  const f = await fixture(t, () => ({ status: 502, headers: { 'retry-after': '30' }, type: 'text/plain',
+test('plain-text HTTP 502 waits the full budget and retains the provider message when Retry-After exceeds it', async t => {
+  let clock = 0;
+  t.mock.method(Date, 'now', () => clock);
+  t.mock.method(timers, 'setTimeout', async (ms, value, { signal } = {}) => {
+    signal?.throwIfAborted();
+    clock += ms;
+    return value;
+  });
+  const f = await fixture(t, () => ({ status: 502, headers: { 'retry-after': '240' }, type: 'text/plain',
     chunks: [originalUpstreamMessage] }));
   assert.equal((await f.send()).status, 400);
   assert.equal(f.requests.length, 1);
+  assert.equal(clock, 180_000);
   assert.equal(f.relay.error.upstreamRetryExhausted, true);
   assert.equal(upstreamReply(f.relay.error).message, originalUpstreamMessage);
   assert.equal(upstreamReply(f.relay.error).httpStatus, 502);

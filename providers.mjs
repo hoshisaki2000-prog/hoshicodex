@@ -13,7 +13,7 @@ import { handleChat } from './chat-adapter.mjs';
 import { modelLines, parseModelEvent, responseStream, ModelStreamError } from './model-stream.mjs';
 import { guardClarificationStream } from './clarification-stream.mjs';
 import { compactAt, compactAfterCalls, estimateCalls, defaultSessionLimit } from './context-policy.mjs';
-import { retryAfter, withUpstreamRetry } from './upstream-retry.mjs';
+import { retryAfter, retryPolicy, withUpstreamRetry } from './upstream-retry.mjs';
 import { primeModelStream } from './upstream-preflight.mjs';
 import { version } from './updates.mjs';
 import { ProviderError, upstreamError, upstreamDetail, upstreamDiagnostics, upstreamReply, formatUpstreamReply,
@@ -675,14 +675,14 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       if (scope === 'main' && upstreamSession && originalCacheKey === mainThread) {
         body.prompt_cache_key = upstreamSession;
       }
-      // A summary may spend longer prefilling a full context than an ordinary
-      // request. All requests in its phase share one absolute deadline; HTTP
-      // metadata, retries and repeated state snapshots never extend it.
+      // Summaries retain their own phase deadline. All requests in that phase
+      // share one absolute deadline; HTTP metadata, retries and repeated state
+      // snapshots never extend it.
       // Explicit child compaction uses its own deadline and cannot consume the
       // main thread's remaining phase budget.
       const requestDeadline = compactionRequest
         ? primaryRequest ? (compactionDeadline ??= Date.now() + 110_000) : Date.now() + 110_000
-        : Date.now() + 60_000;
+        : Date.now() + retryPolicy.budgetMs;
       if (compactionRequest) {
         // Preflight releases an ordinary model stream after its first useful
         // event. A summary still owns its deadline until the entire summary

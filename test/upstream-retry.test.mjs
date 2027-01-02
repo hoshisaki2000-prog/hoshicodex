@@ -5,7 +5,7 @@ import { upstreamDiagnostics, upstreamError } from '../upstream-errors.mjs';
 
 const transient = (extra = {}) => Object.assign(new Error('temporary'), { retryable: true, ...extra });
 
-test('transient upstream errors get three total attempts with short bounded waits', async () => {
+test('transient upstream errors can recover after short bounded waits', async () => {
   let attempts = 0, clock = 0;
   const waits = [], notices = [];
   const result = await withUpstreamRetry(async () => {
@@ -19,11 +19,31 @@ test('transient upstream errors get three total attempts with short bounded wait
   assert.deepEqual(notices.map(value => value.attempt), [2, 3]);
 });
 
-test('persistent failures exhaust the attempt limit without restarting a workspace turn', async () => {
-  let calls = 0;
-  await assert.rejects(withUpstreamRetry(async () => { calls++; throw transient(); }, { sleep: async () => {} }),
-    error => error.upstreamRetryExhausted === true);
-  assert.equal(calls, 3);
+test('persistent failures exhaust fifteen total attempts without restarting a workspace turn', async () => {
+  let calls = 0, clock = 0;
+  const waits = [];
+  await assert.rejects(withUpstreamRetry(async () => { calls++; throw transient(); }, {
+    now: () => clock, sleep: async ms => { clock += ms; waits.push(ms); },
+  }), error => error.upstreamRetryExhausted === true);
+  assert.equal(calls, 15);
+  assert.equal(clock, 84_000);
+  assert.ok(waits.every(ms => ms <= 8000));
+});
+
+test('HTTP 409 upstream errors can recover on the fifteenth attempt without ending the task', async () => {
+  const source = upstreamError(409, { error: { type: 'upstream_error', message: 'Upstream request failed' } });
+  let calls = 0, clock = 0;
+  const notices = [];
+  const result = await withUpstreamRetry(async () => {
+    if (++calls < 15) throw source;
+    return 'recovered';
+  }, { now: () => clock, sleep: async ms => { clock += ms; }, onRetry: detail => notices.push(detail) });
+  assert.equal(result, 'recovered');
+  assert.equal(calls, 15);
+  assert.equal(notices.length, 14);
+  assert.deepEqual(notices.map(detail => detail.attempt), Array.from({ length: 14 }, (_, index) => index + 2));
+  assert.ok(notices.every(detail => detail.maxAttempts === 15));
+  assert.equal(clock, 84_000);
 });
 
 test('authentication, quota and validation errors are returned without retries', async () => {
@@ -34,27 +54,34 @@ test('authentication, quota and validation errors are returned without retries',
   }
 });
 
-test('a long Retry-After ends promptly instead of sleeping through a provider outage', async () => {
-  let calls = 0;
-  await assert.rejects(withUpstreamRetry(async () => { calls++; throw transient({ retryAfterMs: 60_000 }); },
-    { sleep: async () => assert.fail('must not wait') }), error => error.upstreamRetryExhausted === true);
-  assert.equal(calls, 1);
+test('temporary upstream failures honor long Retry-After delays within the three-minute budget', async () => {
+  for (const retryAfterMs of [9000, 60_000, 120_000]) {
+    let calls = 0, clock = 0;
+    const waits = [];
+    const result = await withUpstreamRetry(async () => {
+      if (++calls === 1) throw transient({ retryAfterMs });
+      return 'recovered';
+    }, { now: () => clock, sleep: async ms => { clock += ms; waits.push(ms); } });
+    assert.equal(result, 'recovered');
+    assert.equal(calls, 2);
+    assert.deepEqual(waits, [retryAfterMs]);
+  }
 });
 
-test('temporary rate limits can recover beyond three attempts with increasing bounded waits', async () => {
+test('temporary rate limits can recover on the fifteenth attempt with bounded waits', async () => {
   let calls = 0, clock = 0;
   const waits = [], notices = [];
   const result = await withUpstreamRetry(async () => {
     calls++;
-    if (calls < 5) throw transient({ rateLimited: true });
+    if (calls < 15) throw transient({ rateLimited: true });
     return 'recovered';
   }, { now: () => clock, sleep: async ms => { clock += ms; waits.push(ms); },
     onRetry: value => notices.push(value) });
   assert.equal(result, 'recovered');
-  assert.equal(calls, 5);
-  assert.deepEqual(waits, [2000, 4000, 8000, 16000]);
+  assert.equal(calls, 15);
+  assert.deepEqual(waits, [2000, 4000, 8000, ...Array(11).fill(10_000)]);
   assert.deepEqual(notices.map(({ attempt, maxAttempts, kind }) => [attempt, maxAttempts, kind]),
-    [[2, 5, 'rate_limit'], [3, 5, 'rate_limit'], [4, 5, 'rate_limit'], [5, 5, 'rate_limit']]);
+    Array.from({ length: 14 }, (_, index) => [index + 2, 15, 'rate_limit']));
 });
 
 test('rate limits honor a longer Retry-After within the original request budget', async () => {
@@ -68,27 +95,38 @@ test('rate limits honor a longer Retry-After within the original request budget'
   assert.deepEqual(waits, [45_000]);
 });
 
-test('persistent rate limits stop after five attempts without restarting the task', async () => {
+test('persistent rate limits stop after fifteen attempts without restarting the task', async () => {
   let calls = 0, clock = 0;
   await assert.rejects(withUpstreamRetry(async () => {
     calls++;
     throw transient({ rateLimited: true });
   }, { now: () => clock, sleep: async ms => { clock += ms; } }),
   error => error.rateLimited && error.upstreamRetryExhausted);
-  assert.equal(calls, 5);
-  assert.equal(clock, 30_000);
+  assert.equal(calls, 15);
+  assert.equal(clock, 124_000);
 });
 
-test('rate-limit cooldowns cannot outlive the remaining absolute budget', async () => {
-  for (const retryAfterMs of [45_000, 60_000, 90_000]) {
-    let calls = 0, clock = 0;
-    await assert.rejects(withUpstreamRetry(async () => {
-      calls++;
-      clock += 20_000;
-      throw transient({ rateLimited: true, retryAfterMs });
-    }, { now: () => clock, sleep: async () => assert.fail('must not wait beyond the deadline') }),
-    error => error.rateLimited && error.upstreamRetryExhausted);
-    assert.equal(calls, 1);
+test('long cooldowns wait through the remaining absolute budget before ending the task', async () => {
+  for (const rateLimited of [false, true]) {
+    for (const retryAfterMs of [160_000, 180_000, 240_000]) {
+      let calls = 0, clock = 0;
+      const waits = [];
+      const source = upstreamError(rateLimited ? 429 : 409, { error: { type: rateLimited
+        ? 'rate_limit_error' : 'upstream_error', message: 'Upstream request failed' } });
+      source.retryAfterMs = retryAfterMs;
+      await assert.rejects(withUpstreamRetry(async () => {
+        calls++;
+        clock += 20_000;
+        throw source;
+      }, { now: () => clock, sleep: async ms => { clock += ms; waits.push(ms); } }), error => {
+        assert.equal(error.upstreamRetryExhausted, true);
+        assert.deepEqual(upstreamDiagnostics(error), upstreamDiagnostics(source));
+        return true;
+      });
+      assert.equal(calls, 1);
+      assert.equal(clock, 180_000);
+      assert.deepEqual(waits, [160_000]);
+    }
   }
 });
 
@@ -131,7 +169,7 @@ test('the same deadline cancels a cooldown with a retry timeout rather than a us
     return true;
   });
   await ready;
-  t.mock.timers.tick(60_000);
+  t.mock.timers.tick(180_000);
   await rejected;
 });
 
@@ -164,7 +202,7 @@ test('a stalled follow-up attempt keeps diagnostics from the preceding upstream 
     return true;
   });
   await started;
-  t.mock.timers.tick(60_000);
+  t.mock.timers.tick(180_000);
   await rejected;
   assert.equal(calls, 2);
 });
@@ -205,29 +243,42 @@ test('retry status distinguishes rate-limit waits and reports bounded safe count
   assert.equal(upstreamRetryStatus({ attempt: 3, maxAttempts: 3, delayMs: 2000 }),
     '上游暂时不可用，正在进行第三次尝试，共三次');
   assert.equal(upstreamRetryStatus({ kind: 'rate_limit', attempt: 'private', maxAttempts: Infinity, delayMs: 'secret' }),
-    '提供商暂时限流，等待2秒后重试（第2/3次）');
-  assert.equal(upstreamRetryStatus(null), '上游暂时不可用，正在进行第二次尝试，共三次');
+    '提供商暂时限流，等待2秒后重试（第2/15次）');
+  assert.equal(upstreamRetryStatus(null), '上游暂时不可用，正在进行第二次尝试，共十五次');
+  assert.equal(upstreamRetryStatus({ kind: 'rate_limit', attempt: 15, maxAttempts: 15, delayMs: 10_000 }),
+    '提供商暂时限流，等待10秒后重试（第15/15次）');
+  assert.equal(upstreamRetryStatus({ attempt: 15, maxAttempts: 15 }),
+    '上游暂时不可用，正在进行第十五次尝试，共十五次');
+  assert.equal(upstreamRetryStatus({ kind: 'rate_limit', attempt: 2, maxAttempts: 15, delayMs: 120_000 }),
+    '提供商暂时限流，等待120秒后重试（第2/15次）');
 });
 
 test('the total budget interrupts a stalled attempt and includes previous attempt time', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  let calls = 0;
+  let calls = 0, settled = false;
   const done = withUpstreamRetry(signal => {
     calls++;
     return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
-  });
+  }, { now: () => 0 });
+  done.then(() => { settled = true; }, () => { settled = true; });
   const rejected = assert.rejects(done, error => error.upstreamRetryExhausted === true);
-  t.mock.timers.tick(60_000);
+  t.mock.timers.tick(120_000);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  t.mock.timers.tick(59_999);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  t.mock.timers.tick(1);
   await rejected;
   assert.equal(calls, 1);
   let clock = 0;
   calls = 0;
   await assert.rejects(withUpstreamRetry(async () => { calls++; clock += 31_000; throw transient(); },
-    { now: () => clock, sleep: async ms => { clock += ms; } }), error => error.upstreamRetryExhausted === true);
+    { budgetMs: 60_000, now: () => clock, sleep: async ms => { clock += ms; } }), error => error.upstreamRetryExhausted === true);
   assert.equal(calls, 2);
 });
 
-test('a summary can own a longer fixed deadline without being mislabeled as exhausted retries', async t => {
+test('a summary can own its fixed deadline without being mislabeled as exhausted retries', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let calls = 0, settled = false;
   const reason = Object.assign(new Error('summary timeout'), { compactionTimeout: true });
@@ -290,10 +341,10 @@ test('parameter negotiation shares its transient retry allowance across attempts
     calls++;
     if (calls < 3) throw transient();
     throw validation;
-  }, { state, sleep: async () => {} }), validation);
+  }, { state, attempts: 3, sleep: async () => {} }), validation);
   assert.equal(state.retries, 2);
   await assert.rejects(withUpstreamRetry(async () => { calls++; throw transient(); },
-    { state, sleep: async () => assert.fail('retry allowance was already spent') }),
+    { state, attempts: 3, sleep: async () => assert.fail('retry allowance was already spent') }),
   error => error.upstreamRetryExhausted === true);
   assert.equal(calls, 4);
 });

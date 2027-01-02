@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { runTextTurn } from '../text-runner.mjs';
+import { retryPolicy } from '../upstream-retry.mjs';
 
 const packet = event => 'data: ' + JSON.stringify(event) + '\n\n';
 const message = (text, id = 'message-1') => ({ id, type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
@@ -195,5 +196,53 @@ test('cancellation while opening relay closes it even if provider resolves late'
   await assert.rejects(turn, { name: 'AbortError' });
   finish({ close() { closed++; } });
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closed, 1);
+});
+
+test('text turns retain the full upstream retry budget and the reply allowance before timing out', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    const control = new AbortController();
+    setTimeout(() => control.abort(new DOMException('deadline', 'TimeoutError')), ms);
+    return control.signal;
+  });
+  let stop;
+  const turn = runTextTurn({ provider: { openTextRelay(signal) {
+    stop = signal;
+    return new Promise(() => {});
+  } }, prompt: 'wait for the provider' });
+  const rejected = assert.rejects(turn, /模型回复超时/);
+  await Promise.resolve();
+  t.mock.timers.tick(90_000);
+  assert.equal(stop.aborted, false, 'the previous text timeout must not interrupt provider retries');
+  t.mock.timers.tick(retryPolicy.budgetMs - 90_000);
+  assert.equal(stop.aborted, false, 'generation still has its reply allowance after the retry budget');
+  t.mock.timers.tick(89_999);
+  assert.equal(stop.aborted, false);
+  t.mock.timers.tick(1);
+  await rejected;
+});
+
+test('user cancellation stays immediate after waiting through the old text timeout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    const control = new AbortController();
+    setTimeout(() => control.abort(), ms);
+    return control.signal;
+  });
+  const control = new AbortController();
+  let finish;
+  let closed = 0;
+  const turn = runTextTurn({ provider: { openTextRelay() {
+    return new Promise(resolve => { finish = resolve; });
+  } }, prompt: 'wait for the provider', signal: control.signal });
+  const rejected = assert.rejects(turn, { name: 'AbortError' });
+  await Promise.resolve();
+  t.mock.timers.tick(retryPolicy.budgetMs - 1);
+  control.abort();
+  await rejected;
+  finish({ close() { closed++; } });
+  await Promise.resolve();
+  await Promise.resolve();
   assert.equal(closed, 1);
 });
