@@ -32,6 +32,16 @@ export function watchViewport({ win = window, doc = win.document,
   const visual = win.visualViewport;
   const coarse = win.matchMedia?.('(pointer: coarse)');
   const standalone = win.matchMedia?.('(display-mode: standalone)');
+  const dynamic = Boolean(win.CSS?.supports?.('height', '100dvh'));
+  const probe = dynamic ? doc.createElement?.('div') : undefined;
+  if (probe) {
+    // Measure the browser's own live layout, not the shell: its height may
+    // already be overridden for the keyboard. Safari can report innerHeight
+    // late during toolbar, keyboard or standalone transitions.
+    probe.style.cssText = 'position:fixed;inset:0 auto auto 0;width:0;height:100dvh;visibility:hidden;pointer-events:none';
+    probe.setAttribute('aria-hidden', 'true');
+    (doc.body || root).append(probe);
+  }
   const listeners = [];
   const timers = new Set();
   let baseline = 0;
@@ -41,9 +51,22 @@ export function watchViewport({ win = window, doc = win.document,
   let frameTimeout;
   let disposed = false;
 
+  function applyLayout(next) {
+    if (dynamic && !next?.keyboard) {
+      root.style.removeProperty('--layout-height');
+      root.style.removeProperty('--view-height');
+      root.style.removeProperty('--view-top');
+    } else if (next) {
+      root.style.setProperty('--layout-height', next.layoutHeight + 'px');
+      root.style.setProperty('--view-height', next.height + 'px');
+      root.style.setProperty('--view-top', next.top + 'px');
+    }
+    root.classList.toggle('keyboard', Boolean(next?.keyboard));
+  }
+
   function update() {
     if (disposed) return;
-    const height = [win.innerHeight, root.clientHeight, visual?.height].find(positive);
+    const height = [probe?.getBoundingClientRect().height, win.innerHeight, root.clientHeight, visual?.height].find(positive);
     if (!height) return;
     const nextWidth = win.innerWidth;
     if (positive(nextWidth) && width && Math.abs(nextWidth - width) > 40) baseline = 0;
@@ -67,10 +90,7 @@ export function watchViewport({ win = window, doc = win.document,
     }
     if (previous && Object.keys(next).every(key => next[key] === previous[key])) return next;
     const follow = beforeChange();
-    root.style.setProperty('--layout-height', next.layoutHeight + 'px');
-    root.style.setProperty('--view-height', next.height + 'px');
-    root.style.setProperty('--view-top', next.top + 'px');
-    root.classList.toggle('keyboard', next.keyboard);
+    applyLayout(next);
     previous = next;
     onChange(next, follow);
     return next;
@@ -118,10 +138,15 @@ export function watchViewport({ win = window, doc = win.document,
   listen(doc, 'visibilitychange', () => { if (!doc.hidden) settle(); });
   listen(standalone, 'change', settle);
   listen(coarse, 'change', settle);
+  const observer = probe && win.ResizeObserver ? new win.ResizeObserver(schedule) : undefined;
+  observer?.observe(probe);
   update();
   return { update, dispose() {
     disposed = true;
     for (const remove of listeners) remove();
+    observer?.disconnect();
+    probe?.remove();
+    if (dynamic) applyLayout();
     for (const timer of timers) win.clearTimeout(timer);
     timers.clear();
     if (frame !== undefined) win.cancelAnimationFrame(frame);

@@ -68,7 +68,7 @@ class Target {
   }
 }
 
-function fixture() {
+function fixture({ dynamic = false } = {}) {
   const root = { clientHeight: 844, style: { values: new Map(),
     setProperty(name, value) { this.values.set(name, value); },
     getPropertyValue(name) { return this.values.get(name) || ''; },
@@ -93,6 +93,18 @@ function fixture() {
     setTimeout(callback) { const id = ++next; timers.set(id, callback); return id; },
     clearTimeout(id) { timers.delete(id); },
   });
+  const css = { height: 844, children: new Set(), observer: null };
+  if (dynamic) {
+    win.CSS = { supports: (property, value) => property === 'height' && value === '100dvh' };
+    win.ResizeObserver = class {
+      constructor(notify) { this.notify = notify; }
+      observe(node) { assert.ok(css.children.has(node)); css.observer = this.notify; }
+      disconnect() { css.observer = null; }
+    };
+    doc.body = { append: element => css.children.add(element) };
+    doc.createElement = () => ({ style: {}, setAttribute() {}, getBoundingClientRect: () => ({ height: css.height }),
+      remove() { css.children.delete(this); } });
+  }
   function flush() {
     for (let i = 0; frames.size && i < 20; i++) {
       const callbacks = [...frames.values()]; frames.clear();
@@ -102,13 +114,68 @@ function fixture() {
   }
   const input = (extra = {}) => ({ tagName: 'TEXTAREA', type: 'textarea', disabled: false, readOnly: false,
     isContentEditable: false, matches: () => false, closest: () => null, ...extra });
-  return { win, doc, root, visualViewport, frames, timers, flush, input,
+  return { win, doc, root, visualViewport, frames, timers, flush, input, css,
     height: () => root.style.getPropertyValue('--view-height'),
     layout: () => root.style.getPropertyValue('--layout-height'),
     top: () => root.style.getPropertyValue('--view-top'),
     keyboard: () => root.classList.contains('keyboard'),
   };
 }
+
+test('dynamic CSS remains in control at rest even when Safari reports a stale smaller window', t => {
+  const f = fixture({ dynamic: true });
+  f.win.innerHeight = f.root.clientHeight = f.visualViewport.height = 784;
+  const changes = [];
+  const viewport = watchViewport({ win: f.win, doc: f.doc, onChange(view) { changes.push(view); } });
+  t.after(() => viewport.dispose());
+  const cssControlsSize = () => assert.deepEqual([f.layout(), f.height(), f.top(), f.keyboard()], ['', '', '', false]);
+  cssControlsSize();
+  expectBox(changes.at(-1), { height: 844 });
+  // Toolbar geometry can change in CSS before any JS window resize arrives.
+  f.css.height = 812;
+  f.css.observer(); f.flush();
+  cssControlsSize();
+  expectBox(changes.at(-1), { layoutHeight: 812, height: 812 });
+  f.win.emit('pageshow'); f.flush();
+  cssControlsSize();
+});
+
+test('a touch keyboard temporarily overrides dynamic CSS and blur restores CSS despite a stale keyboard sample', () => {
+  const f = fixture({ dynamic: true });
+  const viewport = watchViewport({ win: f.win, doc: f.doc });
+  const boxes = () => [f.layout(), f.height(), f.top(), f.keyboard()];
+  f.doc.activeElement = f.input();
+  f.win.innerHeight = 760;
+  f.visualViewport.height = 500;
+  f.visualViewport.offsetTop = 90;
+  f.doc.emit('focusin'); f.visualViewport.emit('resize'); f.flush();
+  assert.deepEqual(boxes(), ['844px', '500px', '90px', true]);
+  f.doc.activeElement = null;
+  f.doc.emit('focusout'); f.win.emit('pageshow'); f.flush();
+  assert.deepEqual(boxes(), ['', '', '', false]);
+  f.doc.activeElement = f.input();
+  f.visualViewport.height = 844;
+  f.visualViewport.offsetTop = 0;
+  f.doc.emit('focusin'); f.visualViewport.emit('resize'); f.flush();
+  assert.deepEqual(boxes(), ['', '', '', false]);
+  viewport.dispose();
+  assert.equal(f.css.children.size, 0);
+  assert.equal(f.css.observer, null);
+  assert.equal(f.frames.size, 0);
+  assert.equal(f.timers.size, 0);
+});
+
+test('desktop editors do not apply dynamic viewport offsets from a visual viewport mismatch', t => {
+  const f = fixture({ dynamic: true });
+  f.win.navigator.maxTouchPoints = 0;
+  f.win.matchMedia = () => ({ matches: false });
+  f.doc.activeElement = f.input();
+  f.visualViewport.height = 500;
+  f.visualViewport.offsetTop = 90;
+  const viewport = watchViewport({ win: f.win, doc: f.doc });
+  t.after(() => viewport.dispose());
+  assert.deepEqual([f.layout(), f.height(), f.top(), f.keyboard()], ['', '', '', false]);
+});
 
 test('controller refreshes initial, browser-resume and keyboard-close layouts without retaining a black strip', t => {
   const f = fixture();

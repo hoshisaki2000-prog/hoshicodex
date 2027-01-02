@@ -196,20 +196,15 @@
     color: #f8f8fa;
   }
   #settings, #settings.overview {
-    height: min(91dvh,794px);
-    max-height: calc(100dvh - var(--top) - 16px);
+    height: min(var(--sheet-available),840px);
     border-radius: 28px;
   }
   #settings::before { width: 43px; height: 5px; }
   :root.keyboard #settings {
-    inset-block: calc(var(--view-top) + 6px) auto;
-    margin: 0 auto;
-    height: calc(var(--view-height) - 12px);
-    max-height: none;
     --prefs-head: 53px;
   }
   #settings .prefs-nav, #settings #prefs-content {
-    padding: 0 var(--prefs-inset) max(22px,var(--bottom));
+    padding: 0 var(--prefs-inset) var(--sheet-content-bottom);
     overscroll-behavior: contain;
     scroll-padding-block: calc(var(--prefs-head) + 10px) 25px;
     scrollbar-width: none;

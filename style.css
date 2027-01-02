@@ -775,18 +775,14 @@ dialog::backdrop,#settings::backdrop { background: #0e0e143d; backdrop-filter: b
   .search-results .task { min-height: 47px; }
   .search-results .task .icon { opacity: 1; }
   #sheet:has(.search-bar) { min-height: min(45dvh,350px); }
-  #dialog:has(.code-viewer) { width: calc(100% - 14px); }
   #messages { padding-top: 18px; }
-  #dialog,#settings { max-width: none; width: calc(100% - 14px); margin: auto auto max(8px,calc(var(--bottom) * .28)); border-radius: 30px; }
-  #settings { max-height: 92dvh; height: min(88dvh,840px); }
-  #settings.overview { height: fit-content; }
   #dialog::before,#settings::before { background: var(--soft); opacity: .46; width: 52px; height: 4px; }
   .sheet-head,.prefs-head { min-height: 56px; padding: 8px 14px 8px 17px; position: relative; }
   .sheet-head h2,#prefs-title { text-align: center; font-size: 17px; font-weight: 590; position: absolute; inset-inline: 55px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .sheet-head .icon,#prefs-close,#prefs-back { height: 36px; width: 36px; margin-left: auto; }
   #prefs-back { margin-left: 0; }
-  #sheet { padding: 5px 11px max(16px,calc(var(--bottom) * .7)); }
-  #settings .prefs-nav { width: 100%; overflow-y: auto; background: transparent; padding: 0 14px max(16px,calc(var(--bottom) * .7)); gap: 0; }
+  #sheet { padding: 5px 11px var(--sheet-content-bottom); }
+  #settings .prefs-nav { width: 100%; overflow-y: auto; background: transparent; gap: 0; }
   #settings .nav-title { position: relative; min-height: 57px; flex-shrink: 0; }
   .nav-title h2 { font-size: 18px; padding: 0; text-align: center; width: 100%; }
   #settings .nav-title button { display: grid; place-items: center; position: absolute; right: 0; padding: 0; min-height: 36px; border-radius: 50%; }

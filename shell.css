@@ -187,7 +187,12 @@
     --chrome-edge: var(--line);
     --depth: var(--shadow);
     --gutter: clamp(16px,5.1vw,26px);
+    --sheet-edge: 7px;
+    --sheet-top: max(10px,var(--top));
+    --sheet-available: max(0px,calc(var(--view-height) - var(--sheet-top) - var(--sheet-edge)));
+    --sheet-content-bottom: max(16px,calc(var(--bottom) - var(--sheet-edge) + 4px));
   }
+  :root.keyboard { --sheet-top: 6px; --sheet-content-bottom: 12px; }
   :root[data-theme=dark] {
     --bg: #000;
     --canvas: #000;
@@ -320,13 +325,25 @@
   #tasks .empty button { color: var(--bg); background: var(--text); padding: 8px 18px; border-radius: 15px; font-size: 15px; min-height: 44px; }
   #tasks .empty button svg { width: 18px; }
   .retry-list { color: var(--accent); margin: 60px auto; height: 44px; }
-  #toast { bottom: calc(8px + var(--dock-height,145px)); }
-  .keyboard #toast, body:has(#app.writing) #toast { bottom: calc(var(--layout-height) - var(--view-height) - var(--view-top) + 70px); }
+  /* Fixed overlays share the app's bottom, even if Safari's fixed containing
+     block and dynamic viewport end at different positions. */
+  #toast { bottom: calc(100% - var(--view-top) - var(--view-height) + 8px + var(--dock-height,145px)); }
+  .keyboard #toast, body:has(#app.writing) #toast { bottom: calc(100% - var(--view-top) - var(--view-height) + 70px); }
   kbd { display: none; }
 }
 
 @media (max-width:760px) {
-  #dock { padding-bottom: max(9px,var(--bottom)); }
+  #dock { padding-bottom: max(8px,var(--bottom)); }
+  #dialog, #settings {
+    position: fixed;
+    inset: auto max(var(--sheet-edge),env(safe-area-inset-right,0px))
+      calc(100% - var(--view-top) - var(--view-height) + var(--sheet-edge))
+      max(var(--sheet-edge),env(safe-area-inset-left,0px));
+    margin: 0;
+    width: auto;
+    max-width: none;
+    max-height: var(--sheet-available);
+  }
   #dock.compact #prompt { font-size: 16px; }
   #dock.browsing #phone-bar {
     display: flex;
@@ -399,11 +416,6 @@
   #app.writing .tools { width: 100%; padding-top: 12px; border-top: 1px solid var(--edge); }
   .keyboard #dock, .keyboard #app.writing #composer { padding-bottom: 7px; }
   .keyboard #dock.browsing #phone-bar { display: none; }
-  .keyboard :is(#dialog,#settings) {
-    max-height: calc(var(--view-height) - 16px); top: var(--view-top);
-    bottom: calc(var(--layout-height) - var(--view-height) - var(--view-top));
-  }
-  .keyboard #sheet { padding-bottom: 12px; }
   .keyboard #dialog #sheet:has(.search-bar) { min-height: 0; }
   .keyboard #gate { padding-block: 18px; }
   .keyboard .login-box { padding: 0; }
