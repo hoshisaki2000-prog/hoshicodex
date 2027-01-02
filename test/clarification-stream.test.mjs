@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { test } from 'node:test';
 import { guardClarificationStream } from '../clarification-stream.mjs';
+import { responseStream } from '../model-stream.mjs';
 
 const body = { tools: [{ type: 'namespace', name: 'message_user', tools: [{ type: 'function', name: 'request_user_input' }] }] };
 const choice = '这轮想优先推进哪个方向？\n\n- 完成桌面版并打包\n- 打磨战斗手感\n- 继续做手机版网页游戏';
@@ -101,6 +102,96 @@ test('failed and incomplete responses never release buffered tools or synthesize
   const doneOnly = await collect(guardClarificationStream(Readable.from([...itemEvents(command, 0).map(frame), 'data: [DONE]\n\n']), body));
   assert.equal(calls(eventsOf(doneOnly)).length, 0);
 });
+
+test('a trailing choice before a bare DONE produces only the native selector', async () => {
+  const recovered = [];
+  const initial = { type: 'response.created', response: { id: 'resp_test', model: 'offline', output: [] } };
+  const raw = await collect(guardClarificationStream(Readable.from([
+    ...[initial, ...itemEvents(command, 0), ...itemEvents(message(), 1)].map(frame), 'data: [DONE]\n\n',
+  ]), body, { onRecovered: recovery => recovered.push(recovery) }));
+  const result = eventsOf(raw);
+  assert.deepEqual(recovered, [{ reason: 'done' }]);
+  assert.deepEqual(calls(result).map(event => event.item.name), ['request_user_input']);
+  assert.equal(result.at(-1).type, 'response.completed');
+  assert.equal(result.at(-1).response.id, 'resp_test');
+  assert.deepEqual(result.at(-1).response.output.map(item => item.type), ['message', 'function_call']);
+  assert.doesNotMatch(raw, /touch task-started|\[DONE\]/);
+});
+
+test('named SSE frames still produce a choice when JSON omits the event type', async () => {
+  const msg = message();
+  const upstream = Readable.from([
+    ...itemEvents(command, 0), ...itemEvents(msg, 1), completed([command, msg]),
+  ].map(({ type, ...data }) => 'event: ' + type + '\ndata: ' + JSON.stringify(data) + '\n\n'));
+  const result = eventsOf(await collect(guardClarificationStream(responseStream(upstream), body)));
+  assert.deepEqual(calls(result).map(event => event.item.name), ['request_user_input']);
+  assert.equal(result.at(-1).type, 'response.completed');
+  assert.equal(result.at(-1).response.id, 'resp_test');
+});
+
+test('an unfinished stream with a clear last choice pauses despite keepalives and never releases buffered commands',
+  { timeout: 1000 }, async t => {
+    const upstream = new PassThrough();
+    const msg = { ...message(), content: [], status: 'in_progress' };
+    upstream.write([...itemEvents(command, 0), { type: 'response.output_item.added', output_index: 1, item: msg },
+      { type: 'response.output_text.delta', item_id: msg.id, output_index: 1, content_index: 0, delta: choice }].map(frame).join(''));
+    const keepalive = setInterval(() => upstream.write(': ping\n\n'), 4);
+    t.after(() => { clearInterval(keepalive); upstream.destroy(); });
+    const recovered = [];
+    const raw = await collect(guardClarificationStream(responseStream(upstream), body, {
+      cancel: cause => { clearInterval(keepalive); upstream.destroy(cause); }, idleMs: 30,
+      onRecovered: recovery => recovered.push(recovery),
+    }));
+    const result = eventsOf(raw);
+    assert.deepEqual(recovered, [{ reason: 'idle' }]);
+    assert.deepEqual(calls(result).map(event => event.item.name), ['request_user_input']);
+    assert.equal(result.find(event => event.type === 'response.output_item.done' && event.item.id === msg.id).item.content[0].text, choice);
+    assert.equal(result.at(-1).type, 'response.completed');
+    assert.doesNotMatch(raw, /touch task-started/);
+  });
+
+test('newer nonquestion text prevents idle and bare DONE from reviving an earlier choice',
+  { timeout: 1000 }, async t => {
+    const upstream = new PassThrough();
+    t.after(() => upstream.destroy());
+    let cancelCount = 0;
+    const result = collect(guardClarificationStream(responseStream(upstream), body, {
+      cancel: cause => { cancelCount++; upstream.destroy(cause); }, idleMs: 40,
+    }));
+    const msg = message();
+    const next = { ...message('我会继续检查代码。'), id: 'msg_followup' };
+    upstream.write([...itemEvents(msg, 0), ...itemEvents(next, 1)].map(frame).join(''));
+    await new Promise(resolve => setTimeout(resolve, 65));
+    upstream.end('data: [DONE]\n\n');
+    assert.equal(cancelCount, 0);
+    assert.deepEqual(calls(eventsOf(await result)), []);
+  });
+
+test('a separately streamed example preface prevents bare DONE recovery', async () => {
+  const raw = await collect(guardClarificationStream(Readable.from([
+    ...[...itemEvents({ ...message('以下是示例：'), id: 'msg_preface' }, 0), ...itemEvents(message(), 1)].map(frame),
+    'data: [DONE]\n\n',
+  ]), body));
+  assert.deepEqual(calls(eventsOf(raw)), []);
+  assert.match(raw, /\[DONE\]/);
+});
+
+test('an upstream error after keepalives is preserved when there is no question to recover',
+  { timeout: 1000 }, async t => {
+    const upstream = new PassThrough();
+    t.after(() => upstream.destroy());
+    const original = new Error('ordinary offline failure');
+    let cancelCount = 0;
+    const result = collect(guardClarificationStream(responseStream(upstream), body, {
+      cancel: cause => { cancelCount++; upstream.destroy(cause); }, idleMs: 10,
+    }));
+    const failed = assert.rejects(result, error => error === original);
+    upstream.write(itemEvents(message('我会继续检查代码。'), 0).map(frame).join('') + ': ping\n\n');
+    await new Promise(resolve => setTimeout(resolve, 25));
+    upstream.destroy(original);
+    await failed;
+    assert.equal(cancelCount, 0);
+  });
 
 test('a source error keeps already streamed text and discards the still buffered command', async () => {
   const events = [];

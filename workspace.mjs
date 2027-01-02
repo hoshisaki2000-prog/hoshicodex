@@ -14,6 +14,7 @@ import { openSse, sendSse, endSse } from './sse.mjs';
 import { validateUserInputAnswers } from './user-input.mjs';
 import { concurrentTasks, defaultConcurrentTasks } from './task-policy.mjs';
 import { upstreamReply } from './upstream-errors.mjs';
+import { parseClarificationQuestions } from './clarification.mjs';
 
 export const efforts = ['low', 'medium', 'high', 'xhigh', 'ultra'];
 
@@ -348,7 +349,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         readOnly: job.readOnly };
     }
     if (message.status === 'error') message.canCompact = false;
-    const advance = !closing && (message.status === 'done' || job.interrupted);
+    const advance = !closing && ((message.status === 'done' && !message.details.followUpChoice) || job.interrupted);
     if (!advance && queue.length) message.details.canceledQueue = queue.length;
     saveMessage(message);
     const counts = changeCounts(message.details.changes);
@@ -374,6 +375,8 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
   async function generate(job, { id, threadId }, prompt, images, options, history) {
     const { message, controller } = job;
     let timer;
+    const answered = new Set();
+    const questionKey = question => question.question.trim().replace(/\s+/g, ' ');
     function phase(source) {
       if (job.userInput && source !== 'input') return;
       if (source !== job.source) job.phaseStart = Date.now();
@@ -388,6 +391,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         return;
       }
       if (event.type === 'userInput') {
+        const previous = message.details.userInput;
+        if (previous?.requestId && event.answeredRequestId === previous.requestId) {
+          for (const question of previous.questions) answered.add(questionKey(question));
+        }
         if (event.request) {
           message.details.userInput = event.request;
           message.activity = '等待你选择后继续';
@@ -474,6 +481,13 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       } else await runTask(turn);
       if (!controller.signal.aborted && !message.text.trim()) throw new Error('模型未返回正文，请检查接口和模型。');
       message.status = controller.signal.aborted ? 'stopped' : 'done';
+      if (message.status === 'done') {
+        // Text-only and some compatibility runners can ask without a live
+        // Codex RPC. Save a card that submits a new message, not a queued reply.
+        const questions = parseClarificationQuestions(message.text, { trailing: true })
+          ?.filter(question => !answered.has(questionKey(question)));
+        if (questions?.length) message.details.followUpChoice = { requestId: message.id, questions };
+      }
     } catch (error) {
       if (controller.signal.aborted || error.name === 'AbortError') {
         message.status = 'stopped';
@@ -522,8 +536,9 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       throw new ApiError(403, '执行权限由服务器验证的账号角色决定。');
     }
     const options = preferences();
-    const { requestId, chatId, prompt = '', images = [], files = [], effort = options.effort, fastMode = options.fastMode,
+    const { requestId, chatId, images = [], files = [], effort = options.effort, fastMode = options.fastMode,
       mode = 'default', followUp } = body;
+    let { prompt = '' } = body;
     if (typeof requestId !== 'string' || !uuid.test(requestId)) throw new ApiError(400, '请求编号无效。');
     const duplicate = db.prepare('SELECT chatId FROM messages WHERE requestId = ?').get(requestId);
     if (duplicate) return { id: duplicate.chatId };
@@ -543,6 +558,27 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       throw new ApiError(400, '后续消息处理方式无效。');
     }
     const job = jobs.get(chatId);
+    if (body.answerFrom !== undefined) {
+      const source = body.answerFrom;
+      if (!source || typeof source !== 'object' || Array.isArray(source) ||
+          prompt || !Array.isArray(files) || files.length || !Array.isArray(images) || images.length ||
+          followUp || body.resumeFrom !== undefined || body.newSession || body.compactFirst) {
+        throw new ApiError(400, '请选择要回答的问题。');
+      }
+      const previous = chatId && !job && latestMessage(chatId);
+      const choice = previous?.details.followUpChoice;
+      if (previous?.status !== 'done' || previous.id !== source.messageId || previous.mode !== mode ||
+          !choice || choice.requestId !== source.requestId) {
+        throw new ApiError(409, '问题已回答或对话已变化，请刷新后再试。');
+      }
+      if (previous.details.readOnly && mode !== 'plan' && !options.readOnly) {
+        throw new ApiError(409, '工作区权限已更改，请重新确认后继续。');
+      }
+      const answers = validateUserInputAnswers(choice.questions, source.answers);
+      if (!answers) throw new ApiError(400, '请回答每个问题，或输入你的选择。');
+      prompt = '我对刚才问题的选择：\n\n' + choice.questions.map(question =>
+        question.question + '\n' + answers[question.id].answers[0]).join('\n\n');
+    }
     if (followUp === 'interrupt' && body.expectedMessageId !== undefined && job?.message.id !== body.expectedMessageId) {
       throw new ApiError(409, '任务已变化，请刷新后再决定是否打断。');
     }

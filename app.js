@@ -110,7 +110,8 @@ const decorateTask = bindTaskSwipe({
   change: (item,patch) => change(item,patch).catch(report),
 });
 const details = createDetails({ $, el, icon, button, openSheet, markdown });
-const userInput = createUserInput({ api, onAnswered:id => { if (chat?.id === id) currentStream?.sync(); } });
+const userInput = createUserInput({ api, sendFollowUp:submitFollowUpChoice,
+  onAnswered:id => { if (chat?.id === id) currentStream?.sync(); } });
 const renderRunningTasks = createRunningTasks({
   root: $('#running-tasks'), el, icon,
   focusFallback: id => {
@@ -632,7 +633,7 @@ function watch(id) {
     } else {
       const answer = row.querySelector(':scope > .text');
       const question = row.querySelector(':scope > .user-input');
-      const updated = makeMessage(message, messages.length - 1, answer, question);
+      const updated = makeMessage(message, messages.length - 1, answer, question, !hasNext);
       for (const disclosure of row.querySelectorAll(':scope > .context-history[open]')) {
         const retained = [...updated.querySelectorAll(':scope > .context-history')]
           .find(item => item.dataset.history === disclosure.dataset.history);
@@ -1482,7 +1483,7 @@ function taskStatus(row, message) {
   row.append(status);
 }
 
-function makeMessage(m, index, existingAnswer, existingInput) {
+function makeMessage(m, index, existingAnswer, existingInput, allowFollowUp = index === messages.length - 1 && !chat?.running) {
   const row = el('section','message ' + m.role);
   if (m.role === 'user') {
     if (modes[m.mode]) {
@@ -1548,7 +1549,7 @@ function makeMessage(m, index, existingAnswer, existingInput) {
   if (m.details.canceledQueue) {
     row.append(el('p','policy-notice','已取消 '+m.details.canceledQueue+' 条排队消息，请重新发送。'));
   }
-  const question = userInput.render(chat?.id,m);
+  const question = userInput.render(chat?.id,m,allowFollowUp);
   if (question) {
     if (question === existingInput) {
       row.userInputAnchor = document.createComment('user-input');
@@ -1593,6 +1594,7 @@ function makeMessage(m, index, existingAnswer, existingInput) {
   time.title = finished.toLocaleString('zh-CN');
   controls.append(time);
   row.append(controls);
+  if (question) return row;
   if (m.mode === 'plan' && m.status === 'done' && index === messages.length-1) {
     const run = button('arrowRight','按方案执行',() => {
       tools.selectMode('goal',false);
@@ -1829,6 +1831,39 @@ function clearSubmitted(body, original) {
   tools.reset(draft);
   renderImages();
   resizeInput();
+}
+
+async function submitFollowUpChoice(chatId, answerFrom, requestId) {
+  const version = navVersion;
+  const previous = messages.at(-1);
+  const isCurrent = () => signedIn && navVersion === version && chat?.id === chatId && !chat.running &&
+    messages.at(-1)?.id === answerFrom.messageId && messages.at(-1)?.status !== 'running' &&
+    messages.at(-1)?.details?.followUpChoice?.requestId === answerFrom.requestId;
+  const stale = () => new Error('这组选项已不是当前问题，请查看最新消息。');
+  if (!isCurrent()) throw stale();
+  if (sending) throw new Error('另一条消息正在发送，请稍后重试。');
+  sending = true;
+  syncSend();
+  try {
+    if (prefs.saving) await prefs.saving;
+    if (!prefs.active) await prefs.load();
+    if (!isCurrent()) throw stale();
+    if (!prefs.active) throw new Error('请先在设置中配置模型后再发送。');
+    await api('send', {
+      requestId, chatId, answerFrom, mode:previous.mode || 'default',
+      providerId:prefs.active.id, model:prefs.active.model, baseUrl:prefs.active.baseUrl, protocol:prefs.active.protocol,
+      readOnly:prefs.readOnly, effort:prefs.effort, fastMode:prefs.fastMode,
+    });
+    // The form sends a separate reply. Leave the composer text, mode and files alone.
+    if (isCurrent()) void navigate().catch(report);
+    refresh().catch(report);
+  } catch (error) {
+    if (error.status === 409 || error.status === 403) prefs.sync().catch(report);
+    throw error;
+  } finally {
+    sending = false;
+    syncSend();
+  }
 }
 
 async function submit(text, images, clear = true, files = tools.files, mode = tools.mode,

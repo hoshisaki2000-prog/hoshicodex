@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
 import { build } from 'esbuild';
 
 const chromePath = [process.env.CHROME_BIN, '/opt/google/chrome/chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser']
@@ -9,6 +10,13 @@ const chromePath = [process.env.CHROME_BIN, '/opt/google/chrome/chrome', '/usr/b
 
 test('user questions wait for explicit complete answers and preserve input across live updates',
   { skip: !chromePath, timeout: 60_000 }, async t => {
+    const origin = createServer((request, response) => {
+      response.writeHead(200, { 'Content-Type': 'text/html' });
+      response.end('<!doctype html><meta charset="utf-8"><body></body>');
+    });
+    t.after(() => origin.closeAllConnections());
+    t.after(() => origin.close());
+    await new Promise((resolve, reject) => origin.once('error', reject).listen(0, '127.0.0.1', resolve));
     const bundle = await build({
       stdin: {
         contents: "import { createUserInput } from './user-input.js'; import { reconcileChildren } from './dom-reconcile.mjs'; Object.assign(globalThis, { createUserInput, reconcileChildren });",
@@ -23,6 +31,7 @@ test('user questions wait for explicit complete answers and preserve input acros
     let sequence = 0;
     let buffer = '';
     const pending = new Map();
+    const events = new Map();
     browser.stdio[4].on('data', chunk => {
       buffer += chunk;
       let end;
@@ -31,6 +40,8 @@ test('user questions wait for explicit complete answers and preserve input acros
         buffer = buffer.slice(end + 1);
         if (!packet) continue;
         const response = JSON.parse(packet);
+        const event = events.get(response.sessionId + '/' + response.method);
+        if (event) event(response.params);
         const request = pending.get(response.id);
         if (!request) continue;
         pending.delete(response.id);
@@ -49,6 +60,10 @@ test('user questions wait for explicit complete answers and preserve input acros
     const target = await call('Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await call('Target.attachToTarget', { targetId: target.targetId, flatten: true });
     await call('Target.activateTarget', { targetId: target.targetId });
+    await call('Page.enable', {}, sessionId);
+    const loaded = new Promise(resolve => events.set(sessionId + '/Page.loadEventFired', resolve));
+    await call('Page.navigate', { url: 'http://127.0.0.1:' + origin.address().port }, sessionId);
+    await loaded;
     const evaluate = async expression => {
       const response = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
       assert.equal(response.exceptionDetails, undefined, JSON.stringify(response.exceptionDetails));
@@ -149,6 +164,35 @@ test('user questions wait for explicit complete answers and preserve input acros
       assert.deepEqual(result, {type:'password',oldValue:'',newValue:'',calls:0,checked:0});
     });
 
+    await t.test('only completed latest non-secret choices can send a separate message without altering the composer', async () => {
+      await evaluate(`fixtureReset(); fixtureLatest=false;
+        const q=fixtureMessage.details.userInput;
+        fixtureMessage.details={followUpChoice:{requestId:'message-a',questions:q.questions}};
+        fixtureRender();
+        if (document.querySelector('.user-input')) throw new Error('choice appeared while running');
+        fixtureMessage.status='done'; fixtureRender();
+        if (document.querySelector('.user-input')) throw new Error('choice appeared on an older reply');
+        fixtureLatest=true; fixtureRender();
+        document.querySelector('#composer').value='先留着的草稿';
+        document.querySelector('input[type=radio]').click();
+        fixtureFill(1, '我的补充方向');`);
+      assert.equal((await state()).calls.length, 0);
+      assert.equal(await evaluate("document.querySelector('[type=submit]').textContent"), '发送答案');
+      await evaluate("document.querySelector('[type=submit]').click(); document.querySelector('.user-input').requestSubmit()");
+      const { calls:first, error } = await state();
+      assert.equal(first.length, 1, error);
+      assert.match(first[0].requestId, /^[\da-f-]{36}$/);
+      assert.deepEqual(first[0], { path:'send', chatId:'chat-a', requestId:first[0].requestId,
+        reply:{messageId:'message-a',requestId:'message-a',answers:{direction:{answers:['优化交互']},notes:{answers:['我的补充方向']}}} });
+      await evaluate("fixtureReject(new Error('请重试')); new Promise(resolve => setTimeout(resolve,0))");
+      await evaluate("document.querySelector('[type=submit]').click(); fixtureResolve({ok:true}); new Promise(resolve => setTimeout(resolve,0))");
+      assert.deepEqual((await state()).calls, [first[0], first[0]], 'network retries preserve the send request identity');
+      assert.equal(await evaluate("document.querySelector('#composer').value"), '先留着的草稿');
+      assert.equal((await state()).status, '已作为新消息发送');
+      await evaluate(`fixtureMessage.details.followUpChoice.questions[0].isSecret=true; fixtureRender()`);
+      assert.equal(await evaluate("!!document.querySelector('.user-input')"), false);
+    });
+
     await t.test('320px and desktop layouts keep long options and descriptions within the page', async () => {
       const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8') + '\n' +
         readFileSync(new URL('../conversation.css', import.meta.url), 'utf8');
@@ -173,9 +217,13 @@ function mount() {
   globalThis.fixtureController = createUserInput({ api(path, body) {
     fixtureCalls.push({path,body});
     return new Promise((resolve,reject) => {globalThis.fixtureResolve=resolve;globalThis.fixtureReject=reject;});
+  }, sendFollowUp(chatId, reply, requestId) {
+    fixtureCalls.push({path:'send',chatId,reply,requestId});
+    return new Promise((resolve,reject) => {globalThis.fixtureResolve=resolve;globalThis.fixtureReject=reject;});
   } });
   globalThis.fixtureReset = (secret=false) => {
     fixtureController.reset(); fixtureCalls.length=0;
+    globalThis.fixtureLatest = true;
     globalThis.fixtureMessage={id:'message-a',status:'running',details:{userInput:{requestId:'request-a',questions:secret ?
       [{id:'secret',header:'凭据',question:'输入临时凭据',isSecret:true,options:[]}] :
       [{id:'direction',header:'实施方向',question:'接下来优先优化哪一部分？',options:[
@@ -185,7 +233,7 @@ function mount() {
   };
   globalThis.fixtureRender = (withDetails=false) => {
     const row=document.querySelector('#row');
-    const form=fixtureController.render('chat-a',fixtureMessage);
+    const form=fixtureController.render('chat-a',fixtureMessage,fixtureLatest);
     const nodes=[];
     if(withDetails) nodes.push(Object.assign(document.createElement('p'),{textContent:'新进展'}));
     if(form) nodes.push(form);

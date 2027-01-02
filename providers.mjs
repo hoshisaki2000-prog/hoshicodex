@@ -746,6 +746,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
           const upstream = await post('/chat/completions', payload);
           const text = Readable.from(redact(upstream, secret), { objectMode: false });
           text.statusCode = upstream.statusCode;
+          text.cancelChoice = error => upstream.destroy(error);
           return text;
         }
         // The compact endpoint does not accept a service tier.
@@ -766,7 +767,9 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
         destination.writeHead(upstream.statusCode, resultHeaders);
         const source = !compact && isEventStream(resultHeaders['content-type'])
           ? Readable.from(!probe && !nativeSummary
-            ? guardClarificationStream(responseStream(upstream, streamOptions), body)
+            ? guardClarificationStream(responseStream(upstream, streamOptions), body, {
+              cancel: error => upstream.destroy(error), onRecovered: onCompleted,
+            })
             : responseStream(upstream, streamOptions), { objectMode: false }) : upstream;
         const text = Readable.from(redact(source, secret), { objectMode: false });
         text.on('error', error => {

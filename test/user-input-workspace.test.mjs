@@ -48,7 +48,7 @@ function fixture(t) {
   const base = mkdtempSync(join(tmpdir(), 'hoshicodex-user-input-'));
   const active = new Set();
   const provider = { id: 'managed-provider', name: 'Managed provider', model: 'managed-model', isCurrent: () => true };
-  function open(name, { inputQuestions = questions } = {}) {
+  function open(name, { inputQuestions = questions, runText } = {}) {
     const home = join(base, name);
     const calls = [];
     let progressCalls = 0;
@@ -57,6 +57,10 @@ function fixture(t) {
       ApiError, authenticated: () => true, updates: { locked: () => false },
       origin: 'https://panel.example', runtime: () => ({ available: true, mode: 'standard' }),
       async runTask(turn) {
+        if (runText) {
+          calls.push({ turn });
+          return runText(turn, calls.length);
+        }
         const pending = Promise.withResolvers();
         const request = { requestId: randomUUID(), questions: inputQuestions, respond(answers) {
           if (call.answered || turn.signal.aborted) return false;
@@ -123,6 +127,46 @@ function fixture(t) {
 const answerBody = (task, answers = validAnswers()) => ({ messageId: task.messageId, requestId: task.requestId, answers });
 const answerPath = task => 'chats/' + task.chatId + '/answer';
 const fails = (promise, status) => assert.rejects(promise, error => error instanceof ApiError && error.status === status);
+
+test('a finished plain-text question persists a scoped card and sends one explicit follow-up', async t => {
+  const first = Promise.withResolvers();
+  const account = fixture(t).open('alice', { async runText(turn, round) {
+    if (round === 1) {
+      turn.onEvent({ type: 'delta', text: '本轮按哪个范围继续安卓重写？\n\n- 接入 CMake 主构建\n- 同时验证任务协议\n- 优先补齐数据层' });
+      await first.promise;
+    } else turn.onEvent({ type: 'delta', text: '收到选择。' });
+  } });
+  const { id } = await account.request('send', { requestId: randomUUID(), prompt: '先让我选择范围。' });
+  const path = 'chats/' + id;
+  assert.equal((await account.request(path)).messages.at(-1).details.followUpChoice, undefined);
+  assert.equal((await account.request('send', { chatId:id, requestId:randomUUID(),
+    prompt:'先排队的消息', followUp:'queue' })).queued, true);
+  first.resolve();
+  await eventually(async () => !(await account.request(path)).chat.running);
+  const preview = (await account.request(path)).messages.at(-1);
+  assert.equal(preview.status, 'done');
+  assert.equal(preview.details.canceledQueue, 1);
+  assert.equal(account.calls.length, 1, 'a queued message is not an explicit answer');
+  await account.restart();
+  const old = (await account.request(path)).messages.at(-1);
+  const choice = old.details.followUpChoice;
+  assert.equal(choice.requestId, old.id);
+  const question = choice.questions[0];
+  assert.equal(question.options.length, 3);
+  assert.equal(question.isSecret, false);
+  const body = { chatId: id, requestId: randomUUID(), answerFrom: {
+    messageId: old.id, requestId: choice.requestId, answers: { [question.id]: { answers: ['同时验证任务协议'] } },
+  } };
+  await fails(account.request(path + '/answer', body.answerFrom), 409);
+  await fails(account.request('send', { ...body, answerFrom: { ...body.answerFrom, answers: {} } }), 400);
+  assert.equal((await account.request('send', body)).id, id);
+  assert.equal((await account.request('send', body)).id, id, 'retrying after a network loss is idempotent');
+  await fails(account.request('send', { ...body, requestId: randomUUID() }), 409);
+  const result = await account.request(path);
+  assert.equal(account.calls.length, 2);
+  assert.match(account.calls[1].turn.prompt, /本轮按哪个范围继续安卓重写？\n同时验证任务协议/);
+  assert.equal(result.messages.length, 4);
+});
 
 test('an input request survives history, progress and SSE reloads until a single answer continues the same task',
   { timeout: 5000 }, async t => {

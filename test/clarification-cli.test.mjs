@@ -3,12 +3,13 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { runTurn } from '../codex-bridge.mjs';
 import { handleChat } from '../chat-adapter.mjs';
 import { guardClarificationStream } from '../clarification-stream.mjs';
+import { responseStream } from '../model-stream.mjs';
 import { runPersistent } from '../persistent.mjs';
 
 const question = '这轮想优先推进哪个方向？\n\n' +
@@ -39,7 +40,7 @@ function frames(output, id) {
   return events.map(event => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n');
 }
 
-async function fixture(t, protocol, persistent = false) {
+async function fixture(t, protocol, persistent = false, unusualTerminal) {
   const home = mkdtempSync(join(tmpdir(), 'hoshi-clarification-cli-'));
   mkdirSync(join(home, '.codex'));
   // These protocol tests need only built-in tools. Avoid a network-backed
@@ -81,7 +82,9 @@ async function fixture(t, protocol, persistent = false) {
               : { content: completion() };
           const chunks = [JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }] }),
             JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: round < 3 ? 'tool_calls' : 'stop' }] })];
-          const upstream = Readable.from(chunks.map(value => 'data: ' + value + '\n\n'), { objectMode: false });
+          const output = (round === 1 && unusualTerminal === 'done' ? [chunks[0], '[DONE]'] : chunks)
+            .map(value => 'data: ' + value + '\n\n');
+          const upstream = Readable.from(output, { objectMode: false });
           upstream.statusCode = 200;
           return upstream;
         } });
@@ -99,7 +102,13 @@ async function fixture(t, protocol, persistent = false) {
         // It must remain buffered until the guard sees the whole response.
         const output = round === 1 ? [command, message] : round === 2 ? [command] : [message];
         res.writeHead(200, { 'content-type': 'text/event-stream' });
-        for await (const chunk of guardClarificationStream(Readable.from(frames(output, 'resp_' + round)), body)) res.write(chunk);
+        const upstream = new PassThrough();
+        const data = frames(output, 'resp_' + round);
+        const recover = round === 1 && unusualTerminal === 'idle';
+        if (recover) upstream.write(data.slice(0, -1).join('') + ': ping\n\n');
+        else upstream.end(data.join(''));
+        for await (const chunk of guardClarificationStream(responseStream(upstream), body,
+          { cancel: error => upstream.destroy(error), idleMs: 30 })) res.write(chunk);
         res.end();
       }
     })().catch(error => {
@@ -136,6 +145,23 @@ async function fixture(t, protocol, persistent = false) {
   });
   const request = await Promise.race([waiting.promise, done.then(() => { throw new Error('CLI completed without waiting for a choice'); })]);
   return { requests, events, request, done, controller, before, after, serverErrors, get current() { return current; } };
+}
+
+for (const [protocol, terminal] of [['responses', 'idle'], ['chat', 'done']]) {
+  test('installed CLI waits for a recovered choice in ' + protocol + ' mode without a normal terminal event',
+    { timeout: 10000 }, async t => {
+      const f = await fixture(t, protocol, false, terminal);
+      assert.equal(f.requests.length, 1);
+      assert.equal(existsSync(f.before), false);
+      const prompt = f.request.questions[0];
+      assert.equal(prompt.options.length, 4);
+      assert.equal(f.request.respond({ [prompt.id]: { answers: [prompt.options[0].label] } }), true);
+      await f.done;
+      assert.deepEqual(f.serverErrors, []);
+      assert.equal(f.requests.length, 3);
+      assert.equal(existsSync(f.before), false);
+      assert.equal(existsSync(f.after), true);
+    });
 }
 
 for (const protocol of ['responses', 'chat']) {

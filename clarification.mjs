@@ -4,7 +4,7 @@ import { normalizeUserInputQuestions } from './user-input.mjs';
 // A compatibility fallback for models that ask for a direction in prose even
 // though the native blocking tool is available. Only inspect public assistant
 // text, never reasoning, tool output or quoted examples.
-const listItem = /^\s{0,3}(?:[-*+•]\s+|(?:\d{1,2}|[A-Ha-h])(?:[.)]\s+|、\s*))(\S.*)$/u;
+const listItem = /^ {0,3}(?:[-*+•]\s+|(?:[0-9０-９]{1,2}|[A-Ha-h])(?:[.)]\s+|[、．）]\s*))(\S.*)$/u;
 const clean = text => text.trim().replace(/^#{1,6}\s+/, '').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
 
 function asksForChoice(text) {
@@ -18,14 +18,25 @@ function asksForChoice(text) {
   return chinese || english;
 }
 
-export function parseClarificationQuestions(text) {
+function canPauseEarly(question, options) {
+  if (!/[？?]$|(?:请选择|请选一|\bplease (?:choose|select|pick)\b)/iu.test(question)) return false;
+  return options.every(({ label }) => {
+    // A streaming prefix can end in an untouched list marker or mid-phrase.
+    // Require at least a word and no obvious dangling separator for a pause.
+    const characters = label.match(/[\p{L}\p{N}]/gu);
+    return characters?.length >= 2 && !/[,，、；：:…—-]$|\.{2,}$|(?:以及|并且)$|\b(?:and|or|with)\s*$/iu.test(label);
+  });
+}
+
+export function parseClarificationQuestions(text, { trailing = false } = {}) {
   if (typeof text !== 'string' || text.length > 128_000) return null;
   let fence;
-  const lines = text.replace(/\r\n?/g, '\n').split('\n').map(line => {
-    const delimiter = line.match(/^\s*(`{3,}|~{3,})/);
+  const raw = text.replace(/\r\n?/g, '\n').split('\n');
+  const lines = raw.map(line => {
+    const delimiter = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
     if (delimiter) {
-      if (!fence) fence = delimiter[1][0];
-      else if (fence === delimiter[1][0]) fence = undefined;
+      if (!fence) fence = delimiter[1];
+      else if (fence[0] === delimiter[1][0] && delimiter[1].length >= fence.length && !delimiter[2].trim()) fence = undefined;
       return null;
     }
     return fence || /^\s*>|^ {4}\S/.test(line) ? null : line;
@@ -41,8 +52,6 @@ export function parseClarificationQuestions(text) {
       while (before >= 0 && lines[before]?.trim() === '') before--;
       question = clean(lines[before] || '');
     }
-    const context = lines.slice(Math.max(0, before - 2), before + 1).join('\n');
-    const quoted = /(?:示例|举例|例如|常见问答|引用|原文|(?:此前|之前|刚才|曾经).*(?:问|选)|你已(?:经)?选择|用户(?:曾|之前)?问|example|quoted|you (?:already )?(?:chose|selected))/iu.test(context);
     const options = [];
     let current;
     let end = index;
@@ -59,7 +68,14 @@ export function parseClarificationQuestions(text) {
       } else break;
     }
     index = Math.max(index, end - 1);
-    if (quoted || !asksForChoice(question) || options.length < 2 || options.length > 8) continue;
+    if (!asksForChoice(question) || options.length < 2 || options.length > 8) continue;
+    const context = lines.slice(trailing ? 0 : Math.max(0, before - 2), before + 1).join('\n');
+    const quoted = /(?:示例|举例|例如|常见问答|引用|原文|(?:此前|之前|刚才|曾经).*(?:问|选)|你已(?:经)?选择|用户(?:曾|之前)?问|example|quoted|you (?:already )?(?:chose|selected))/iu.test(context);
+    if (quoted) {
+      if (trailing) return null;
+      continue;
+    }
+    if (trailing && (!canPauseEarly(question, options) || raw.slice(end).some(line => line.trim()))) return null;
     questions.push({ id: 'direction_' + (questions.length + 1), header: '选择方向',
       question, isOther: true, isSecret: false, options });
     if (questions.length > 3) return null;
@@ -88,10 +104,10 @@ export function findUserInputTool(body) {
 
 export const isUserInputCall = item => item?.type === 'function_call' && item.name === 'request_user_input';
 
-export function createClarificationCall(body, text) {
+export function createClarificationCall(body, text, options) {
   const tool = findUserInputTool(body);
   if (!tool) return null;
-  const questions = parseClarificationQuestions(text);
+  const questions = parseClarificationQuestions(text, options);
   if (!questions) return null;
   return { id: 'fc_' + randomUUID(), type: 'function_call', call_id: 'call_' + randomUUID(),
     ...tool, arguments: JSON.stringify({ questions }), status: 'completed' };

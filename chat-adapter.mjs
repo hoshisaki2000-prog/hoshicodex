@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { modelLines, parseModelEvent, failedModelEvent, ModelStreamError } from './model-stream.mjs';
+import { modelLines, parseModelEvent, failedModelEvent, isModelProgress, choiceIdleMs, ModelStreamError } from './model-stream.mjs';
 import { isUpstreamFailure, ProviderError } from './upstream-errors.mjs';
-import { createClarificationCall, isUserInputCall } from './clarification.mjs';
+import { createClarificationCall, findUserInputTool, isUserInputCall } from './clarification.mjs';
 
 const invalid = () => new Error('模型服务返回了无法识别的对话内容。');
 const outputPart = text => ({ type: 'output_text', annotations: [], text });
@@ -121,6 +121,9 @@ export function toChat(body, tools = decodeTools(body)) {
   return payload;
 }
 
+const doneMarker = Symbol('Chat DONE');
+const interrupted = () => Object.assign(new ModelStreamError('模型连接中断，请稍后重试。'), { streamInterrupted: true });
+
 async function* chunks(upstream, options) {
   // Some compatible gateways return a single JSON completion despite stream=true.
   let raw = '';
@@ -137,7 +140,7 @@ async function* chunks(upstream, options) {
     }
     if (line) continue;
     if (data.length && data.join('\n').trim()) {
-      if (data.join('\n') === '[DONE]') throw invalid();
+      if (data.join('\n') === '[DONE]') { yield doneMarker; return; }
       const chunk = decode();
       yield chunk;
       if (chunk?.choices?.[0]?.finish_reason || isUpstreamFailure(chunk)) return;
@@ -145,13 +148,14 @@ async function* chunks(upstream, options) {
     data = [];
     name = undefined;
   }
-  if (data.length && data.join('\n') !== '[DONE]') {
+  if (data.join('\n') === '[DONE]') { yield doneMarker; return; }
+  if (data.length) {
     const chunk = decode();
     yield chunk;
     if (chunk?.choices?.[0]?.finish_reason || isUpstreamFailure(chunk)) return;
   }
   // Do not execute a partially received tool call after an unexpected disconnect.
-  if (streaming) throw Object.assign(new ModelStreamError('模型连接中断，请稍后重试。'), { streamInterrupted: true });
+  if (streaming) throw interrupted();
   if (!streaming && raw) yield JSON.parse(raw);
 }
 
@@ -208,36 +212,62 @@ async function relay(upstream, res, model, tools, probe, options) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
   emit('response.created', { response });
   const calls = new Map();
+  const choiceBody = { tools: [...tools.values()], tool_choice: options.toolChoice };
+  const canAsk = !probe && findUserInputTool(choiceBody);
   let text = '';
   let finish;
   let tokens;
-  for await (const chunk of chunks(upstream, options)) {
-    if (isUpstreamFailure(chunk)) {
-      const error = options.onFailure?.(chunk);
-      if (!error) throw invalid();
-      const failed = failedModelEvent(error, response);
-      emit(failed.type, { response: failed.response });
-      return;
-    }
-    if (chunk.usage) tokens = chunk.usage;
-    const choice = chunk.choices?.[0];
-    if (!choice) continue;
-    const delta = choice.delta || choice.message;
-    if (choice.finish_reason) finish = choice.finish_reason;
-    if (!delta) continue;
-    const fragment = delta.content || delta.refusal;
-    if (typeof fragment === 'string' && fragment) {
-      if (!text) {
-        emit('response.output_item.added', { item: msg, output_index: 0 });
-        emit('response.content_part.added', { ...textInfo, part: outputPart('') });
+  let choiceTimer, recoveredChoice;
+  const choiceTimeout = new Error('Pending explicit clarification');
+  const strictChoice = () => canAsk && createClarificationCall(choiceBody, text, { trailing: true });
+  try {
+    for await (const chunk of chunks(upstream, options)) {
+      if (chunk === doneMarker) {
+        recoveredChoice = strictChoice();
+        if (!recoveredChoice) throw interrupted();
+        break;
       }
-      text += fragment;
-      emit('response.output_text.delta', { ...textInfo, delta: fragment });
+      if (isUpstreamFailure(chunk)) {
+        const error = options.onFailure?.(chunk);
+        if (!error) throw invalid();
+        const failed = failedModelEvent(error, response);
+        emit(failed.type, { response: failed.response });
+        return;
+      }
+      if (chunk.usage) tokens = chunk.usage;
+      const choice = chunk.choices?.[0];
+      if (!choice) continue;
+      const delta = choice.delta || choice.message;
+      if (choice.finish_reason) finish = choice.finish_reason;
+      if (!delta) continue;
+      const fragment = delta.content || delta.refusal;
+      if (typeof fragment === 'string' && fragment) {
+        if (!text) {
+          emit('response.output_item.added', { item: msg, output_index: 0 });
+          emit('response.content_part.added', { ...textInfo, part: outputPart('') });
+        }
+        text += fragment;
+        emit('response.output_text.delta', { ...textInfo, delta: fragment });
+      }
+      if (!tools.size && delta.tool_calls?.length) {
+        throw new ModelStreamError(probe ? '测试请求只接受文本回复。' : '当前请求只接受文本回复，模型返回了工具调用。');
+      }
+      collectCalls(calls, delta.tool_calls || []);
+      if (canAsk && isModelProgress(chunk)) {
+        clearTimeout(choiceTimer);
+        if (!finish && text) {
+          choiceTimer = setTimeout(() => {
+            recoveredChoice = strictChoice();
+            if (recoveredChoice) (upstream.cancelChoice || (error => upstream.destroy(error)))(choiceTimeout);
+          }, options.choiceIdleMs ?? choiceIdleMs);
+          choiceTimer.unref?.();
+        }
+      }
     }
-    if (!tools.size && delta.tool_calls?.length) {
-      throw new ModelStreamError(probe ? '测试请求只接受文本回复。' : '当前请求只接受文本回复，模型返回了工具调用。');
-    }
-    collectCalls(calls, delta.tool_calls || []);
+  } catch (error) {
+    if (!recoveredChoice || (error !== choiceTimeout && error.cause !== choiceTimeout)) throw error;
+  } finally {
+    clearTimeout(choiceTimer);
   }
   if (!text && !calls.size) throw invalid();
   if (text) {
@@ -257,10 +287,10 @@ async function relay(upstream, res, model, tools, probe, options) {
   }
   // Some gateways return an unfinished JSON message despite stream=true.
   // A parseable message alone does not confirm that its calls can run.
-  if (calls.size && !['tool_calls', 'stop', 'function_call'].includes(finish)) throw invalid();
-  let items = Array.from(calls.values(), call => toolOutput(call, tools));
+  if (!recoveredChoice && calls.size && !['tool_calls', 'stop', 'function_call'].includes(finish)) throw invalid();
+  let items = recoveredChoice ? [recoveredChoice] : Array.from(calls.values(), call => toolOutput(call, tools));
   const questions = items.filter(isUserInputCall);
-  const fallback = !probe && !questions.length && createClarificationCall({ tools: [...tools.values()], tool_choice: options.toolChoice }, text);
+  const fallback = canAsk && !questions.length && createClarificationCall(choiceBody, text);
   // Clarification owns this response: commands and child agents generated in
   // the same batch must wait for a subsequent model response after the answer.
   if (questions.length) items = questions;
@@ -278,7 +308,7 @@ async function relay(upstream, res, model, tools, probe, options) {
   emit('response.completed', { response });
 }
 
-export async function handleChat({ body, res, request, probe = false, onProgress, onFailure, onCompleted, idleMs }) {
+export async function handleChat({ body, res, request, probe = false, onProgress, onFailure, onCompleted, idleMs, choiceIdleMs }) {
   const tools = probe || body.tool_choice === 'none' ? new Map() : decodeTools(body);
   const upstream = await request(toChat(body, tools));
   const cancel = () => upstream.destroy();
@@ -291,7 +321,7 @@ export async function handleChat({ body, res, request, probe = false, onProgress
       res.end(JSON.stringify({ error: { message: '模型服务拒绝请求。', type: 'api_error' } }));
       return;
     }
-    await relay(upstream, res, body.model, tools, probe, { onProgress, onFailure, onCompleted, idleMs, toolChoice: body.tool_choice });
+    await relay(upstream, res, body.model, tools, probe, { onProgress, onFailure, onCompleted, idleMs, choiceIdleMs, toolChoice: body.tool_choice });
     res.end();
   } catch (error) {
     // Let the owning relay preserve phase deadlines and interrupted-stream

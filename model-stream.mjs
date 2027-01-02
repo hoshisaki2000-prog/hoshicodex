@@ -4,6 +4,7 @@ import { isUpstreamFailure, upstreamDiagnostics } from './upstream-errors.mjs';
 // timeouts alone cannot detect that case. This limit applies to one model HTTP
 // request, never to a tool or a whole workspace task.
 export class ModelStreamError extends Error {}
+export const choiceIdleMs = 12_000;
 
 export function isModelProgress(event) {
   if (typeof event?.type === 'string' && event.type.endsWith('.delta') && !event.delta) return false;
@@ -26,6 +27,13 @@ export function parseModelEvent(payload, name) {
   if (failureEvents.has(name) && !isUpstreamFailure(event)) {
     return typeof event === 'string' ? { type: name, message: event } : { ...event, type: name };
   }
+  if (event && typeof event === 'object' && !Array.isArray(event) && event.type == null &&
+      /^response\.(?:created|in_progress|completed|output_(?:item|text)\.(?:added|delta|done)|content_part\.(?:added|done))$/.test(name)) {
+    // Some compatible gateways put the event type only in the SSE field.
+    if (/^response\.(?:created|in_progress|completed)$/.test(name) && !event.response &&
+        typeof event.id === 'string' && Array.isArray(event.output)) return { type: name, response: event };
+    return { ...event, type: name };
+  }
   return event;
 }
 
@@ -41,7 +49,7 @@ export function failedModelEvent(error, response = {}) {
 export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 1024 * 1024, onProgress } = {}) {
   let timer;
   let size = 0;
-  let pending = '';
+  let pending = '', name;
   let data = [];
   function progress() {
     clearTimeout(timer);
@@ -52,12 +60,13 @@ export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 10
     // Transport keepalives are not evidence of model progress. Reasoning events
     // count as progress here, but their content is never published by this code.
     if (value.startsWith('data:')) data.push(value.slice(5).replace(/^ /, ''));
-    if (value || !data.length) return value;
+    if (value.startsWith('event:')) name = value.slice(6).trim();
+    if (value) return value;
     const payload = data.join('\n');
     data = [];
     if (payload && payload !== '[DONE]') {
       try {
-        const event = JSON.parse(payload);
+        const event = parseModelEvent(payload, name);
         // Report only a content-free signal. Hidden reasoning is meaningful
         // progress even when the CLI has no public notification to forward.
         if (isModelProgress(event)) {
@@ -66,6 +75,7 @@ export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 10
         }
       } catch { /* The protocol reader reports invalid payloads. */ }
     }
+    name = undefined;
     return value;
   }
   stream.setEncoding('utf8');

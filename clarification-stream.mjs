@@ -1,5 +1,5 @@
 import { createClarificationCall, findUserInputTool, isUserInputCall } from './clarification.mjs';
-import { ModelStreamError } from './model-stream.mjs';
+import { choiceIdleMs, isModelProgress, ModelStreamError, parseModelEvent } from './model-stream.mjs';
 import { isUpstreamFailure } from './upstream-errors.mjs';
 
 const publicItem = item => ['message', 'reasoning'].includes(item?.type);
@@ -10,10 +10,11 @@ const outputText = item => item?.type === 'message' && item.role === 'assistant'
 // A plain-text choice can precede executable calls in the same model response.
 // Keep text streaming, but do not expose any executable item until the complete
 // response has established whether the user needs to choose first.
-export async function* guardClarificationStream(source, body) {
+export async function* guardClarificationStream(source, body, { cancel, onRecovered, idleMs = choiceIdleMs } = {}) {
   if (!findUserInputTool(body)) { yield* source; return; }
   const items = new Map();
   const finished = new Set();
+  const publicFinished = new Set();
   const itemKeys = new Map();
   const indexes = new Map();
   const buffered = [];
@@ -25,6 +26,10 @@ export async function* guardClarificationStream(source, body) {
   let sequence = 0;
   let pending = '';
   let ended = false;
+  let responseInfo;
+  let idleTimer;
+  let idleChoice;
+  const idleError = new Error('Clarification stream stopped without a terminal event');
 
   function keyOf(event) {
     const id = event.item?.id || event.item_id;
@@ -37,7 +42,10 @@ export async function* guardClarificationStream(source, body) {
     if (publicItem(item)) {
       items.set(key, item);
       const complete = outputText(item);
-      if (terminal && complete?.trim()) text.set(key, complete);
+      if (terminal) {
+        publicFinished.add(key);
+        if (complete?.trim()) text.set(key, complete);
+      }
       return;
     }
     const previous = items.get(key);
@@ -124,16 +132,52 @@ export async function* guardClarificationStream(source, body) {
     }
     return [...items.entries()];
   }
-  function questionText() {
-    return [...new Set([...items.keys(), ...fragments.keys(), ...text.keys()])].map(key => text.has(key) ? text.get(key) :
-      [...(fragments.get(key) || new Map()).entries()].sort((a, b) => a[0] - b[0]).map(([, value]) => value).join('\n')).filter(Boolean).join('\n\n');
+  function assistantText() {
+    return [...new Set([...items.keys(), ...fragments.keys(), ...text.keys()])].flatMap(key => {
+      const item = items.get(key);
+      if (item && !(item.type === 'message' && item.role === 'assistant')) return [];
+      const value = text.get(key) ?? [...(fragments.get(key) || new Map()).entries()]
+        .sort((a, b) => a[0] - b[0]).map(([, part]) => part).join('\n');
+      return value.trim() ? [value] : [];
+    });
   }
-  function* complete(event) {
+  function trailingChoice() {
+    return createClarificationCall(body, assistantText().join('\n\n'), { trailing: true });
+  }
+  function restartIdleTimer() {
+    clearTimeout(idleTimer);
+    if (!cancel || (!fragments.size && !text.size)) return;
+    idleTimer = setTimeout(() => {
+      if (ended) return;
+      idleChoice = trailingChoice();
+      if (idleChoice) cancel(idleError);
+    }, idleMs);
+    idleTimer.unref?.();
+  }
+  function* recover(synthetic, reason) {
+    // A nonstandard terminal marker never confirms executable calls. Only
+    // dispatch the locally generated choice, keeping already streamed text.
+    for (const [key, item] of items) {
+      if (item?.type !== 'message' || item.role !== 'assistant' || publicFinished.has(key)) continue;
+      const parts = fragments.get(key);
+      if (!parts?.size) continue;
+      const completed = { ...item, status: 'completed', content: [...parts.entries()]
+        .sort(([a], [b]) => a - b).map(([, value]) => ({ type: 'output_text', text: value, annotations: [] })) };
+      recordItem(key, completed, true);
+      yield emit({ type: 'response.output_item.done', output_index: 0, item: completed }, key);
+    }
+    const response = { ...responseInfo, id: responseInfo?.id || synthetic.id.replace(/^fc_/, 'resp_'),
+      status: 'completed', output: [] };
+    onRecovered?.({ reason });
+    yield* complete({ type: 'response.completed', response }, synthetic);
+  }
+  function* complete(event, recoveredChoice) {
     const entries = finalItems(event);
-    const native = entries.filter(([, item]) => isUserInputCall(item));
-    const synthetic = native.length ? null : createClarificationCall(body, questionText());
+    const native = recoveredChoice ? [] : entries.filter(([, item]) => isUserInputCall(item));
+    const synthetic = recoveredChoice || (native.length ? null : createClarificationCall(body, assistantText().join('\n\n')));
     const asking = native.length > 0 || synthetic;
-    const allowed = new Set(entries.filter(([, item]) => !asking || publicItem(item) || isUserInputCall(item)).map(([key]) => key));
+    const allowed = new Set(entries.filter(([, item]) => !asking || publicItem(item) ||
+      (!recoveredChoice && isUserInputCall(item))).map(([key]) => key));
     // Validate the entire batch before releasing even the first command.
     for (const [key, item] of entries) {
       if (allowed.has(key) && ['function_call', 'custom_tool_call'].includes(item.type) &&
@@ -191,23 +235,38 @@ export async function* guardClarificationStream(source, body) {
     const lines = raw.split('\n').map(line => line.replace(/\r$/, ''));
     const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).replace(/^ /, '')).join('\n');
     if (!data) { yield raw + '\n\n'; return; }
-    if (data === '[DONE]') { ended = true; yield 'data: [DONE]\n\n'; return; }
-    let event;
-    try { event = JSON.parse(data); }
-    catch { throw new ModelStreamError('模型服务返回了无效的流式数据，请检查接口协议。'); }
-    const key = remember(event);
-    if (event.type === 'response.completed' && !isUpstreamFailure(event) &&
-        (event.response?.status == null || event.response.status === 'completed')) {
-      yield* complete(event);
+    if (data === '[DONE]') {
       ended = true;
+      clearTimeout(idleTimer);
+      const synthetic = trailingChoice();
+      if (synthetic) yield* recover(synthetic, 'done');
+      else yield 'data: [DONE]\n\n';
       return;
     }
+    let event;
+    try { event = parseModelEvent(data, lines.find(line => line.startsWith('event:'))?.slice(6).trim()); }
+    catch { throw new ModelStreamError('模型服务返回了无效的流式数据，请检查接口协议。'); }
+    const key = remember(event);
+    if (event.response?.id) {
+      const { id, model, created_at, object, usage } = event.response;
+      responseInfo = { ...responseInfo, id, ...(model ? { model } : {}), ...(created_at ? { created_at } : {}),
+        ...(object ? { object } : {}), ...(usage ? { usage } : {}) };
+    }
+    if (event.type === 'response.completed' && !isUpstreamFailure(event) &&
+        (event.response?.status == null || event.response.status === 'completed')) {
+      ended = true;
+      clearTimeout(idleTimer);
+      yield* complete(event);
+      return;
+    }
+    if (isModelProgress(event)) restartIdleTimer();
     if (['response.failed', 'response.incomplete', 'error'].includes(event.type) || isUpstreamFailure(event)) {
       if (Array.isArray(event.response?.output)) event = { ...event, response: {
         ...event.response, output: event.response.output.filter(publicItem),
       } };
-      yield emit(event);
       ended = true;
+      clearTimeout(idleTimer);
+      yield emit(event);
       return;
     }
     if (executable(event, key)) { buffered.push({ key, event }); return; }
@@ -219,17 +278,28 @@ export async function* guardClarificationStream(source, body) {
     yield emit(event, key);
   }
 
-  for await (const chunk of source) {
-    pending += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
-    let end;
-    while ((end = pending.search(/\r?\n\r?\n/)) >= 0) {
-      const match = pending.slice(end).match(/^\r?\n\r?\n/)[0];
-      const raw = pending.slice(0, end);
-      pending = pending.slice(end + match.length);
-      yield* frame(raw);
-      if (ended) return;
+  try {
+    for await (const chunk of source) {
+      pending += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
+      let end;
+      while ((end = pending.search(/\r?\n\r?\n/)) >= 0) {
+        const match = pending.slice(end).match(/^\r?\n\r?\n/)[0];
+        const raw = pending.slice(0, end);
+        pending = pending.slice(end + match.length);
+        yield* frame(raw);
+        if (ended) return;
+      }
     }
+    pending += decoder.decode();
+    if (pending.trim()) yield* frame(pending);
+  } catch (error) {
+    if (idleChoice && !ended && (error === idleError || error?.cause === idleError)) {
+      ended = true;
+      yield* recover(idleChoice, 'idle');
+      return;
+    }
+    throw error;
+  } finally {
+    clearTimeout(idleTimer);
   }
-  pending += decoder.decode();
-  if (pending.trim()) yield* frame(pending);
 }
