@@ -107,15 +107,17 @@ test('a mixed-case SSE media type still gates commands behind a user choice', as
   assert.doesNotMatch(result.text, /call_command/);
 });
 
-for (const compacting of [false, true]) {
-  test('Responses blocks unsolicited calls during ' + (compacting ? 'a native summary' : 'tool_choice none'), async t => {
-    const f = await fixture(t, 'responses', 'native');
-    f.relay.setContextState({ threadId: 'main', compacting, mode: 'standard' });
-    await assert.rejects(f.send(input({ none: !compacting })));
-    assert.match(f.relay.error.message, /只接受文本/);
-    assert.equal(f.relay.failureSignal.aborted, true);
-    assert.equal(f.requests.length, 1);
-  });
+for (const protocol of ['responses', 'chat']) {
+  for (const compacting of [false, true]) {
+    test(protocol + ' blocks unsolicited calls during ' + (compacting ? 'a native summary' : 'tool_choice none'), async t => {
+      const f = await fixture(t, protocol, 'native');
+      f.relay.setContextState({ threadId: 'main', compacting, mode: 'standard' });
+      await assert.rejects(f.send(input({ none: !compacting })));
+      assert.match(f.relay.error.message, /只接受文本/);
+      assert.equal(f.relay.failureSignal.aborted, true);
+      assert.equal(f.requests.length, 1);
+    });
+  }
 }
 
 for (const protocol of ['responses', 'chat']) {

@@ -60,6 +60,7 @@
       <nav>
         <button data-action="new"><i data-i="write"></i>新任务<kbd>⌘ ⇧ O</kbd></button>
         <button data-action="search"><i data-i="search"></i>搜索任务<kbd>⌘ K</kbd></button>
+        <button id="needs-input" data-action="needsInput" hidden><i data-i="message"></i>待回答<span id="pending-count" class="pending-count"></span></button>
         <button data-action="dot"><i class="orb" aria-hidden="true"></i>Dot<span class="dot-count" hidden></span></button>
         <button data-action="files"><i data-i="folder"></i>工作区文件</button>
         <button data-action="providers"><i data-i="cable"></i>API 提供商</button>
@@ -140,6 +141,7 @@
           <div class="filters" role="group" aria-label="筛选任务">
             <button data-filter="all" class="selected">全部任务</button>
             <button data-filter="running">进行中</button>
+            <button data-filter="needsInput">待回答</button>
             <button data-filter="pinned">已置顶</button>
             <button data-filter="archived">已归档</button>
           </div>

@@ -191,6 +191,45 @@ test('a completed response cannot turn a pending or failed tool into an executab
   assert.deepEqual(calls(compatible)[0].item, command);
 });
 
+test('an unsuccessful terminal tool cannot be upgraded by the final response snapshot', async () => {
+  for (const type of ['function_call', 'custom_tool_call']) {
+    const item = type === 'function_call' ? command : {
+      id: 'ct_unfinished', type, call_id: 'call_unfinished', name: 'apply_patch', input: 'fixture-patch', status: 'completed',
+    };
+    for (const status of ['incomplete', 'failed']) {
+      for (const finalStatus of [undefined, 'completed']) {
+        const events = [];
+        const source = Readable.from([
+          ...itemEvents({ ...command, id: 'fc_earlier', call_id: 'call_earlier' }, 0),
+          ...itemEvents({ ...item, status }, 1),
+          completed([{ ...command, id: 'fc_earlier', call_id: 'call_earlier' }, { ...item, status: finalStatus }]),
+        ].map(frame));
+        await assert.rejects(async () => {
+          for await (const chunk of guardClarificationStream(source, body)) events.push(...eventsOf(chunk));
+        }, /工具调用/);
+        assert.deepEqual(events, [], 'no call in the batch can run after an unsuccessful tool terminal event');
+      }
+    }
+  }
+});
+
+test('reconstructed custom tool start does not repeat input already carried by its deltas', async () => {
+  const custom = { id: 'ct_reconstructed', type: 'custom_tool_call', call_id: 'call_reconstructed',
+    name: 'apply_patch', input: 'fixture-patch', status: 'completed' };
+  const result = await run([
+    { type: 'response.custom_tool_call_input.delta', output_index: 0, item_id: custom.id, delta: 'fixture-' },
+    { type: 'response.custom_tool_call_input.delta', output_index: 0, item_id: custom.id, delta: 'patch' },
+    completed([custom]),
+  ]);
+  let accumulated;
+  for (const event of result) {
+    if (event.type === 'response.output_item.added') accumulated = event.item.input;
+    if (event.type === 'response.custom_tool_call_input.delta') accumulated += event.delta;
+  }
+  assert.equal(accumulated, custom.input);
+  assert.equal(result.find(event => event.type === 'response.output_item.done').item.input, custom.input);
+});
+
 test('an executable item carried only by completed.output is also guarded', async () => {
   const result = await run([completed([command, message()])]);
   assert.equal(calls(result).length, 1);

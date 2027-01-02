@@ -85,6 +85,8 @@ export function initSidebar({ app, side, main, mobile }) {
   const document = app.ownerDocument;
   const window = document.defaultView;
   const controls = Array.from(app.querySelectorAll('[data-action="panel"]'));
+  const handles = Array.from(app.querySelectorAll('[role="separator"]'))
+    .filter(element => element.getAttribute('aria-controls')?.split(/\s+/).includes(side.id));
   const original = {
     sideInert: side.inert,
     mainInert: main.inert,
@@ -111,6 +113,9 @@ export function initSidebar({ app, side, main, mobile }) {
   function visible(element) {
     return !!element?.isConnected && !element.closest('[inert]') &&
       element.getClientRects().length > 0 && window.getComputedStyle(element).visibility !== 'hidden';
+  }
+  function sideControl(element) {
+    return side.contains(element) || handles.includes(element);
   }
   function focusable() {
     return Array.from(side.querySelectorAll(
@@ -154,7 +159,7 @@ export function initSidebar({ app, side, main, mobile }) {
     if (mediaChanged) {
       if (open) {
         if (!side.contains(document.activeElement)) focusSide();
-      } else if (!visible(focused) && (side.contains(focused) || controls.includes(focused))) {
+      } else if (!visible(focused) && (sideControl(focused) || controls.includes(focused))) {
         if (mobile.matches || folded) restoreFocus();
         else focusSide();
       }
@@ -163,7 +168,7 @@ export function initSidebar({ app, side, main, mobile }) {
     // Browsers may blur a disappearing control before the observer runs.
     // Restore only that focus; folding must leave an active composer alone.
     const hiddenFocus = !visible(focused) &&
-      (folded ? side.contains(focused) : controls.includes(focused));
+      (folded ? sideControl(focused) : controls.includes(focused));
     if (desktopChanged && hiddenFocus) {
       if (folded) restoreFocus();
       else focusSide();

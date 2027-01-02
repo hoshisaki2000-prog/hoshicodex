@@ -218,7 +218,9 @@ async function relay(upstream, res, model, tools, probe, options) {
       text += fragment;
       emit('response.output_text.delta', { ...textInfo, delta: fragment });
     }
-    if (probe && delta.tool_calls?.length) throw invalid();
+    if (!tools.size && delta.tool_calls?.length) {
+      throw new ModelStreamError(probe ? '测试请求只接受文本回复。' : '当前请求只接受文本回复，模型返回了工具调用。');
+    }
     collectCalls(calls, delta.tool_calls || []);
   }
   if (!text && !calls.size) throw invalid();

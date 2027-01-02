@@ -1,6 +1,7 @@
 import { createUpdates } from './update-ui.js';
 import { modes } from './compose-tools.js';
 import { defaultSessionLimit, compactAfterCalls } from './context-policy.mjs';
+import { createTaskAlerts, describeTaskAlerts, mergeTaskAlerts } from './task-notifications.mjs';
 
 const names = {connection:'工作区连接', providers:'API 提供商', editor:'编写器与任务', behavior:'对话与权限', appearance:'外观与操作', security:'账户与安全', users:'成员管理', updates:'检查更新'};
 const effortNames = {low:'低', medium:'中', high:'高', xhigh:'极高', ultra:'Ultra'};
@@ -23,8 +24,8 @@ const searchLabels = {
   providers: ['添加提供商 接口地址 密钥 key Responses Chat 模型','单会话调用上限 轮数 请求次数'],
   editor: [
     '发送后收起键盘','手机紧凑输入框','上下文用量 窗口 tokens','后续消息处理方式 排队 打断',
-    '发送快捷键 Enter 回车','任务结果提醒 完成 提示 通知','执行步骤 展开 折叠 活动',
-    '侧边栏中的对话 置顶','任务摘要','显示变更标记','代码差异行自动换行 diff','实时活动','自动跟随回复 滚动',
+    '发送快捷键 Enter 回车','任务提醒 任务结果提醒 完成 待回答 选择 提示 通知','执行步骤 展开 折叠 活动',
+    '侧边栏中的对话 置顶 待回答','任务摘要','显示变更标记','代码差异行自动换行 diff','实时活动','自动跟随回复 滚动',
   ],
   behavior: ['推理强度 模型 思考 极高 Ultra','快速模式 fast','长任务压缩 上下文 自动压缩','执行权限 只读 可编辑','最大同时运行任务数 并发 任务上限 数量','同时运行的子代理 多智能体 并发 数量','自定义指令 提示词'],
   appearance: [
@@ -67,9 +68,9 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   let feedback;
   let pending = 0;
   let saving;
-  const runningTasks = new Set();
+  const taskAlerts = createTaskAlerts();
   let taskNotification;
-  let pendingAlert;
+  let pendingAlert = [];
   try {
     local = {...defaults,...JSON.parse(localStorage.getItem('codex-ui') || '{}')};
   } catch { /* Reset invalid browser preferences. */ }
@@ -172,10 +173,10 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     setProviders(data);
   }
   function setAccount(user) {
-    runningTasks.clear();
+    taskAlerts.reset();
     taskNotification?.close();
     taskNotification = null;
-    pendingAlert = null;
+    pendingAlert = [];
     account = user;
     local = { ...defaults };
     try { local = { ...local, ...JSON.parse(localStorage.getItem(localKey()) || '{}') }; } catch {}
@@ -188,25 +189,21 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   }
   function observeTasks(chats) {
     if (!account) return;
-    const finished = chats.filter(chat => runningTasks.has(chat.id) && !chat.running &&
-      ['done','error'].includes(chat.status));
-    runningTasks.clear();
-    for (const chat of chats) if (chat.running) runningTasks.add(chat.id);
-    if (local.alertMode === 'off' || !finished.length) return;
-    const target = finished[0];
-    const status = finished.length > 1 ? finished.length + ' 个任务已有结果' :
-      target.status === 'error' ? '任务遇到问题' : '任务已有结果';
+    const events = taskAlerts.observe(chats);
+    pendingAlert = mergeTaskAlerts(pendingAlert, [], chats);
+    if (local.alertMode === 'off' || !events.length) return;
+    const alert = describeTaskAlerts(events);
     const owner = account;
     if (document.hidden && local.alertMode === 'system' && window.Notification?.permission === 'granted') {
       try {
         taskNotification?.close();
-        const notice = new Notification('HoshiCodex', { body:status, icon:'/codex-192.png' });
+        const notice = new Notification('HoshiCodex', { body:alert.status, icon:'/codex-192.png' });
         taskNotification = notice;
         notice.onclick = () => {
           notice.close();
           if (account !== owner) return;
           window.focus();
-          location.hash = '#/' + target.id;
+          location.hash = '#/' + alert.target.id;
         };
         return;
       } catch {
@@ -214,14 +211,14 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
         local.alertMode = 'page';
       }
     }
-    const text = finished.length === 1 ? status + ' · ' + target.title.slice(0,48) : status;
-    if (document.hidden) pendingAlert = text;
-    else notify(text);
+    if (document.hidden) pendingAlert = mergeTaskAlerts(pendingAlert, events, chats);
+    else notify(alert.text);
   }
   document.addEventListener('visibilitychange',() => {
-    if (document.hidden || !pendingAlert) return;
-    if (local.alertMode !== 'off' && account) notify(pendingAlert);
-    pendingAlert = null;
+    if (document.hidden || !pendingAlert.length) return;
+    const alert = describeTaskAlerts(pendingAlert);
+    if (local.alertMode !== 'off' && account) notify(alert.text);
+    pendingAlert = [];
   });
   function reset() {
     version++;
@@ -880,7 +877,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     const selected = () => local.alertMode === 'system' && (!supported || Notification.permission !== 'granted')
       ? 'page' : local.alertMode;
     const mode = select({off:'关闭',page:'站内',...(supported ? {system:'站内和系统'} : {})},
-      selected(),'任务结果提醒');
+      selected(),'任务提醒');
     mode.onchange = () => perform(mode,async () => {
       const owner = account;
       try {
@@ -890,16 +887,16 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
         }
         if (account !== owner || !mode.isConnected) return;
         saveLocal({alertMode:mode.value});
-        if (mode.value === 'off') pendingAlert = null;
+        if (mode.value === 'off') pendingAlert = [];
         if (mode.value !== 'system') taskNotification?.close();
       } catch (error) {
         mode.value = selected();
         throw error;
       }
     });
-    const hint = supported ? '网页打开并收到结果时提醒。后台通知取决于浏览器支持。' :
-      '此浏览器支持站内提醒，回到网页后可查看结果。';
-    return row('任务结果提醒',hint,mode);
+    const hint = supported ? '任务完成、出错或等待你回答时提醒。后台通知取决于浏览器支持。' :
+      '任务完成、出错或等待你回答时在站内提醒，回到网页后查看。';
+    return row('任务提醒',hint,mode);
   }
   function editor() {
     group('任务进度',
@@ -915,7 +912,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
       toggle('手机紧凑输入框','空闲时收起工具栏，点输入框展开','compactInput')
     );
     group('任务列表',
-      choice('侧边栏中的对话','','threadFilter',{all:'全部对话',pinned:'已置顶',running:'进行中',week:'最近 7 天'}),
+      choice('侧边栏中的对话','','threadFilter',{all:'全部对话',pinned:'已置顶',running:'进行中',needsInput:'待回答',week:'最近 7 天'}),
       toggle('任务摘要','在手机任务列表中显示最近一条回复','showPreview'),
       toggle('显示变更标记','显示最近一次记录的新增和删除行数','showChanges'),
       toggle('代码差异行自动换行','','wrapDiff'),

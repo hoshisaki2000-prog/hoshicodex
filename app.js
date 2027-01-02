@@ -711,7 +711,8 @@ function taskRow(item, showTime, inbox) {
   const mark = el('i','task-mark');
   if (item.pinned) mark.classList.add('pinned');
   if (item.status === 'error') mark.classList.add('task-error');
-  if (item.running) mark.append(el('i','spinner'));
+  if (item.running && item.pendingInput) mark.append(icon('message'));
+  else if (item.running) mark.append(el('i','spinner'));
   else {
     const status = { error:'error', stopped:'paused', done:'done' }[item.status];
     const shape = item.pinned ? 'pin' : item.changes ? 'branch' : 'message';
@@ -770,7 +771,7 @@ function fillList(root, items, emptyMessage, showTime = true) {
   let prev;
   for (const item of items) {
     const live = (!inbox || filter === 'all') && item.running && prefs.local.liveTasks;
-    const title = live ? '进行中' : item.pinned ? '已置顶' : groupName(item.updatedAt);
+    const title = live ? item.pendingInput ? '待回答' : '进行中' : item.pinned ? '已置顶' : groupName(item.updatedAt);
     if (prev !== title && !(inbox && (live || filter === 'pinned'))) nodes.push(el('h3','',title));
     prev = title;
     const signature = JSON.stringify([item,item.id === chat?.id,drafts.has(item.id),prefs.local.liveTasks,previews]);
@@ -785,7 +786,7 @@ function fillList(root, items, emptyMessage, showTime = true) {
     const empty = el('div','empty',emptyMessage);
     if (root.id === 'recent') empty.prepend(icon('history'));
     if (inbox) {
-      const shapes = {all:'inbox',running:'pulse',archived:'archive',pinned:'pin'};
+      const shapes = {all:'inbox',running:'pulse',needsInput:'message',archived:'archive',pinned:'pin'};
       empty.prepend(icon(shapes[filter]));
       if (filter === 'all') {
         const start = el('button','','新建任务');
@@ -798,34 +799,50 @@ function fillList(root, items, emptyMessage, showTime = true) {
   }
   reconcileChildren(root,nodes);
   if (focusId && document.activeElement !== focused) {
-    const row = nodes.find(node => node.dataset.id === focusId);
-    row?.querySelector(focused.matches('a') ? 'a' : 'button.icon')?.focus({preventScroll:true});
+    const remaining = nodes.filter(node => node.dataset.id);
+    const row = remaining.find(node => node.dataset.id === focusId) ||
+      remaining[Math.min([...rows.keys()].indexOf(focusId),remaining.length - 1)];
+    const target = row?.querySelector(focused.matches('a') ? 'a' : 'button.icon');
+    const fallback = root.id === 'pending-tasks' ? root : root.id === 'tasks'
+      ? $('.filters .selected') : root.id === 'recent' ? $('#side [data-action=search]') : null;
+    (target || fallback)?.focus({preventScroll:true});
   }
 }
 function renderLists() {
   const active = chats.filter(c => !c.archived);
   const lists = {
     all:active, running:active.filter(c => c.running), pinned:active.filter(c => c.pinned),
+    needsInput:chats.filter(c => c.running && c.pendingInput),
     archived:chats.filter(c => c.archived), week:active.filter(c => Date.now()-c.updatedAt < 7*86400000),
   };
-  const empty = {all:'暂无历史任务',running:'暂无进行中的任务',pinned:'暂无置顶任务',archived:'暂无归档任务',week:'最近 7 天没有任务'};
+  const empty = {all:'暂无历史任务',running:'暂无进行中的任务',needsInput:'暂无待回答的任务',pinned:'暂无置顶任务',archived:'暂无归档任务',week:'最近 7 天没有任务'};
+  const prioritize = items => [...items.filter(c => c.running && c.pendingInput),
+    ...items.filter(c => c.running && !c.pendingInput),...items.filter(c => !c.running)];
   const recent = lists[prefs.local.threadFilter] || active;
-  const sorted = prefs.local.liveTasks
-    ? [...recent.filter(c => c.running),...recent.filter(c => !c.running)] : recent;
+  const sorted = prefs.local.liveTasks ? prioritize(recent) : recent;
   fillList($('#recent'),sorted,empty[prefs.local.threadFilter]);
   if (mobile.matches && !chat) {
     const inbox = filter === 'all' && prefs.local.liveTasks
-      ? [...lists.running, ...active.filter(c => !c.running)] : lists[filter];
+      ? prioritize(active) : lists[filter];
     fillList($('#tasks'),inbox,empty[filter]);
   } else $('#tasks').replaceChildren();
+  const pending = lists.needsInput;
+  if (!pending.length && document.activeElement === $('#needs-input')) {
+    $('#side [data-action=search]').focus({preventScroll:true});
+  }
+  $('#needs-input').hidden = !pending.length;
+  $('#needs-input').setAttribute('aria-label','待回答，'+pending.length+' 个任务');
+  $('#pending-count').textContent = String(pending.length);
+  const pendingList = $('#pending-tasks');
+  if (pendingList) fillList(pendingList,pending,empty.needsInput);
   const cards = $('#running-tasks');
   cards.hidden = mobile.matches || !prefs.local.liveTasks || !lists.running.length || !!chat;
   cards.replaceChildren();
   if (!cards.hidden) {
-    for (const task of lists.running) {
+    for (const task of prioritize(lists.running)) {
       const link = el('a','live-task');
       link.href = '#/' + task.id;
-      link.append(icon('pulse'),el('span','',task.title),
+      link.append(icon(task.pendingInput ? 'message' : 'pulse'),el('span','',task.title),
         el('small','',task.queue?.length ? task.queue.length + ' 条排队' : task.activity || '进行中'),icon('right'));
       cards.append(link);
     }
@@ -925,6 +942,25 @@ function viewQueue() {
     sheet.append(row);
   }
   sheet.append(el('p','note','按提交时的设置依次执行。停止任务、执行失败或服务重启会清空待发消息。'));
+}
+function viewPending() {
+  const trigger = document.activeElement;
+  const route = location.hash;
+  openSheet('待回答的任务');
+  dialog.addEventListener('close',() => {
+    const focused = document.activeElement;
+    if (dialog.open || location.hash !== route || trigger?.getClientRects().length ||
+        (focused !== document.body && !dialog.contains(focused))) return;
+    const target = [$('#side [data-action=search]'),$('#mobile-nav')].find(node =>
+      !node.closest('[inert]') && node.getClientRects().length);
+    target?.focus({preventScroll:true});
+  },{once:true});
+  const list = el('div','list');
+  list.id = 'pending-tasks';
+  list.tabIndex = -1;
+  list.setAttribute('aria-label','待回答的任务');
+  sheet.append(list);
+  fillList(list,chats.filter(c => c.running && c.pendingInput),'暂无待回答的任务');
 }
 $('#waiting').onclick = viewQueue;
 async function refresh(reconcile = false) {
@@ -1159,7 +1195,7 @@ const actions = {
   dot: () => dot.open(),
   expand: () => expandEditor(), collapse: collapseEditor, modes: modeMenu,
   panel: () => mobile.matches ? app.classList.toggle('open') : toggleSidebar(),
-  new: () => home(true), search: () => search(), model: prefs.modelMenu, files,
+  new: () => home(true), search: () => search(), needsInput:viewPending, model: prefs.modelMenu, files,
   settings: () => prefs.open(), providers: () => prefs.open('providers'),
   activity: () => details.dockedTab === 'activity' ? details.closeReview() : details.open(messages),
   changes: () => details.open(messages,'changes'), connection: () => prefs.open('connection'),

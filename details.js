@@ -152,7 +152,11 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
     review.hidden = true;
     sheet.replaceChildren();
     $('#live').setAttribute('aria-expanded','false');
-    if (restoreFocus) (trigger?.isConnected ? trigger : $('#live')).focus({preventScroll:true});
+    if (restoreFocus) {
+      const target = [trigger,$('#live')].find(node => node?.isConnected && !node.disabled &&
+        !node.closest('[inert]') && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden');
+      target?.focus({preventScroll:true});
+    }
   }
   if (review) {
     $('#close-review').onclick = () => closeReview(true);
@@ -373,6 +377,7 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
       };
       const item = action('turn-file',select,glyph(changeIcons[file.kind] || FileDiff),path,stats([file]));
       item.dataset.change = file.kind;
+      item.dataset.turnItem = JSON.stringify({ messageId: message.id, path: file.path });
       item.title = file.path;
       const kind = changeNames[file.kind] || '变更';
       item.setAttribute('aria-label',kind + ' ' + file.path + '，查看差异');
@@ -544,8 +549,10 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
       for (const agent of group) {
         const label = el('span','turn-agent-name',agent.name);
         label.append(el('small','',agent.task || name));
-        root.append(action('turn-agent',() => showItem({agentId:agent.id}),
-          avatar(agent),label,el('time','',when(agent.updatedAt)),icon('right')));
+        const item = action('turn-agent',() => showItem({agentId:agent.id}),
+          avatar(agent),label,el('time','',when(agent.updatedAt)),icon('right'));
+        item.dataset.turnItem = JSON.stringify({agentId:agent.id});
+        root.append(item);
       }
     }
   }
@@ -693,9 +700,13 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
     };
     if (item) {
       view.back ??= action('turn-back',() => {
+        const selected = JSON.stringify(view.item);
         view.item = null;
         render('back');
         sheet.scrollTop = view.top;
+        const target = [...view.root.querySelectorAll('[data-turn-item]')].find(node => node.dataset.turnItem === selected)
+          || view.nav?.querySelector('[aria-selected=true]') || view.root;
+        target.focus({preventScroll:true});
       },icon('back'),'返回列表');
       children.push(view.back);
     }
@@ -753,6 +764,7 @@ export function createDetails({ $, el, icon, button, openSheet, markdown }) {
     view.item = item;
     render('forward');
     sheet.scrollTop = 0;
+    view.back.focus({preventScroll:true});
   }
 
   function open(messages, tab = 'activity', batch) {
