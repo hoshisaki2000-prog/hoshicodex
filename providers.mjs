@@ -429,6 +429,7 @@ function taskPolicy({ effort, fastMode, onPolicyNotice } = {}) {
 // Every turn has its own localhost listener and an unguessable short-lived token.
 // Stop outstanding upstream requests when the turn ends or the client disconnects.
 async function openRelay(profile, secret, signal, probe, instructions, send, cli) {
+  const noCompaction = !probe && profile.contextPolicy?.mode === 'rollover';
   const target = await resolveTarget(profile.baseUrl);
   const token = randomBytes(32).toString('hex');
   const lifetime = new AbortController();
@@ -443,7 +444,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
   let contextUsage;
   let contextCompacting = false;
   let compactionDeadline;
-  let autoCompact = 'adaptive';
+  let autoCompact = noCompaction ? 'rollover' : 'adaptive';
   let progressSinceCompact = false;
   let upstreamSession;
   let sessionRecoveryAttempted = false;
@@ -533,6 +534,20 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       const mainRequest = !probe && scope === 'main' && req.url === '/v1/responses';
       const nativeSummary = !probe && contextCompacting && primaryRequest && req.url === '/v1/responses';
       compactionRequest ||= nativeSummary;
+      if (noCompaction && compactionRequest) {
+        throw Object.assign(new ProviderError('此模型已关闭上下文压缩，将保留进度接续新会话。'),
+          { sessionRolloverRequired: primaryRequest, compactionDisabled: true });
+      }
+      // Capture the original, account-scoped transcript before injecting current
+      // instructions. It is private checkpoint data, never an event or log.
+      if (noCompaction && mainRequest) {
+        // Server-owned history and unresolved item references cannot become a
+        // complete local handoff. Never reuse an earlier request's checkpoint.
+        const localHistory = Array.isArray(body.input) && body.previous_response_id == null &&
+          body.conversation == null && body.conversation_id == null && body.session_id == null &&
+          body.thread_id == null && !body.input.some(item => item?.type === 'item_reference');
+        handle.checkpointInput = localHistory ? structuredClone(body.input) : undefined;
+      }
       const privateSummary = !probe && scope === 'main' && compactionRequest;
       let summaryCompleted = false;
       const onCompleted = () => {
@@ -558,9 +573,15 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
         const threshold = compactAfterCalls(autoCompact, profile.sessionLimit);
         const nearCallLimit = threshold !== null && calls?.count >= threshold;
         if (!contextCompacting && (nearCallLimit || (contextUsage && contextUsage.used >= compactAt(contextUsage, autoCompact)))) {
-          const error = new ProviderError('上下文即将用满，正在准备压缩后继续。');
-          error.contextWindowExceeded = true;
-          error.preemptiveCompaction = true;
+          const error = new ProviderError(noCompaction ? '接近会话限定，正在保留进度接续新会话。'
+            : '上下文即将用满，正在准备压缩后继续。');
+          if (noCompaction) {
+            error.sessionRolloverRequired = true;
+            error.preemptiveRollover = true;
+          } else {
+            error.contextWindowExceeded = true;
+            error.preemptiveCompaction = true;
+          }
           error.nearCallLimit = nearCallLimit;
           error.progressSinceCompact = progressSinceCompact;
           throw error;
@@ -651,6 +672,11 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
           // Count transport attempts, including retries and parameter negotiation.
           // A tool batch can produce many results in just one model request.
           if (mainRequest && !contextCompacting) {
+            if (noCompaction && calls.count >= compactAfterCalls('rollover', profile.sessionLimit)) {
+              throw Object.assign(new ProviderError('接近单会话调用上限，正在保留进度接续新会话。'),
+                { sessionRolloverRequired: true, preemptiveRollover: true, nearCallLimit: true,
+                  progressSinceCompact });
+            }
             calls.count++;
             reportCalls();
           }
@@ -772,7 +798,11 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
         ? error : interrupted
           ? Object.assign(new ProviderError('模型连接在回复中断开，已保留收到的内容。'), { streamInterrupted: true })
           : new ProviderError('接收模型回复失败，请稍后重试。');
-      if (compactionRequest) compactionError(publicError);
+      if (noCompaction && primaryRequest && scope === 'main' && !res.headersSent &&
+          (publicError.contextWindowExceeded || publicError.sessionTurnLimitExceeded)) {
+        publicError.sessionRolloverRequired = true;
+      }
+      if (compactionRequest && !noCompaction) compactionError(publicError);
       if (primaryRequest) handle.error = publicError;
       if (primaryRequest && (probe || (error instanceof ModelStreamError && !error.streamInterrupted) ||
           error.upstreamRetryExhausted || error.compactionTimeout)) {
@@ -788,7 +818,8 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       // standard context-length code survives the gateway. Replacing it with
       // a generic api_error makes recoverable overflows fail immediately.
       // Emit only our fixed, recognized codes, never an upstream diagnostic.
-      const code = publicError.contextWindowExceeded && !publicError.preemptiveCompaction
+      const code = noCompaction && publicError.sessionRolloverRequired ? 'session_rollover_required'
+        : publicError.contextWindowExceeded && !publicError.preemptiveCompaction
         ? 'context_length_exceeded'
         : publicError.sessionTurnLimitExceeded ? 'session_turn_limit_exceeded' : undefined;
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -818,7 +849,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       if (compacting === true && !contextCompacting) sessionRecoveryAttempted = false;
       if (compacting === true) compactionDeadline ??= Date.now() + 110_000;
       else compactionDeadline = undefined;
-      autoCompact = mode || 'adaptive';
+      autoCompact = noCompaction ? 'rollover' : mode || 'adaptive';
       if (contextCompacting && !compacting) {
         calls = { count: 0, estimated: false };
         progressSinceCompact = false;
@@ -828,6 +859,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       // explicit absence of usage. Never inherit a stale full context window.
       contextUsage = Number.isSafeInteger(usage?.used) && usage.used >= 0 &&
         Number.isSafeInteger(usage?.limit) && usage.limit > 0 ? { used: usage.used, limit: usage.limit } : undefined;
+      if (noCompaction && contextUsage) contextUsage.limit = profile.contextPolicy.contextWindow;
       contextCompacting = compacting === true;
       contextUpdated();
     },
@@ -877,7 +909,10 @@ export function createProviders(db, ApiError) {
     "id TEXT PRIMARY KEY, name TEXT NOT NULL, baseUrl TEXT NOT NULL, protocol TEXT NOT NULL," +
     "model TEXT NOT NULL, ciphertext BLOB, keyHint TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0);" +
     "CREATE UNIQUE INDEX IF NOT EXISTS one_active_provider ON providers(active) WHERE active=1;" +
-    "CREATE TABLE IF NOT EXISTS provider_limits (providerId TEXT PRIMARY KEY, sessionLimit INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS provider_limits (providerId TEXT PRIMARY KEY, sessionLimit INTEGER NOT NULL);" +
+    "CREATE TABLE IF NOT EXISTS provider_model_context (" +
+    "providerId TEXT NOT NULL, model TEXT NOT NULL, contextWindow INTEGER NOT NULL," +
+    "PRIMARY KEY (providerId, model));"
   );
   const mask = key => '•••• ' + key.slice(-4);
   // Older externally provisioned profiles have no encrypted key. Keep their
@@ -886,13 +921,21 @@ export function createProviders(db, ApiError) {
   const find = db.prepare('SELECT * FROM providers WHERE id=?');
   const limitFor = db.prepare('SELECT sessionLimit FROM provider_limits WHERE providerId=?');
   const sessionLimitFor = id => limitFor.get(id)?.sessionLimit ?? defaultSessionLimit;
+  const modelContexts = db.prepare('SELECT model, contextWindow FROM provider_model_context WHERE providerId=? ORDER BY model');
+  const modelContext = db.prepare('SELECT contextWindow FROM provider_model_context WHERE providerId=? AND model=?');
+  const contextPoliciesFor = id => modelContexts.all(id).map(row => ({ ...row, mode: 'rollover' }));
+  function contextPolicyFor(id, model) {
+    const saved = modelContext.get(id, model);
+    return saved ? { mode: 'rollover', contextWindow: saved.contextWindow } : { mode: 'compact', contextWindow: null };
+  }
   const list = db.prepare(`SELECT id,name,baseUrl,protocol,model,
     CASE WHEN ciphertext IS NOT NULL THEN keyHint END AS keyHint,active FROM providers ORDER BY rowid`);
   function snapshot() {
     const rows = list.all();
     return {
       activeId: rows.find(row => row.active && row.keyHint)?.id ?? null,
-      providers: rows.map(({active, ...profile}) => ({ ...profile, sessionLimit: sessionLimitFor(profile.id) })),
+      providers: rows.map(({active, ...profile}) => ({ ...profile, sessionLimit: sessionLimitFor(profile.id),
+        contextPolicies: contextPoliciesFor(profile.id), contextPolicy: contextPolicyFor(profile.id, profile.model) })),
     };
   }
   function existing(id) {
@@ -911,6 +954,19 @@ export function createProviders(db, ApiError) {
     if (!Number.isInteger(sessionLimit) || sessionLimit < 10 || sessionLimit > 10000) {
       throw new ApiError(400,'单会话调用上限应为十至一万之间的整数。');
     }
+    const contextPolicies = body.contextPolicies === undefined ? contextPoliciesFor(id) : body.contextPolicies;
+    if (!Array.isArray(contextPolicies) || contextPolicies.length > 100) {
+      throw new ApiError(400,'每个提供商最多可配置一百个模型的上下文策略。');
+    }
+    const contextModels = new Set();
+    for (const rule of contextPolicies) {
+      if (!rule || !validModel(rule.model) || rule.model !== rule.model.trim() || rule.mode !== 'rollover' ||
+          !Number.isInteger(rule.contextWindow) || rule.contextWindow < 4096 || rule.contextWindow > 2000000 ||
+          contextModels.has(rule.model)) {
+        throw new ApiError(400,'模型上下文策略无效，请填写唯一的模型名称和有效的上下文窗口。');
+      }
+      contextModels.add(rule.model);
+    }
     const baseUrl = normalizeUrl(text(body.baseUrl ?? previous?.baseUrl));
     const input = text(body.apiKey);
     if (!['responses','chat'].includes(protocol)) throw new ApiError(400,'请选择支持的接口协议。');
@@ -923,10 +979,12 @@ export function createProviders(db, ApiError) {
     }
     const key = input || keys.read(previous);
     if (!/^[\x21-\x7e]{8,4096}$/.test(key)) throw new ApiError(400,'密钥长度或格式有误。');
-    if ([model,name,baseUrl].some(field => field.includes(key))) {
+    if ([model,name,baseUrl,...contextPolicies.map(rule => rule.model)].some(field => field.includes(key))) {
       throw new ApiError(400,'请仅在密钥栏填写密钥。');
     }
-    return {profile:{id,name,baseUrl,protocol,model,sessionLimit},key};
+    const rule = contextPolicies.find(rule => rule.model === model);
+    const contextPolicy = rule ? { mode: 'rollover', contextWindow: rule.contextWindow } : { mode: 'compact', contextWindow: null };
+    return {profile:{id,name,baseUrl,protocol,model,sessionLimit,contextPolicies,contextPolicy},key};
   }
 
   const disable = db.prepare('UPDATE providers SET active=0 WHERE active=1');
@@ -957,6 +1015,9 @@ export function createProviders(db, ApiError) {
     return change(() => {
       upsert.run(id,name,baseUrl,protocol,model,encrypted,mask(key));
       db.prepare('INSERT OR REPLACE INTO provider_limits VALUES (?,?)').run(id,profile.sessionLimit);
+      db.prepare('DELETE FROM provider_model_context WHERE providerId=?').run(id);
+      const insertContext = db.prepare('INSERT INTO provider_model_context (providerId,model,contextWindow) VALUES (?,?,?)');
+      for (const rule of profile.contextPolicies) insertContext.run(id,rule.model,rule.contextWindow);
       if (activate !== false) select(id);
     });
   }
@@ -965,11 +1026,12 @@ export function createProviders(db, ApiError) {
     const {id,name,baseUrl,protocol,model} = profile;
     const send = taskPolicy(policy);
     return {
-      id,name,baseUrl,protocol,model,sessionLimit:profile.sessionLimit,
+      id,name,baseUrl,protocol,model,sessionLimit:profile.sessionLimit,contextPolicy:profile.contextPolicy,
       isCurrent() {
         const row = active.get();
         return !probe && row?.id === id && row.baseUrl === baseUrl &&
-          row.protocol === protocol && row.model === model &&
+          row.protocol === protocol && row.model === model && sessionLimitFor(id) === profile.sessionLimit &&
+          JSON.stringify(contextPolicyFor(id, model)) === JSON.stringify(profile.contextPolicy) &&
           Buffer.compare(row.ciphertext, profile.ciphertext) === 0;
       },
       openRelay: (signal, instructions) => openRelay(profile, secret, signal, probe, instructions, send, true),
@@ -1039,6 +1101,7 @@ export function createProviders(db, ApiError) {
         return change(() => {
           db.prepare('DELETE FROM providers WHERE id=?').run(profile.id);
           db.prepare('DELETE FROM provider_limits WHERE providerId=?').run(profile.id);
+          db.prepare('DELETE FROM provider_model_context WHERE providerId=?').run(profile.id);
         });
       }
       if (method === 'POST' && path === '/api/providers/models') {
@@ -1064,7 +1127,8 @@ export function createProviders(db, ApiError) {
     current(policy) {
       const row = active.get();
       if (!row) throw new ApiError(409,'请先在设置中添加并启用 API 提供商。');
-      return runtime({ ...row, sessionLimit: sessionLimitFor(row.id) },keys.read(row),false,policy);
+      return runtime({ ...row, sessionLimit: sessionLimitFor(row.id), contextPolicy: contextPolicyFor(row.id, row.model) },
+        keys.read(row),false,policy);
     },
   };
 }

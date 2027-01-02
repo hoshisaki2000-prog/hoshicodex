@@ -21,7 +21,7 @@ const osDark = matchMedia('(prefers-color-scheme: dark)');
 // Restrict search to known UI labels; never index account content or keys.
 const searchLabels = {
   connection: ['检查连接','添加连接','面板地址','当前模型'],
-  providers: ['添加提供商 接口地址 密钥 key Responses Chat 模型','单会话调用上限 轮数 请求次数'],
+  providers: ['添加提供商 接口地址 密钥 key Responses Chat 模型','单会话调用上限 轮数 请求次数','模型上下文处理 不压缩 接续 新会话 上下文窗口 tokens'],
   editor: [
     '发送后收起键盘','手机紧凑输入框','上下文用量 窗口 tokens','后续消息处理方式 排队 打断',
     '发送快捷键 Enter 回车','任务提醒 任务结果提醒 完成 待回答 选择 提示 通知','执行步骤 展开 折叠 活动',
@@ -566,6 +566,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
       top.append(providerMark(item),details,iconBtn('编辑 ' + item.name,'pencil',() => editProvider(item)));
       const info = el('div','provider-info');
       info.append(label('模型',item.model),label('协议',protocols[item.protocol]));
+      if (item.contextPolicy?.mode === 'rollover') info.append(label('上下文','不压缩 · 自动接续'));
       const controls = el('div','provider-actions');
       const result = el('div','probe-result');
       result.hidden = true;
@@ -695,15 +696,70 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     limit.min = '10';
     limit.max = '10000';
     limit.inputMode = 'numeric';
-    limit.parentElement.append(el('small','footnote','按提供商的限制填写。默认按 100 次预估，自动模式用到 75% 时提前整理。'));
+    limit.parentElement.append(el('small','footnote','按提供商的限制填写。压缩模式会提前整理；不压缩模式在达到上限前接续新会话。'));
+    const contextPolicies = new Map((item.contextPolicies || []).map(policy => [policy.model,{...policy}]));
+    const contextMode = select({compact:'压缩上下文',rollover:'不压缩，接续新会话'},'compact','模型上下文处理');
+    const contextRow = el('div','form-item');
+    const contextLabel = el('label','','模型上下文处理');
+    contextMode.id = 'pref-context-mode';
+    contextLabel.htmlFor = contextMode.id;
+    contextMode.className = 'control';
+    contextRow.append(contextLabel,contextMode,el('small','footnote','仅应用于此提供商下的对应模型 ID，其他模型保留各自设置。自动会话接续适用于完整 Codex 执行环境。'));
+    form.append(contextRow);
+    const contextWindow = textField(form,'context-window','模型上下文窗口（tokens）',128000,'128000','number');
+    contextWindow.min = '4096';
+    contextWindow.max = '2000000';
+    contextWindow.step = '1';
+    contextWindow.inputMode = 'numeric';
+    contextWindow.parentElement.append(el('small','footnote','按上游实际窗口填写。用量达到约 80% 或会话调用上限前，会保留任务进展并接续新会话；不会请求压缩。'));
+    let contextModel = model.value.trim();
+    function saveContextDraft() {
+      if (!contextModel) return;
+      if (contextMode.value === 'rollover') contextPolicies.set(contextModel,{model:contextModel,mode:'rollover',contextWindow:contextWindow.valueAsNumber});
+      else contextPolicies.delete(contextModel);
+    }
+    function showContextMode() {
+      const rollover = contextMode.value === 'rollover';
+      contextWindow.parentElement.hidden = !rollover;
+      contextWindow.disabled = !rollover;
+      contextWindow.required = rollover;
+    }
+    function loadContextDraft() {
+      contextModel = model.value.trim();
+      const policy = contextPolicies.get(contextModel);
+      contextMode.value = policy?.mode || 'compact';
+      contextWindow.value = policy && !Number.isFinite(policy.contextWindow) ? '' : policy?.contextWindow ?? 128000;
+      showContextMode();
+    }
+    function syncContextModel() {
+      if (contextModel === model.value.trim()) return;
+      saveContextDraft();
+      loadContextDraft();
+    }
+    contextMode.onchange = showContextMode;
+    loadContextDraft();
     const note = el('p','footnote','填写公网 HTTPS 接口根地址。密钥在你的服务器上加密保存。' +
       (item.keyHint ? '同地址留空沿用原密钥。' : '测试连接会向所选模型发送一条简短请求。'));
     function data() {
+      syncContextModel();
+      saveContextDraft();
       const body = {name:name.value.trim(),baseUrl:url.value.trim(),model:model.value.trim(),protocol:protocol.value,
-        sessionLimit:limit.valueAsNumber};
+        sessionLimit:limit.valueAsNumber,contextPolicies:[...contextPolicies.values()]};
       if (exists) body.id = item.id;
       if (secret.value.trim()) body.apiKey = secret.value.trim();
       return body;
+    }
+    function validateContextDrafts() {
+      syncContextModel();
+      saveContextDraft();
+      const invalid = [...contextPolicies.values()].find(policy => !Number.isInteger(policy.contextWindow) ||
+        policy.contextWindow < 4096 || policy.contextWindow > 2000000);
+      if (!invalid) return true;
+      model.value = invalid.model;
+      loadContextDraft();
+      contextWindow.focus();
+      contextWindow.reportValidity();
+      return false;
     }
     let ids = [];
     function renderModels(query='') {
@@ -712,6 +768,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
       for (const id of filtered.slice(0,200)) {
         const b = btn(id,model.value === id ? 'check' : null,() => {
           model.value = id;
+          syncContextModel();
           models.hidden = true;
           result.hidden = true;
           model.focus();
@@ -723,19 +780,23 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
       models.hidden = false;
     }
     const fetchModels = btn('获取模型','refresh',async () => {
-      if (!url.reportValidity() || !secret.reportValidity()) return;
+      if (!url.reportValidity() || !secret.reportValidity() || !validateContextDrafts()) return;
       const snapshot = data();
       const response = await api('providers/models',snapshot);
       if (current !== generation || protocol.value !== snapshot.protocol ||
           url.value.trim() !== snapshot.baseUrl || secret.value.trim() !== (snapshot.apiKey||'')) return;
       ids = response.models;
       if (!ids.length) return displayResult(result,'接口未返回可用模型，可手动输入 ID。',true);
-      if (!model.value && ids.length === 1) model.value = ids[0];
+      if (!model.value && ids.length === 1) {
+        model.value = ids[0];
+        syncContextModel();
+      }
       renderModels();
     },'text-button');
     model.parentElement.prepend(fetchModels);
     form.oninput = e => {
       result.hidden = true;
+      if (e.target === model) syncContextModel();
       if (e.target === model && ids.length) renderModels(model.value);
       if ([url,secret,protocol].includes(e.target)) {
         ids = [];
@@ -746,12 +807,12 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     form.append(note,result);
     const actions = el('div','form-buttons');
     const test = btn('测试连接','wifi',async () => {
-      if (form.reportValidity()) await probe(data(),result);
+      if (validateContextDrafts() && form.reportValidity()) await probe(data(),result);
     });
     const save = btn('保存并启用','check',null,'blue');
     save.type = 'submit';
     async function persist(activate) {
-      if (!form.reportValidity()) return;
+      if (!validateContextDrafts() || !form.reportValidity()) return;
       await mutate('providers',{...data(),activate});
       if (current !== generation) return;
       if (panel.open) open('providers');
@@ -920,6 +981,12 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     );
   }
   function compactionSetting() {
+    if (active?.contextPolicy?.mode === 'rollover') {
+      const window = active.contextPolicy.contextWindow;
+      const count = Math.max(1,(active.sessionLimit ?? defaultSessionLimit)-1);
+      return row('长任务压缩','当前模型不压缩。上下文达到 '+Math.floor(window*0.8).toLocaleString()+' tokens 或主会话调用 '+count+' 次时，保留进展并接续新会话。',
+        admin() ? btn('配置模型','sliders',() => editProvider(active)) : icon('lock'));
+    }
     function hint() {
       const mode = server.autoCompact || 'adaptive';
       const count = compactAfterCalls(mode,active?.sessionLimit);
@@ -1109,7 +1176,9 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     group('任务默认值',
       row('推理强度',policyScope(),effortPicker()),
       fastModeRow(),
-      ...(server.runtime?.mode === 'text-only' ? [] : [compactionSetting()]),
+      server.runtime?.mode === 'text-only'
+        ? row('长任务压缩','纯对话模式每轮使用新的请求，不进行上下文压缩。自动会话接续适用于完整 Codex 执行环境。')
+        : compactionSetting(),
       server.runtime?.mode === 'text-only' ? row('执行权限','仅进行文字对话，不运行命令或工具') :
       row('执行权限',server.execution?.description || '仅限面板工作目录',
         segment({write:server.execution?.label || '可编辑',read:'只读'},server.readOnly ? 'read' : 'write',value => savePreferences({readOnly:value==='read'})))
@@ -1376,6 +1445,7 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     get effort() { return server.effort; },
     get fastMode() { return !!server.fastMode; },
     get autoCompact() { return server.autoCompact || 'adaptive'; },
+    get contextPolicy() { return active?.contextPolicy || {mode:'compact',contextWindow:null}; },
     get saving() { return saving; },
     get local() { return local; }, get active() { return active; }};
 }

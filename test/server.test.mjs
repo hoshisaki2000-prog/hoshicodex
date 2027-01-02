@@ -230,6 +230,31 @@ test('only administrators manage the persisted child-agent limit used by every n
   assert.equal(readTurn(memberId).maxThreads, 20);
 });
 
+test('members receive only the selected model context policy and cannot change it', async t => {
+  const site = await fixture(t, { legacy: true });
+  const admin = site.client(), member = site.client();
+  assert.equal((await admin.request('login', { username: 'admin', password })).status, 200);
+  const id = site.provision();
+  const db = new DatabaseSync(join(site.home, 'state', 'panel.sqlite'));
+  try {
+    const insert = db.prepare('INSERT INTO provider_model_context VALUES (?,?,?)');
+    insert.run(id, 'managed-model', 128000);
+    insert.run(id, 'unselected-private-model', 64000);
+  } finally { db.close(); }
+  assert.equal((await member.request('register', { username: 'context-member', password })).status, 201);
+  const personal = await member.request('providers');
+  assert.equal(personal.status, 200);
+  assert.deepEqual(personal.data.providers[0].contextPolicy, { mode: 'rollover', contextWindow: 128000 });
+  assert.deepEqual(Object.keys(personal.data.providers[0]).sort(), ['contextPolicy', 'id', 'model', 'name', 'sessionLimit']);
+  assert.equal(JSON.stringify(personal.data).includes('unselected-private-model'), false);
+  const rules = [{ model: 'managed-model', mode: 'rollover', contextWindow: 64000 }];
+  assert.equal((await member.request('providers', { id, contextPolicies: rules })).status, 403);
+  assert.equal((await member.request('providers/activate', { id, model: 'unselected-private-model' })).status, 403);
+  assert.equal((await admin.request('providers')).data.providers[0].contextPolicies.length, 2);
+  assert.equal((await admin.request('providers/activate', { id, model: 'model-with-defaults' })).status, 200);
+  assert.deepEqual((await member.request('providers')).data.providers[0].contextPolicy, { mode: 'compact', contextWindow: null });
+});
+
 test('fresh server setup, shared model policy and member isolation', async t => {
   const site = await fixture(t);
   const admin = site.client(), alice = site.client(), bob = site.client();

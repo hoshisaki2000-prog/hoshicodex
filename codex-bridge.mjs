@@ -3,7 +3,7 @@ import { isAbsolute, join } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
-import { createTurnDetails, isToolItem } from './turn-details.mjs';
+import { createTurnDetails, isToolItem, mergeRounds } from './turn-details.mjs';
 import { version } from './updates.mjs';
 import { codexCommand, sandboxStatus } from './codex-sandbox.mjs';
 import { runTextTurn } from './text-runner.mjs';
@@ -14,10 +14,16 @@ import { constants as osConstants } from 'node:os';
 import { normalizeUserInputQuestions, validateUserInputAnswers } from './user-input.mjs';
 import { upstreamRetryStatus } from './upstream-retry.mjs';
 import { copyUpstreamDiagnostics } from './upstream-errors.mjs';
+import { createSessionCheckpoint } from './session-checkpoint.mjs';
 
 const clientInfo = { name: 'hoshicodex', title: 'HoshiCodex', version };
 class ReconnectTimeoutError extends Error {}
 class ContextCompactionError extends Error {}
+class SessionRolloverError extends Error {}
+// The CLI clamps its auto-compaction threshold to 90% of its local window.
+// Keep both local limits high; the relay enforces the administrator's real window.
+const noCompactionConfig = { model_context_window: 1_000_000_000,
+  model_auto_compact_token_limit: 900_000_000, model_post_turn_compact_threshold_percent: 0 };
 const processSignals = new Set(Object.keys(osConstants.signals));
 
 function validContextUsage(value) {
@@ -27,7 +33,7 @@ function validContextUsage(value) {
 
 function contextFailure(error) {
   return error?.codexErrorInfo === 'contextWindowExceeded' || error?.contextWindowExceeded ||
-    error?.sessionTurnLimitExceeded;
+    error?.sessionTurnLimitExceeded || error?.sessionRolloverRequired;
 }
 const modeInstructions = new Map([
   ['plan', '本轮只读。先检查现有情况，再给出可执行的方案、具体步骤和验证方法。请在最终回复中列出需要用户决定的问题。'],
@@ -188,16 +194,78 @@ async function runWithAccess({ provider, ...turn }, rootAccess, legacyHostSocket
   if (!rootAccess && !legacyHostSocket && process.env.NODE_ENV !== 'test' && !sandboxStatus().available) {
     return runTextTurn({ provider, ...turn, instructions });
   }
-  const relay = await provider.openRelay(turn.signal, instructions);
-  try {
-    await executeTurn({ ...turn, model: provider.model, sessionLimit: provider.sessionLimit, relay, rootAccess, legacyHostSocket });
-  } catch (error) {
-    if (error.name === 'AbortError' || error instanceof ReconnectTimeoutError || error instanceof ContextCompactionError) throw error;
-    const failure = relay.error || error;
-    if (error.cliExit) failure.cliExit = error.cliExit;
-    throw failure;
-  } finally {
-    relay.close();
+  const rollover = provider.contextPolicy?.mode === 'rollover' && !turn.ephemeral;
+  const budget = { remaining: 30 * 60_000 };
+  let next = turn;
+  let checkpoint;
+  let rounds = 0;
+  let noProgress = 0;
+  const completedCalls = new Set();
+  let previousDetails = {};
+  let transcript = '';
+  for (;;) {
+    turn.signal?.throwIfAborted();
+    const relay = await provider.openRelay(turn.signal, instructions);
+    let currentDetails = {};
+    let currentText = '';
+    let currentThread = next.threadId;
+    let rolloverError;
+    const onEvent = rollover ? event => {
+      if (event.type === 'thread') currentThread = event.threadId;
+      if (event.type === 'details') {
+        currentDetails = event.details;
+        turn.onEvent({ type: 'details', details: mergeRounds(previousDetails, currentDetails) });
+      } else if (event.type === 'delta') {
+        currentText = event.replace ? event.text : currentText + event.text;
+        turn.onEvent({ type: 'delta', replace: true,
+          text: transcript + (transcript && currentText ? '\n\n' : '') + currentText });
+      } else turn.onEvent(event);
+    } : turn.onEvent;
+    try {
+      await executeTurn({ ...next, onEvent, model: provider.model, sessionLimit: provider.sessionLimit,
+        contextPolicy: provider.contextPolicy, sessionContinuation: rounds > 0, budget, relay, rootAccess, legacyHostSocket });
+      return;
+    } catch (error) {
+      if (rollover && error instanceof SessionRolloverError) rolloverError = error;
+      else {
+        if (error.name === 'AbortError' || error instanceof ReconnectTimeoutError || error instanceof ContextCompactionError) throw error;
+        const failure = relay.error || error;
+        if (error.cliExit) failure.cliExit = error.cliExit;
+        throw failure;
+      }
+    } finally {
+      relay.close();
+    }
+    // executeTurn has awaited the old process's close. No tool from that
+    // process can overlap work started by the replacement CLI session.
+    turn.signal?.throwIfAborted();
+    if (budget.remaining <= 0) throw new Error('本轮处理超时，已停止生成。');
+    const input = relay.checkpointInput;
+    let progressed = false;
+    for (const item of Array.isArray(input) ? input : []) {
+      if (!['function_call_output', 'custom_tool_call_output'].includes(item?.type) ||
+          typeof item.call_id !== 'string' || completedCalls.has(item.call_id)) continue;
+      completedCalls.add(item.call_id);
+      progressed = true;
+    }
+    noProgress = progressed ? 0 : noProgress + 1;
+    if (noProgress > 1 || ++rounds > 100) {
+      throw new Error('新会话仍无法容纳任务记录，已保留进度。请检查模型上下文限定后继续。');
+    }
+    checkpoint = createSessionCheckpoint(input, {
+      cwd: turn.cwd, home: turn.home || process.env.HOME, threadId: currentThread,
+      prompt: turn.prompt, images: turn.images, messages: turn.messages, previous: checkpoint,
+      allowStateFallback: Boolean(rootAccess || legacyHostSocket),
+      maxPromptChars: Math.max(1200, Math.min(24000, Math.floor(provider.contextPolicy.contextWindow * 0.2))),
+    });
+    previousDetails = mergeRounds(previousDetails, currentDetails);
+    if (currentText) transcript += (transcript ? '\n\n' : '') + currentText;
+    turn.onEvent({ type: 'rollover', reason: rolloverError.message });
+    turn.onEvent({ type: 'status', text: '已保留操作记录，正在接续新会话' });
+    turn.onEvent({ type: 'calls', calls: { count: 0, estimated: false,
+      threshold: Math.max(1, (provider.sessionLimit || 100) - 1) } });
+    next = { ...turn, threadId: undefined, contextUsage: undefined, contextCalls: { count: 0 },
+      compactFirst: false, prompt: checkpoint.prompt, images: checkpoint.images || [], messages: [] };
   }
 }
 
@@ -205,11 +273,12 @@ async function executeTurn({
   cwd, threadId, prompt = '', images = [], model, effort, fastMode, onEvent, signal, relay,
   readOnly = false, ephemeral = false, codexHome, mode, messages = [], home = process.env.HOME,
   rootAccess, legacyHostSocket, contextUsage, autoCompact = 'adaptive', compactFirst = false, setProgressRequest,
-  sessionLimit, contextCalls, maxThreads, setUserInputRequest,
+  sessionLimit, contextCalls, maxThreads, setUserInputRequest, contextPolicy, sessionContinuation = false, budget,
 }) {
+  const noCompaction = contextPolicy?.mode === 'rollover' && !ephemeral;
   const planning = mode === 'plan';
   const manageContext = Boolean(threadId) && !ephemeral && validContextUsage(contextUsage);
-  const callThreshold = compactAfterCalls(autoCompact,sessionLimit);
+  const callThreshold = noCompaction ? null : compactAfterCalls(autoCompact,sessionLimit);
   // Resumed conversations can still contain the prior plan-mode prompt.
   // Explicitly restore default mode when continuing with an implementation.
   const setMode = planning || Boolean(threadId);
@@ -248,6 +317,7 @@ async function executeTurn({
   const args = ['app-server', '--listen', 'stdio://',
     '-c', 'model_provider="panel"',
     '-c', 'features.default_mode_request_user_input=true',
+    ...(noCompaction ? Object.entries(noCompactionConfig).flatMap(([key, value]) => ['-c', key + '=' + value]) : []),
     '-c', 'agents.max_threads=' + agentThreads(maxThreads), '-c', 'agents.max_depth=1',
     '-c', 'model_providers.panel={name="Codex Web",wire_api="responses",base_url="' +
       relay.url + '",env_key="CODEX_PANEL_SESSION",request_max_retries=1,stream_max_retries=1}',
@@ -273,7 +343,18 @@ async function executeTurn({
     detached: true,
   });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  const details = createTurnDetails(cwd, onEvent);
+  let runningAgents = false;
+  const knownChildren = new Set();
+  let waitingRollover;
+  const continuationReceipts = [];
+  const details = createTurnDetails(cwd, event => {
+    if (event.type === 'details') {
+      for (const agent of event.details.agents || []) knownChildren.add(agent.id);
+      runningAgents = event.details.agents?.some(agent => agent.status === 'running') || false;
+    }
+    onEvent(event);
+    if (waitingRollover && !runningAgents && !pendingTools.size) queueMicrotask(() => beginRollover(waitingRollover));
+  });
   const answer = answerStream(onEvent, details);
   const options = { cwd, model: model || undefined, approvalPolicy: 'never' };
   let activeThread;
@@ -300,9 +381,10 @@ async function executeTurn({
   let idleTimer;
   const userInputRequests = new Map();
   const pendingTools = new Set();
+  const pendingChildTerminals = new Map();
   let turnTimer;
   let turnTimerStarted;
-  let turnTimeRemaining = 30 * 60_000;
+  let turnTimeRemaining = budget?.remaining ?? 30 * 60_000;
 
   function resumeTurnTimer() {
     if (stopping || userInputRequests.size || turnTimer) return;
@@ -538,7 +620,34 @@ async function executeTurn({
       (preemptiveRecoveryReady || (relay.error.nearCallLimit && relay.error.progressSinceCompact)));
   }
 
+  function beginRollover(reason) {
+    if (!noCompaction || stopping || userInputRequests.size) return false;
+    // Wait for background PTY commands and child tasks before retiring their
+    // owning app-server. A yielded exec receipt is not process completion.
+    if (pendingTools.size || runningAgents) {
+      waitingRollover = reason || '已达到会话限定，正在保留进度接续新会话';
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+      clearTimeout(startTimer);
+      reconnected(false);
+      setProgressRequest?.(null);
+      resolveProgress();
+      onEvent({ type: 'status', text: pendingTools.size ? '等待运行中的工具完成后接续新会话' : '等待子任务完成后接续新会话' });
+      return true;
+    }
+    // Only a captured ordinary request contains the completed tool receipts.
+    // A persisted full context is deferred to that first HTTP boundary.
+    if (!Array.isArray(relay.checkpointInput) || !relay.checkpointInput.length) return false;
+    if (continuationReceipts.length) relay.checkpointInput = [...relay.checkpointInput, ...continuationReceipts];
+    waitingRollover = undefined;
+    const error = new SessionRolloverError(reason || '已达到会话限定，正在保留进度接续新会话');
+    finish(error);
+    return true;
+  }
+
   function beginCompaction(reason, beforePrompt = false) {
+    if (noCompaction) return relay.error?.sessionRolloverRequired === true &&
+      beginRollover('已达到会话限定，正在保留进度接续新会话');
     if (stopping || userInputRequests.size || compacting || !contextRecoveryAvailable()) return false;
     recovered = true;
     preemptiveRecoveryReady = false;
@@ -624,7 +733,8 @@ async function executeTurn({
             'agents.max_threads': agentThreads(maxThreads),
             'agents.max_depth': 1,
             'features.default_mode_request_user_input': true,
-            ...(manageContext ? { model_auto_compact_token_limit: compactAt(contextUsage, autoCompact),
+            ...(noCompaction ? noCompactionConfig : manageContext ? {
+              model_auto_compact_token_limit: compactAt(contextUsage, autoCompact),
               model_auto_compact_token_limit_scope: 'total' } : {}),
             sandbox_workspace_write: {
               network_access: false, writable_roots: [],
@@ -643,9 +753,10 @@ async function executeTurn({
         return finish(new Error('无法应用所选的 Codex 执行权限。'));
       }
       onEvent({ type: 'thread', threadId: activeThread });
+      if (sessionContinuation) onEvent({ type: 'rolledOver' });
       syncContextState();
       if (stopping) return;
-      if (compactFirst && threadId && !ephemeral) {
+      if (!noCompaction && compactFirst && threadId && !ephemeral) {
         beginCompaction('正在按要求整理上下文', true);
         return;
       }
@@ -653,7 +764,7 @@ async function executeTurn({
         beginCompaction('接近单会话调用上限，正在提前整理', true);
         return;
       }
-      if (manageContext && contextUsage.used >= compactAt(contextUsage, autoCompact)) {
+      if (!noCompaction && manageContext && contextUsage.used >= compactAt(contextUsage, autoCompact)) {
         beginCompaction('上下文即将用满，正在提前压缩', true);
         return;
       }
@@ -668,10 +779,62 @@ async function executeTurn({
     }
   }
 
+  function trackPendingTool(method, params) {
+    const item = params.item;
+    if (!isToolItem(item)) return;
+    const key = params.threadId + ':' + item.id;
+    if (method === 'item/started') pendingTools.add(key);
+    else if (method === 'item/completed') {
+      // A yielded PTY receipt is not process completion, including on
+      // compatible workers that label that receipt as a completed item.
+      const yielded = noCompaction && item.type === 'commandExecution' && item.processId != null &&
+        !Number.isInteger(item.exitCode) && !['failed', 'declined', 'interrupted', 'cancelled'].includes(item.status);
+      if (yielded) pendingTools.add(key);
+      else if (pendingTools.delete(key) && noCompaction &&
+          (waitingRollover || relay.error?.sessionRolloverRequired || pendingChildTerminals.has(params.threadId)) && item.type === 'commandExecution') {
+        continuationReceipts.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text:
+          '会话接续前收到的后台命令终态（已退出，请核对结果，避免重复执行）：' + JSON.stringify({
+            threadId: params.threadId, command: item.command, status: item.status,
+            exitCode: item.exitCode, output: item.aggregatedOutput,
+          }) }] });
+      }
+    }
+  }
+
+  function childHasPendingTools(threadId) {
+    return Array.from(pendingTools).some(key => key.startsWith(threadId + ':'));
+  }
+
   function notification({ method, params }) {
     if (!activeThread || !params) return;
     if (params.threadId !== activeThread) {
-      if (turnId) details.childEvent(method, params, activeThread);
+      if (turnId) {
+        // Child work may finish after the main model request reaches its limit.
+        // Retain those public receipts before retiring the old app-server.
+        if (noCompaction && knownChildren.has(params.threadId) && method === 'turn/completed') {
+          const text = (params.turn?.items || []).filter(item => item.type === 'agentMessage' && item.phase !== 'commentary')
+            .map(item => item.text || '').filter(Boolean).join('\n\n');
+          continuationReceipts.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text:
+            '会话接续前收到的子任务公开结果（来自该子任务，不代表完整工具记录或主任务完成）：' + JSON.stringify({
+              threadId: params.threadId, status: params.turn?.status, text,
+            }) }] });
+        }
+        if (noCompaction && knownChildren.has(params.threadId)) {
+          trackPendingTool(method, params);
+          if (method === 'turn/completed' && childHasPendingTools(params.threadId)) {
+            // A child may finish its model turn while its yielded PTY is
+            // still running. Keep its activity and app-server alive too.
+            pendingChildTerminals.set(params.threadId, params);
+            return;
+          }
+        }
+        details.childEvent(method, params, activeThread);
+        const deferred = pendingChildTerminals.get(params.threadId);
+        if (deferred && !childHasPendingTools(params.threadId)) {
+          pendingChildTerminals.delete(params.threadId);
+          details.childEvent('turn/completed', deferred, activeThread);
+        }
+      }
       return;
     }
     const notificationTurn = params.turnId || params.turn?.id;
@@ -684,7 +847,7 @@ async function executeTurn({
       if (params.status?.type === 'active') {
         clearTimeout(idleTimer);
         idleTimer = undefined;
-      } else if (params.status?.type === 'idle' && turnId && !userInputRequests.size && !compacting && !automaticCompaction && !idleTimer) {
+      } else if (params.status?.type === 'idle' && turnId && !userInputRequests.size && !compacting && !automaticCompaction && !waitingRollover && !idleTimer) {
         // A missing terminal notification can otherwise leave a finished
         // thread looking busy until the thirty-minute turn limit.
         idleTimer = setTimeout(() => {
@@ -720,7 +883,10 @@ async function executeTurn({
       // Compatible app-server wrappers may omit turnId on this thread-scoped
       // notification. Never accept another thread's usage or retired turns.
       if (!compacting && !automaticCompaction && (!params.turnId || params.turnId === turnId)) {
-        const usage = { used: params.tokenUsage?.last?.totalTokens, limit: params.tokenUsage?.modelContextWindow };
+        const usage = { used: params.tokenUsage?.last?.totalTokens,
+          limit: noCompaction ? contextPolicy.contextWindow : params.tokenUsage?.modelContextWindow };
+        if (noCompaction) params = { ...params, tokenUsage: { ...params.tokenUsage,
+          modelContextWindow: contextPolicy.contextWindow } };
         relayContextUsage = validContextUsage(usage) ? usage : undefined;
         // Only fresh, scoped usage may authorize another proactive recovery.
         // Repeated context errors without progress retain the single-attempt guard.
@@ -741,10 +907,17 @@ async function executeTurn({
       turnId = params.turn.id;
     }
     if (!turnId || (params.turnId || params.turn?.id) !== turnId) return;
-    if (isToolItem(params.item)) {
-      if (method === 'item/started') pendingTools.add(params.item.id);
-      else if (method === 'item/completed') pendingTools.delete(params.item.id);
+    if (noCompaction && params.item?.type === 'contextCompaction') {
+      // A compatible worker that ignores the local disable settings must not
+      // leak a summary upstream. Stop before treating its summary as task work;
+      // without a fresh ordinary request boundary, automatic replacement could
+      // omit tools the worker executed after the last captured request.
+      if (method === 'item/started') {
+        return finish(new Error('执行器未能关闭上下文压缩，已保留进度。请检查执行器设置。'), true);
+      }
+      return;
     }
+    trackPendingTool(method, params);
     if (params.item?.type === 'contextCompaction') {
       if (method === 'item/started') {
         if (!compacting) {
@@ -791,7 +964,10 @@ async function executeTurn({
       if (!method.startsWith('item/reasoning/') && params.item?.type !== 'reasoning') visibleProgress();
     }
     if (method === 'item/started' && isToolItem(params.item)) answer.beforeTool();
-    details.turnEvent(method, params);
+    // A failed model turn can coexist with a still-running PTY or child.
+    // Keep their activity live until the independent terminal notification.
+    if (!(noCompaction && (waitingRollover || relay.error?.sessionRolloverRequired) && method === 'turn/completed' &&
+        (pendingTools.size || runningAgents))) details.turnEvent(method, params);
     switch (method) {
       case 'item/plan/delta':
       case 'item/agentMessage/delta':
@@ -802,6 +978,9 @@ async function executeTurn({
         answer.itemText(params.item, method === 'item/completed');
         break;
       case 'error':
+        // Waiting is governed by the original active execution budget; late
+        // main-model reconnect notices cannot impose a shorter tool deadline.
+        if (waitingRollover) break;
         if (params.willRetry) {
           if (!userInputRequests.size && !reconnectTimer) {
             onEvent({ type: 'status', text: '正在重新连接 Codex' });
@@ -814,6 +993,9 @@ async function executeTurn({
         }
         break;
       case 'turn/completed':
+        // The main request can terminate after a relay failure has already
+        // started waiting. Its late terminal event cannot cancel that handoff.
+        if (waitingRollover && beginRollover(waitingRollover)) return;
         if (params.turn.status === 'interrupted') return finish(aborted());
         if (params.turn.status !== 'completed') {
           if (compacting || automaticCompaction) return finish(compactionFailure(params.turn.error));
@@ -834,8 +1016,11 @@ async function executeTurn({
   }
 
   const abort = () => finish(aborted(), true);
-  const relayFailure = () => finish(compacting || automaticCompaction ? compactionFailure()
-    : relay.error || new Error('模型连接中断，请稍后重试。'), true);
+  const relayFailure = () => {
+    if (noCompaction && relay.error?.sessionRolloverRequired && beginRollover()) return;
+    finish(compacting || automaticCompaction ? compactionFailure()
+      : relay.error || new Error('模型连接中断，请稍后重试。'), true);
+  };
   const relayProgress = () => {
     if (stopping) return;
     clearTimeout(idleTimer);
@@ -919,6 +1104,8 @@ async function executeTurn({
     failure.cliExit = diagnostic;
     console.warn('Codex 执行器提前退出', JSON.stringify(diagnostic));
   }
+  pauseTurnTimer();
+  if (budget) budget.remaining = turnTimeRemaining;
   clearUserInputs();
   clearTimeout(idleTimer);
   setProgressRequest?.(null);

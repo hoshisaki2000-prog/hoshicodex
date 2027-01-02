@@ -173,8 +173,8 @@ async function handle(req, res) {
     if (user.role !== 'admin') {
       if (method !== 'GET' || path !== '/api/providers') accounts.requireAdmin(user);
       if (!providers.configured()) return json(res, { providers: [], activeId: null, managed: true });
-      const { id, name, model, sessionLimit } = providers.current();
-      return json(res, { providers: [{ id, name, model, sessionLimit }], activeId: id, managed: true });
+      const { id, name, model, sessionLimit, contextPolicy } = providers.current();
+      return json(res, { providers: [{ id, name, model, sessionLimit, contextPolicy }], activeId: id, managed: true });
     }
     return json(res, await providers.handle(method, path, body));
   }
