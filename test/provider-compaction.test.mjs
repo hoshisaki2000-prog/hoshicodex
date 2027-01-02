@@ -148,7 +148,7 @@ for (const [status, code, expected] of [
   [403, 'client_not_allowed', undefined],
   [401, 'invalid_api_key', undefined],
 ]) {
-  test('native summary HTTP ' + status + '/' + code + ' preserves its safe failure category without retrying', async t => {
+  test('native summary HTTP ' + status + '/' + code + ' preserves its safe failure category with bounded session recovery', async t => {
     const f = await fixture(t, { respond: () => ({ status,
       chunks: [JSON.stringify({ error: { code, message: 'private-upstream-echo offline-test-key' } })] }) });
     const relay = await f.relay();
@@ -158,7 +158,7 @@ for (const [status, code, expected] of [
     if (expected) assert.equal(relay.error[expected], true);
     assert.equal(relay.error.compactionUnsupported, undefined);
     assert.doesNotMatch(result.text, /private-upstream-echo|offline-test-key/);
-    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests.length, expected === 'compactionSessionLimitExceeded' ? 2 : 1);
   });
 }
 
@@ -225,11 +225,12 @@ for (const path of ['/responses', '/responses/compact']) {
       assert.equal(diagnostic.upstreamCode, code);
       assert.equal(diagnostic.category, 'session_limit');
       assert.equal(diagnostic.operation, path);
-      assert.equal(logs.length, 1);
+      assert.equal(logs.length, 2);
       const log = JSON.parse(logs[0].find(value => typeof value === 'string' && value.startsWith('{')));
       assert.deepEqual(log, diagnostic);
       assert.doesNotMatch(JSON.stringify(logs), /private-|offline-test-key|Bearer|authorization|Finish the offline task|completed tool result/);
-      assert.equal(f.requests.length, 1);
+      assert.equal(f.requests.length, 2);
+      assert.notEqual(f.requests[1].headers['session-id'], f.requests[0].headers['session-id']);
       assert.deepEqual(retries, []);
     });
   }

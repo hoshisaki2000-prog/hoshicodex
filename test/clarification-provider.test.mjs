@@ -112,7 +112,12 @@ for (const protocol of ['responses', 'chat']) {
     test(protocol + ' blocks unsolicited calls during ' + (compacting ? 'a native summary' : 'tool_choice none'), async t => {
       const f = await fixture(t, protocol, 'native');
       f.relay.setContextState({ threadId: 'main', compacting, mode: 'standard' });
-      await assert.rejects(f.send(input({ none: !compacting })));
+      if (compacting) {
+        const result = await f.send(input());
+        assert.equal(result.status, 400);
+        assert.match(result.text, /只接受文本/);
+        assert.doesNotMatch(result.text, /call_command|call_native|touch forbidden/);
+      } else await assert.rejects(f.send(input({ none: true })));
       assert.match(f.relay.error.message, /只接受文本/);
       assert.equal(f.relay.failureSignal.aborted, true);
       assert.equal(f.requests.length, 1);

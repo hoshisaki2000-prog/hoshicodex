@@ -6,8 +6,8 @@ import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { Readable, Writable } from 'node:stream';
+import { finished, pipeline } from 'node:stream/promises';
 import { runTurn } from './codex-bridge.mjs';
 import { handleChat } from './chat-adapter.mjs';
 import { modelLines, responseStream, ModelStreamError } from './model-stream.mjs';
@@ -169,6 +169,35 @@ async function parseBody(stream, maxBytes) {
 
 const isEventStream = type => /^\s*text\/event-stream\s*(?:;|$)/i.test(type);
 
+function hasAssistantSummary(item) {
+  return item?.type === 'message' && item.role === 'assistant' &&
+    (item.status === undefined || item.status === 'completed') && Array.isArray(item.content) &&
+    item.content.some(part => part?.type === 'output_text' && typeof part.text === 'string' && part.text.trim());
+}
+
+function hasNativeSummary(buffer) {
+  let data = [], completed = false, text = false;
+  function inspect() {
+    if (!data.length) return;
+    const payload = data.join('\n');
+    data = [];
+    if (payload === '[DONE]') return;
+    let event;
+    try { event = JSON.parse(payload); } catch { return; }
+    if (event.type === 'response.output_item.done' && hasAssistantSummary(event.item)) text = true;
+    if (event.type === 'response.completed') {
+      completed = true;
+      if (Array.isArray(event.response?.output) && event.response.output.some(hasAssistantSummary)) text = true;
+    }
+  }
+  for (const line of buffer.toString('utf8').split(/\r?\n/)) {
+    if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+    if (!line) inspect();
+  }
+  inspect();
+  return completed && text;
+}
+
 async function compactResponse(upstream, { idleMs = 60_000, secret } = {}) {
   const failure = event => compactionError(streamError(event, { httpStatus: upstream.statusCode, secret,
     operation: '/responses/compact' }), undefined, event);
@@ -202,8 +231,12 @@ async function compactResponse(upstream, { idleMs = 60_000, secret } = {}) {
       throw failure(result);
     }
     if (!Array.isArray(result?.output) || !result.output.length || result.output.some(item =>
-      !item || typeof item !== 'object' || typeof item.type !== 'string' ||
+      !item || typeof item !== 'object' || !['message', 'reasoning', 'compaction'].includes(item.type) ||
       (item.type === 'compaction' && typeof item.encrypted_content !== 'string'))) {
+      throw new ProviderError('提供商未返回有效的上下文压缩数据，请检查接口协议。');
+    }
+    if (!result.output.some(item => hasAssistantSummary(item) ||
+        (item.type === 'compaction' && item.encrypted_content.trim()))) {
       throw new ProviderError('提供商未返回有效的上下文压缩数据，请检查接口协议。');
     }
     const response = Readable.from([Buffer.from(JSON.stringify(result))]);
@@ -252,6 +285,46 @@ function forwardedHeaders(headers, cli = false) {
     result.originator = 'codex_cli_rs';
   }
   return result;
+}
+
+const sessionHeaders = ['session-id', 'thread-id', 'conversation-id', 'session_id', 'thread_id', 'conversation_id'];
+
+// A compacted local thread retains its completed tools. Only the provider's
+// session identity changes, after a complete, tool-free summary succeeds.
+function sessionHeadersFor(headers, threadId, sessionId) {
+  const result = { ...headers };
+  for (const name of sessionHeaders) {
+    if (result[name] === threadId) result[name] = sessionId;
+  }
+  return result;
+}
+
+function canRenewSession(headers, body, threadId) {
+  const identities = sessionHeaders.map(name => headers[name]).filter(value => value !== undefined);
+  return identities.length > 0 && identities.every(value => value === threadId) &&
+    body.previous_response_id == null && body.conversation == null &&
+    body.conversation_id == null && body.session_id == null && body.thread_id == null;
+}
+
+function summaryResponse() {
+  const chunks = [];
+  let bytes = 0;
+  const response = new Writable({ write(chunk, encoding, next) {
+    bytes += chunk.length;
+    if (bytes > 16 * 1024 * 1024) return next(new ModelStreamError('上下文摘要过长，请稍后重试。'));
+    chunks.push(Buffer.from(chunk));
+    next();
+  } });
+  response.writeHead = (status, headers) => {
+    response.statusCode = status;
+    response.headers = headers;
+    return response;
+  };
+  response.body = () => Buffer.concat(chunks, bytes);
+  // Chat's adapter writes directly; an asynchronous write failure still belongs
+  // to the enclosing summary request rather than an unhandled process event.
+  response.on('error', () => {});
+  return response;
 }
 
 // Never pass accidentally echoed authorization values into Codex logs or messages.
@@ -372,6 +445,8 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
   let compactionDeadline;
   let autoCompact = 'adaptive';
   let progressSinceCompact = false;
+  let upstreamSession;
+  let sessionRecoveryAttempted = false;
   let calls;
   let onCalls;
   function reportCalls() {
@@ -458,8 +533,11 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       const mainRequest = !probe && scope === 'main' && req.url === '/v1/responses';
       const nativeSummary = !probe && contextCompacting && primaryRequest && req.url === '/v1/responses';
       compactionRequest ||= nativeSummary;
+      const privateSummary = !probe && scope === 'main' && compactionRequest;
+      let summaryCompleted = false;
       const onCompleted = () => {
-        if (primaryRequest && ((compactionRequest && handle.error?.compactionFailure) ||
+        summaryCompleted = true;
+        if (!privateSummary && primaryRequest && ((compactionRequest && handle.error?.compactionFailure) ||
             handle.error?.streamInterrupted)) handle.error = undefined;
         if (mainRequest && !contextCompacting) {
           snapshotPending = true;
@@ -540,7 +618,16 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
           content: [{type: 'input_text', text: instructions.trim()}],
         });
       }
-      const headers = forwardedHeaders(req.headers, cli);
+      const localHeaders = forwardedHeaders(req.headers, cli);
+      if (scope === 'main' && upstreamSession && !canRenewSession(localHeaders, body, mainThread)) {
+        throw new ProviderError('当前请求使用服务端上下文，无法安全接续，请新建会话。');
+      }
+      let headers = scope === 'main' && upstreamSession
+        ? sessionHeadersFor(localHeaders, mainThread, upstreamSession) : localHeaders;
+      const originalCacheKey = body.prompt_cache_key;
+      if (scope === 'main' && upstreamSession && originalCacheKey === mainThread) {
+        body.prompt_cache_key = upstreamSession;
+      }
       // A summary may spend longer prefilling a full context than an ordinary
       // request. All requests in its phase share one absolute deadline; HTTP
       // metadata, retries and repeated state snapshots never extend it.
@@ -579,55 +666,95 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
           ...(compactionRequest ? { timeoutError: summaryTimeout } : {}),
           onRetry: detail => { if (primaryRequest) retryEvents.dispatchEvent(new CustomEvent('retry', { detail })); } });
       const streamOptions = { onProgress: primaryRequest ? onProgress : undefined,
-        onFailure: event => onFailure(event, compactionRequest, primaryRequest, { httpStatus: responseStatus, secret,
-          operation: profile.protocol === 'chat' ? '/chat/completions' : '/responses' }), onCompleted,
+        onFailure: event => {
+          const error = onFailure(event, compactionRequest, primaryRequest, { httpStatus: responseStatus, secret,
+            operation: profile.protocol === 'chat' ? '/chat/completions' : '/responses' });
+          if (privateSummary) throw error;
+          return error;
+        }, onCompleted,
         idleMs: mainRequest ? 120_000 : undefined };
       const applyPolicy = nativeSummary ? summarize : send;
-      if (profile.protocol === 'chat') {
-        if (req.url !== '/v1/responses') {
-          throw Object.assign(new ProviderError('当前接口协议不支持专用上下文压缩，请使用新会话接续。'),
-            { compactionFailure: true, compactionUnsupported: true });
+      async function deliver(destination) {
+        if (profile.protocol === 'chat') {
+          if (req.url !== '/v1/responses') {
+            throw Object.assign(new ProviderError('当前接口协议不支持专用上下文压缩，请使用新会话接续。'),
+              { compactionFailure: true, compactionUnsupported: true });
+          }
+          return applyPolicy(body, stop, () => handleChat({ body, res: destination, probe, request: chatRequest, ...streamOptions }));
         }
-        return applyPolicy(body, stop, () => handleChat({ body, res, probe, request: chatRequest, ...streamOptions }));
+        async function chatRequest(payload) {
+          const upstream = await post('/chat/completions', payload);
+          const text = Readable.from(redact(upstream, secret), { objectMode: false });
+          text.statusCode = upstream.statusCode;
+          return text;
+        }
+        // The compact endpoint does not accept a service tier.
+        const compact = req.url === '/v1/responses/compact';
+        if (compact) delete body.service_tier;
+        const upstream = compact
+          ? await post('/responses/compact', body)
+          : await applyPolicy(body, stop, () => post('/responses', body));
+        if (compact) onCompleted();
+        const resultHeaders = {
+          'content-type': (upstream.headers['content-type'] || 'text/event-stream').replaceAll(secret,'[redacted]'),
+        };
+        for (const [k,v] of Object.entries(upstream.headers)) {
+          if ((k.startsWith('x-codex-') || k === 'x-request-id') && !String(v).includes(secret)) {
+            resultHeaders[k] = v;
+          }
+        }
+        destination.writeHead(upstream.statusCode, resultHeaders);
+        const source = !compact && isEventStream(resultHeaders['content-type'])
+          ? Readable.from(!probe && !nativeSummary
+            ? guardClarificationStream(responseStream(upstream, streamOptions), body)
+            : responseStream(upstream, streamOptions), { objectMode: false }) : upstream;
+        const text = Readable.from(redact(source, secret), { objectMode: false });
+        text.on('error', error => {
+          // pipeline closes the response before rejecting. Remember an upstream
+          // failure that arrived first, while ignoring errors caused by a cancel.
+          if (!stop.aborted) sourceFailure = error;
+        });
+        const textOnly = probe || (!compact && (nativeSummary || body.tool_choice === 'none'));
+        const textLimits = probe ? undefined : {
+          idleMs: streamOptions.idleMs ?? 300_000, maxBytes: 16 * 1024 * 1024,
+          toolError: '当前请求只接受文本回复，模型返回了工具调用。',
+        };
+        await pipeline(textOnly ? probeEvents(text, textLimits) : text, destination);
       }
-      async function chatRequest(payload) {
-        const upstream = await post('/chat/completions', payload);
-        const text = Readable.from(redact(upstream, secret), { objectMode: false });
-        text.statusCode = upstream.statusCode;
-        return text;
-      }
-      // The compact endpoint does not accept a service tier.
-      const compact = req.url === '/v1/responses/compact';
-      if (compact) delete body.service_tier;
-      const upstream = compact
-        ? await post('/responses/compact', body)
-        : await applyPolicy(body, stop, () => post('/responses', body));
-      if (compact) onCompleted();
-      const resultHeaders = {
-        'content-type': (upstream.headers['content-type'] || 'text/event-stream').replaceAll(secret,'[redacted]'),
-      };
-      for (const [k,v] of Object.entries(upstream.headers)) {
-        if ((k.startsWith('x-codex-') || k === 'x-request-id') && !String(v).includes(secret)) {
-          resultHeaders[k] = v;
+      let renewedSession;
+      for (;;) {
+        const destination = privateSummary ? summaryResponse() : res;
+        summaryCompleted = false;
+        try {
+          await deliver(destination);
+          if (privateSummary) {
+            await finished(destination);
+            if (!summaryCompleted) throw new ProviderError('提供商未返回完整的上下文摘要，请稍后重试。');
+            if (stop.aborted) throw stop.reason;
+            const summary = destination.body();
+            if (nativeSummary && !hasNativeSummary(summary)) {
+              throw new ProviderError('提供商未返回有效的上下文摘要，请稍后重试。');
+            }
+            if (renewedSession) upstreamSession = renewedSession;
+            if (handle.error?.compactionFailure || handle.error?.sessionTurnLimitExceeded ||
+                handle.error?.streamInterrupted) handle.error = undefined;
+            res.writeHead(destination.statusCode, destination.headers);
+            res.end(summary);
+          }
+          return;
+        } catch (error) {
+          if (!privateSummary || !cli || stop.aborted || res.headersSent || sessionRecoveryAttempted ||
+              !error.sessionTurnLimitExceeded || !canRenewSession(localHeaders, body, mainThread)) throw error;
+          // A rejected summary has not reached Codex and cannot have executed
+          // tools. Retry only this summary, once in this compaction phase.
+          sessionRecoveryAttempted = true;
+          renewedSession = randomUUID();
+          headers = sessionHeadersFor(localHeaders, mainThread, renewedSession);
+          if (originalCacheKey === mainThread) body.prompt_cache_key = renewedSession;
+        } finally {
+          if (privateSummary && !destination.destroyed) destination.destroy();
         }
       }
-      res.writeHead(upstream.statusCode, resultHeaders);
-      const source = !compact && isEventStream(resultHeaders['content-type'])
-        ? Readable.from(!probe && !nativeSummary
-          ? guardClarificationStream(responseStream(upstream, streamOptions), body)
-          : responseStream(upstream, streamOptions), { objectMode: false }) : upstream;
-      const text = Readable.from(redact(source, secret), { objectMode: false });
-      text.on('error', error => {
-        // pipeline closes the response before rejecting. Remember an upstream
-        // failure that arrived first, while ignoring errors caused by a cancel.
-        if (!stop.aborted) sourceFailure = error;
-      });
-      const textOnly = probe || (!compact && (nativeSummary || body.tool_choice === 'none'));
-      const textLimits = probe ? undefined : {
-        idleMs: streamOptions.idleMs ?? 300_000, maxBytes: 16 * 1024 * 1024,
-        toolError: '当前请求只接受文本回复，模型返回了工具调用。',
-      };
-      await pipeline(textOnly ? probeEvents(text, textLimits) : text, res);
     }
     relay().catch(error => {
       if (summaryLimit?.signal.aborted) error = summaryLimit.signal.reason;
@@ -688,6 +815,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
         }
       }
       if (threadId !== mainThread) return;
+      if (compacting === true && !contextCompacting) sessionRecoveryAttempted = false;
       if (compacting === true) compactionDeadline ??= Date.now() + 110_000;
       else compactionDeadline = undefined;
       autoCompact = mode || 'adaptive';
