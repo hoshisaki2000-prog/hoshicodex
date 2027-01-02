@@ -9,7 +9,7 @@ import {
   Image as Photo, Paperclip, Puzzle, ListChecks, Goal, UsersRound, AudioLines, Mic,
   Volume2, FlaskConical, ListTodo, FileText, ListEnd, FileDiff, MessageSquare,
   GitBranch, ThumbsUp, ThumbsDown, Share2, Quote, Maximize2, WrapText, House, CirclePause, Inbox,
-  Sparkles, NotebookPen, Bell, MessagesSquare, Infinity as InfinityIcon, Zap
+  Sparkles, NotebookPen, Bell, MessagesSquare, Infinity as InfinityIcon, Zap, Keyboard
 } from 'lucide';
 import { markdownBlocks } from './markdown-blocks.mjs';
 import { reconcileChildren } from './dom-reconcile.mjs';
@@ -27,6 +27,8 @@ import { watchViewport } from './viewport.js';
 import { fetchJSON } from './fetch-json.js';
 import { compactAt, hasFailedCompaction } from './context-policy.mjs';
 import { createUserInput } from './user-input.js';
+import { createRunningTasks } from './running-tasks.js';
+import { createKeyboardShortcuts } from './keyboard-shortcuts.js';
 
 const $ = selector => document.querySelector(selector);
 const markdownStates = new WeakMap();
@@ -49,7 +51,7 @@ const elements = {
   diff: FileDiff, message: MessageSquare, branch: GitBranch,
   good: ThumbsUp, bad: ThumbsDown, share: Share2, quote: Quote, expand: Maximize2, wrap: WrapText,
   home: House, paused: CirclePause, inbox: Inbox,
-  spark: Sparkles, memory: NotebookPen, bell: Bell, discuss: MessagesSquare, users: UsersRound,
+  spark: Sparkles, memory: NotebookPen, bell: Bell, discuss: MessagesSquare, users: UsersRound, keyboard: Keyboard,
 };
 const icon = name => createElement(elements[name], { 'aria-hidden': 'true' });
 document.querySelectorAll('[data-i]').forEach(node => node.replaceWith(icon(node.dataset.i)));
@@ -108,6 +110,15 @@ const decorateTask = bindTaskSwipe({
 });
 const details = createDetails({ $, el, icon, button, openSheet, markdown });
 const userInput = createUserInput({ api, onAnswered:id => { if (chat?.id === id) currentStream?.sync(); } });
+const renderRunningTasks = createRunningTasks({
+  root: $('#running-tasks'), el, icon,
+  focusFallback: id => {
+    if (!signedIn || chat || app.classList.contains('with-dot')) return null;
+    if (!mobile.matches) return input;
+    const row = [...$('#tasks').querySelectorAll('.task')].find(row => row.dataset.id === id);
+    return row?.querySelector('a') || $('.filters .selected');
+  },
+});
 const tools = createTools({ textOnly: () => prefs.textOnly, $, el, button, icon, openSheet, option, toast, input, resizeInput, addImages,
   runAction: name => actions[name]() });
 const prefs = createSettings({ $, el, icon, api, openSheet, option, toast, report, tools,
@@ -245,6 +256,7 @@ function showLogin(state = authState) {
   $('#toast').replaceChildren();
   $('#tasks').replaceChildren();
   $('#recent').replaceChildren();
+  renderRunningTasks([], true);
   $('#messages').replaceChildren();
   $('#images').replaceChildren();
   $('#gate').hidden = false;
@@ -835,18 +847,8 @@ function renderLists() {
   $('#pending-count').textContent = String(pending.length);
   const pendingList = $('#pending-tasks');
   if (pendingList) fillList(pendingList,pending,empty.needsInput);
-  const cards = $('#running-tasks');
-  cards.hidden = mobile.matches || !prefs.local.liveTasks || !lists.running.length || !!chat;
-  cards.replaceChildren();
-  if (!cards.hidden) {
-    for (const task of prioritize(lists.running)) {
-      const link = el('a','live-task');
-      link.href = '#/' + task.id;
-      link.append(icon(task.pendingInput ? 'message' : 'pulse'),el('span','',task.title),
-        el('small','',task.queue?.length ? task.queue.length + ' 条排队' : task.activity || '进行中'),icon('right'));
-      cards.append(link);
-    }
-  }
+  renderRunningTasks(prioritize(lists.running),
+    mobile.matches || !prefs.local.liveTasks || !lists.running.length || !!chat);
   const filters = $('.filters');
   for (const [index,b] of [...filters.children].entries()) {
     const selected = b.dataset.filter === filter;
@@ -1202,8 +1204,13 @@ const actions = {
   effort: prefs.effortMenu, permission: () => tools.mode === 'plan' ? toast('方案模式只读，退出该模式后可调整权限') : prefs.permissionMenu(),
   archive: () => search('archived'), switch: () => search('switch'),
   find: () => search('thread'),
-  back: () => home(), more: () => chat && chatMenu(chat)
+  back: () => home(), more: () => chat && chatMenu(chat), shortcuts: () => shortcuts.open(),
 };
+const shortcuts = createKeyboardShortcuts({
+  app, mobile, isSignedIn: () => signedIn,
+  isBlocked: () => dialog.open || $('#settings').open || $('#add-menu').open,
+  actions, openSheet, sheet, el, canFind: () => !!chat,
+});
 app.addEventListener('click', action(e => {
   const b = e.target.closest('button');
   if (!b) return;
@@ -1224,12 +1231,7 @@ document.onkeydown = e => {
     if (app.classList.contains('writing')) collapseEditor();
     else app.classList.remove('open');
   }
-  if (!e.metaKey && !e.ctrlKey) return;
-  if (e.key.toLowerCase() === 'b' && !mobile.matches) { e.preventDefault(); toggleSidebar(); }
-  if (e.key === ',') { e.preventDefault(); prefs.open(); }
-  if (e.key.toLowerCase() === 'k') { e.preventDefault(); search(); }
-  if (chat && e.key.toLowerCase() === 'f') { e.preventDefault(); search('thread'); }
-  if (e.key.toLowerCase() === 'o' && e.shiftKey) { e.preventDefault(); home(true); }
+  shortcuts.handle(e);
 };
 
 
