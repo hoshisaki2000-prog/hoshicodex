@@ -62,6 +62,15 @@ const input = $('#prompt');
 const composer = $('#composer');
 const dock = $('#dock');
 const send = $('#send');
+let composerFocus;
+document.addEventListener('focusin', event => {
+  composerFocus = composer.contains(event.target) ? event.target : null;
+});
+composer.addEventListener('focusout', event => {
+  // A breakpoint can hide the old container before its media callback runs.
+  // Forget normal blurs, but retain focus lost only because that layout hid it.
+  if (event.relatedTarget || event.target.getClientRects().length) composerFocus = null;
+});
 initSidebar({ app, side: $('#side'), main: app.querySelector('main'), mobile });
 let signedIn = false;
 let authState = {};
@@ -355,7 +364,12 @@ function modeMenu() {
 }
 function moveComposer() {
   const parent = !mobile.matches && !chat ? $('#center-slot') : dock;
-  if (parent !== composer.parentElement) parent.append(composer);
+  if (parent !== composer.parentElement) {
+    const focused = composer.contains(document.activeElement) ? document.activeElement :
+      document.activeElement === document.body ? composerFocus : null;
+    parent.append(composer);
+    focused?.focus({ preventScroll: true });
+  }
   resizeInput();
 }
 

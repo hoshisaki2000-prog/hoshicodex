@@ -210,6 +210,13 @@ export function revealMessage(row, term) {
       break;
     }
   }
+  // A match can live inside folded Markdown disclosures. Their first summary
+  // stays visible while folded, so only reveal ancestors hiding the target.
+  for (let ancestor = target.parentElement; ancestor; ancestor = ancestor.parentElement) {
+    if (ancestor.tagName === 'DETAILS' && !ancestor.querySelector(':scope > summary')?.contains(target)) {
+      ancestor.open = true;
+    }
+  }
   target.scrollIntoView({block:target === content ? 'start' : 'center',inline:'nearest'});
   if (target === content) {
     row.classList.add('message-found');
