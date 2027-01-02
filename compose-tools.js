@@ -62,10 +62,18 @@ export function createTools({ textOnly = () => false, $, el, button, icon, openS
   function displayFiles() {
     $('#documents').replaceChildren(...files.map((file, index) => {
       const row = el('div','file-row');
-      row.append(fileButton(file),button('x','移除 ' + file.name,() => {
+      const remove = button('x','移除 ' + file.name, event => {
+        // Rebuilding the tokens detaches the clicked button. Keep keyboard
+        // deletion continuous, while an explicit pointer click keeps its
+        // normal focus behavior instead of stealing focus elsewhere.
+        const keyboardFocus = event.detail === 0 && document.activeElement === remove;
         files.splice(index,1);
         displayFiles();
-      }));
+        if (!keyboardFocus) return;
+        const next = $('#documents').children[Math.min(index,files.length - 1)]?.lastElementChild;
+        (next || input)?.focus();
+      });
+      row.append(fileButton(file),remove);
       return row;
     }));
     resizeInput();
