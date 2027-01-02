@@ -119,9 +119,14 @@ export function upstreamError(status, detail) {
   if (status === 402) return new ProviderError('账户余额不足，请检查提供商的计费设置。');
   if (status === 404) return new ProviderError('接口或模型不存在，请核对地址、协议与模型。');
   if (status === 429) {
-    const error = new ProviderError('提供商请求受限，请稍后重试或检查额度。');
-    error.retryable = ![detail?.error?.code, detail?.error?.type].some(value =>
+    const quotaExceeded = [detail?.error?.code, detail?.error?.type].some(value =>
       ['insufficient_quota', 'quota_exceeded', 'billing_hard_limit_reached', 'usage_limit_reached'].includes(value));
+    const error = new ProviderError(quotaExceeded
+      ? '提供商可用额度不足，请检查余额或用量上限后继续。'
+      : '提供商暂时限流，已保留收到的内容，请稍后继续。');
+    error.retryable = !quotaExceeded;
+    if (quotaExceeded) error.quotaExceeded = true;
+    else error.rateLimited = true;
     return error;
   }
   if (status === 400 || status === 422) {
@@ -138,7 +143,8 @@ function streamError(event) {
   const detail = event?.error || event?.response?.error || {};
   const code = detail.code || detail.type;
   const status = Number(detail.status || event?.status) ||
-    (/rate_limit|too_many_requests/.test(code) ? 429 : /server_error|overloaded|temporarily_unavailable/.test(code) ? 503 : 400);
+    (/rate_limit|too_many_requests|insufficient_quota|quota_exceeded|billing_hard_limit_reached|usage_limit_reached/.test(code)
+      ? 429 : /server_error|overloaded|temporarily_unavailable/.test(code) ? 503 : 400);
   return upstreamError(status, { error: detail });
 }
 
