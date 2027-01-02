@@ -223,6 +223,13 @@ dialog::backdrop { background: #11131847; }
 #sheet .field input { height: 44px; }
 #sheet .primary { margin: 8px 6px 0; width: calc(100% - 12px); height: 45px; }
 #sheet .note { padding: 8px 10px 13px; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
+.keyboard-shortcuts { margin: 0; padding: 0 10px; }
+.keyboard-shortcut { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 14px; padding: 12px 0; }
+.keyboard-shortcut + .keyboard-shortcut { border-top: 1px solid var(--line); }
+.keyboard-shortcut dt { min-width: 0; font-size: 14px; }
+.keyboard-shortcut dt small { display: block; color: var(--muted); font-size: 12px; }
+.keyboard-shortcut dd { margin: 0; }
+.keyboard-shortcut kbd { display: inline-block; margin: 0; padding: 3px 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--hover); color: var(--text); white-space: nowrap; }
 #sheet .separator { height: 1px; background: var(--line); margin: 8px 11px; }
 #sheet .preview { display: block; width: 100%; max-height: 65dvh; object-fit: contain; border-radius: 12px; }
 #toast { position: fixed; bottom: calc(34px + var(--bottom)); left: 50%; transform: translateX(-50%); z-index: 20; width: max-content; max-width: 88%; background: #202023; color: white; padding: 11px 18px; border-radius: 14px; font-size: 14px; box-shadow: var(--shadow); }
