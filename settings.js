@@ -58,6 +58,9 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   let local = {...defaults};
   let page;
   let editing = false;
+  let renderedPage;
+  let subpageFocus;
+  let actionFocus;
   let listPosition = 0;
   let generation = 0;
   let version = 0;
@@ -240,10 +243,18 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   async function perform(button, fn) {
     if (button.disabled) return;
     const before = generation;
+    const previousFocus = actionFocus;
+    // Disabling a focused button blurs it before a synchronous page change.
+    actionFocus = document.activeElement === button ? button : null;
     button.disabled = true;
     button.setAttribute('aria-busy','true');
     pending++;
-    try { await fn(); }
+    try {
+      let result;
+      try { result = fn(); }
+      finally { actionFocus = previousFocus; }
+      await result;
+    }
     catch (error) {
       if (error.status !== 401 && before === generation) {
         if (panel.open) notify(error.message,true);
@@ -374,15 +385,22 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
         const result = el('button','prefs-hit');
         result.append(source.querySelector('svg').cloneNode(true),label(hit,hit === name ? '' : name),icon('right'));
         result.onclick = () => {
+          const restoreFocus = document.activeElement === query || result.contains(document.activeElement);
           query.blur();
           clearSearch();
           source.click();
           const target = Array.from(content.querySelectorAll('[data-setting],.group-title,button'))
             .find(node => (node.dataset.setting || node.textContent) === hit);
-          if (!target) return;
-          target.scrollIntoView({block:'center'});
-          target.classList.add('prefs-found');
-          setTimeout(() => target.classList.remove('prefs-found'),1700);
+          if (target) {
+            target.scrollIntoView({block:'center'});
+            target.classList.add('prefs-found');
+            setTimeout(() => target.classList.remove('prefs-found'),1700);
+          }
+          if (restoreFocus && document.activeElement === document.body) {
+            const control = target?.matches('button,input,select,textarea') ? target :
+              target?.querySelector('button,input,select,textarea');
+            (control || (compact.matches ? back : nav.querySelector('[data-tab="' + page + '"]')))?.focus({preventScroll:true});
+          }
         };
         results.append(result);
       }
@@ -396,7 +414,10 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   query.oninput = searchSettings;
   query.onkeydown = event => {
     if (event.isComposing) return;
-    if (event.key === 'Enter') results.querySelector('button')?.click();
+    if (event.key === 'Enter' && results.querySelector('button')) {
+      event.preventDefault();
+      results.querySelector('button').click();
+    }
     if (event.key === 'Escape' && query.value) {
       event.preventDefault();
       clearSearch();
@@ -408,6 +429,16 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
   };
 
   function header(title, subpage = false) {
+    const focused = actionFocus || document.activeElement;
+    const displaced = panel.open && panel.contains(focused) && focused.getClientRects().length ? focused : null;
+    const previousPage = renderedPage;
+    const restore = editing && !subpage && page === previousPage ? subpageFocus : null;
+    if (subpage && !editing) {
+      subpageFocus = content.contains(focused) ? {
+        label:focused.getAttribute('aria-label'), text:focused.textContent,
+      } : null;
+    } else if (!subpage) subpageFocus = null;
+    renderedPage = page;
     updates.close();
     const returning = !page || (editing && !subpage);
     if (subpage && !editing) listPosition = content.scrollTop;
@@ -427,6 +458,23 @@ export function createSettings({ $, el, icon, api, openSheet, option, toast, rep
     }
     for (const b of panel.querySelectorAll('[data-tab]')) {
       b.setAttribute('aria-current',String(b.dataset.tab === page));
+    }
+    if (displaced) {
+      const current = generation;
+      // Views populate after header(); preserve any focus taken in the meantime.
+      queueMicrotask(() => {
+        if (current !== generation || !panel.open ||
+            ![document.body,displaced].includes(document.activeElement)) return;
+        if (displaced.isConnected && displaced.getClientRects().length && !displaced.disabled) return;
+        const controls = [...content.querySelectorAll('input:not([type="hidden"]),textarea,select,button')]
+          .filter(node => !node.disabled && node.getClientRects().length);
+        const original = restore && controls.find(node => restore.label ?
+          node.getAttribute('aria-label') === restore.label : node.textContent === restore.text);
+        const target = compact.matches && !page ? nav.querySelector('[data-tab="' + previousPage + '"]') :
+          original || (subpage ? controls[0] : null) ||
+          (compact.matches ? back : controls[0] || nav.querySelector('[data-tab="' + page + '"]'));
+        target?.focus({preventScroll:true});
+      });
     }
   }
   function open(tab = compact.matches ? '' : 'providers') {

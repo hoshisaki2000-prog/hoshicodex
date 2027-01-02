@@ -5,6 +5,26 @@ export const modes = {
   team: { title: '多智能体', hint: '邀请子智能体协作', placeholder: '描述需要分工协作的任务' },
 };
 
+export function renderImageAttachments({ container, uploads, input, el, button, onChange }) {
+  container.replaceChildren(...uploads.map((data,index) => {
+    const wrap = el('div');
+    const img = el('img');
+    img.src = data;
+    img.alt = '待发送图片 ' + (index+1);
+    const remove = button('x','移除图片',event => {
+      // Match text attachments: continue keyboard deletion without moving pointer focus.
+      const keyboardFocus = event.detail === 0 && document.activeElement === remove;
+      uploads.splice(index,1);
+      onChange();
+      if (!keyboardFocus) return;
+      const next = container.children[Math.min(index,uploads.length - 1)]?.lastElementChild;
+      (next || input).focus();
+    });
+    wrap.append(img,remove);
+    return wrap;
+  }));
+}
+
 export function createTools({ textOnly = () => false, $, el, button, icon, openSheet, option, toast, input, resizeInput, addImages, runAction }) {
   const menu = $('#add-menu');
   const dialog = $('#dialog');

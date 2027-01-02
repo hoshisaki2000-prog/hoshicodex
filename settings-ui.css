@@ -1,7 +1,7 @@
 #settings .prefs-profile,
 #settings .prefs-value { display: none; }
 #settings .prefs-nav { overflow-y: auto; }
-#settings .prefs-group { display: grid; flex-shrink: 0; }
+#settings .prefs-group { display: grid; grid-template-columns: minmax(0,1fr); flex-shrink: 0; }
 #settings .prefs-nav .prefs-group button > svg,
 #settings .prefs-hit > svg {
   box-sizing: border-box;
