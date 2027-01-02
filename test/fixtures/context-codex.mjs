@@ -31,7 +31,7 @@ async function turn(request, compact) {
           ...(message.params?.turn ? { turn: { id, ...message.params.turn } } : {}) } });
         if (message.method === 'turn/completed' || (compact && scenario.startsWith('standalone') && message.method === 'thread/compacted')) finished = true;
       }
-      if (finished) return;
+      if (finished && scenario !== 'wait-child-rollover') return;
       path = '/continue';
     }
   } catch { /* The controller or EOF ends this offline turn. */ }

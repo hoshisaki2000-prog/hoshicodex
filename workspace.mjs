@@ -153,6 +153,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     })) : [];
     const activity = job ? job.message.activity || (job.message.text ? '正在回复' : '正在处理') : undefined;
     return { id, title, pinned: !!pinned, archived: !!archived, updatedAt, running: !!job,
+      ...(job?.message.details.contextPolicy ? { contextPolicy: job.message.details.contextPolicy } : {}),
       pendingInput: job?.userInput?.requestId || null, activity, queue, changes };
   }
 
@@ -361,7 +362,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       if (controller.signal.aborted && event.type !== 'details') return;
       if (event.type === 'pulse') {
         job.lastProgress = Date.now();
-        if (job.source !== 'compact' && !job.userInput) phase(event.source);
+        if (!['compact','rollover'].includes(job.source) && !job.userInput) phase(event.source);
         return;
       }
       if (event.type === 'userInput') {
@@ -377,6 +378,17 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         job.lastProgress = Date.now();
       } else if (event.type === 'calls') {
         message.details.calls = event.calls;
+      } else if (event.type === 'rollover') {
+        phase('rollover');
+        message.details.rollovers = [...(message.details.rollovers || []).slice(-19),
+          { at: Date.now(), reason: event.reason }];
+      } else if (event.type === 'rolledOver') {
+        const latest = message.details.rollovers?.at(-1);
+        if (latest) latest.endedAt = Date.now();
+        delete message.details.usage;
+        message.details.calls = { count: 0, estimated: false };
+        phase('waiting');
+        job.lastProgress = Date.now();
       } else if (event.type === 'compaction') {
         phase('compact');
         const history = message.details.compactions || [];
@@ -388,7 +400,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         job.lastProgress = Date.now();
       } else if (event.type === 'thread') {
         db.prepare('UPDATE chats SET threadId = ? WHERE id = ?').run(event.threadId, id);
-        message.canCompact = true;
+        message.canCompact = message.details.contextPolicy?.mode !== 'rollover';
         message.activity = '正在等待模型响应';
         phase('waiting');
       } else if (event.type === 'delta') {
@@ -401,8 +413,9 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         if (/重新连接 Codex|上游暂时不可用|提供商暂时限流/.test(event.text) && job.source !== 'compact' && !job.userInput) phase('retry');
         else if (event.text === '正在等待模型继续' || event.text === '准备接续任务') phase('waiting');
       } else if (event.type === 'details') {
-        const { policy, persistence, providerId, compactions, calls, userInput, readOnly, interruption } = message.details;
-        message.details = { ...event.details, policy, persistence, providerId, compactions, calls, userInput, readOnly, interruption };
+        const { policy, persistence, providerId, compactions, rollovers, contextPolicy, calls, userInput, readOnly, interruption } = message.details;
+        message.details = { ...event.details, policy, persistence, providerId, compactions, rollovers,
+          contextPolicy, calls, userInput, readOnly, interruption };
       } else if (event.type === 'persistence') {
         message.details.persistence = event.value;
       } else if (event.type === 'notice') {
@@ -532,7 +545,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       if (jobs.size >= limit) throw new ApiError(429, '当前账号最多同时运行 ' + limit + ' 个任务，请等待任务完成后再试。');
     }
     const provider = providers.current();
-    if (['apiKey', 'provider', 'openRelay', 'codexHome', 'home'].some(field => Object.hasOwn(body, field))) {
+    if (['apiKey', 'provider', 'openRelay', 'codexHome', 'home', 'contextPolicy', 'contextPolicies'].some(field => Object.hasOwn(body, field))) {
       throw new ApiError(403, 'API 和模型由管理员统一配置。');
     }
     if (Object.entries({ providerId: provider.id, model: provider.model,
@@ -569,6 +582,9 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     options.readOnly ||= preferences().readOnly;
     const policy = { effort: options.effort, fastMode: options.fastMode };
     options.provider = providers.current({ ...policy, onPolicyNotice: text => job.onEvent({ type: 'notice', text }) });
+    if (options.compactFirst && options.provider.contextPolicy?.mode === 'rollover') {
+      throw new ApiError(409, '当前模型已关闭上下文压缩，请直接继续任务。');
+    }
     const id = chat?.id || randomUUID();
     // Read only this account's current chat, before inserting the new prompt.
     // Root CLI sessions are kept by the root worker, separately from sandbox
@@ -600,7 +616,8 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     const createdAt = Date.now();
     const message = {
       id: randomUUID(), role: 'assistant', text: '', images: [], files: [], status: 'running',
-      mode: options.mode, details: { policy, providerId: options.provider.id },
+      mode: options.mode, details: { policy, providerId: options.provider.id,
+        contextPolicy: options.provider.contextPolicy || { mode: 'compact', contextWindow: null } },
       activity: textOnly ? '纯对话模式：正在连接模型' : context === 'admin-root' ? '正在连接管理员执行服务' : '正在连接 Codex',
       createdAt, model: options.provider.model, provider: options.provider.name,
     };
@@ -856,8 +873,10 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       // Missing usage in the latest assistant snapshot can mean compaction
       // cleared it. Older snapshots belong to the retired context window.
       const last = messages.findLast(message => message.role === 'assistant')?.details;
+      const contextPolicy = job?.message.details.contextPolicy || (providers.configured()
+        ? providers.current().contextPolicy : null) || { mode: 'compact', contextWindow: null };
       return json(res, { chat: { ...publicChat(chat), usage: last?.usage || null, calls: last?.calls,
-        canCompact: Boolean(chat.threadId) }, messages });
+        contextPolicy, canCompact: Boolean(chat.threadId) && contextPolicy.mode !== 'rollover' }, messages });
     }
     if (method === 'PATCH') return json(res, patchChat(chat, body));
     if (method === 'DELETE') {

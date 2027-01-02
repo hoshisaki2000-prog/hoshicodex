@@ -27,7 +27,7 @@ async function fixture(t, protocol, reject = () => null, respond) {
           ? JSON.stringify({choices:[{ message:{ content:'ok' }, finish_reason:'stop' }]})
           : compact ? JSON.stringify({ output: [{ type: 'message', role: 'assistant',
               content: [{ type: 'output_text', text: 'Offline compacted context.' }] }] })
-          : 'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n';
+          : 'data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Offline response."}]}]}}\n\n';
         const response = respond?.(body) || Readable.from([Buffer.from(failure ? JSON.stringify(failure) : result)]);
         response.statusCode = failure?.status || 200;
         response.headers = { 'content-type': compact ? 'application/json' : 'text/event-stream' };

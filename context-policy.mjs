@@ -11,10 +11,11 @@ export function hasFailedCompaction(message) {
 }
 
 export function compactAt(usage, mode) {
-  return Math.max(1, Math.floor(usage.limit * (mode === 'early' ? 0.65 : 0.85)));
+  return Math.max(1, Math.floor(usage.limit * (mode === 'rollover' ? 0.8 : mode === 'early' ? 0.65 : 0.85)));
 }
 
 export function compactAfterCalls(mode, limit = defaultSessionLimit) {
+  if (mode === 'rollover') return Math.max(1, limit - 1);
   if (mode === 'standard') return null;
   return Math.floor(limit * (mode === 'early' ? 0.5 : 0.75));
 }

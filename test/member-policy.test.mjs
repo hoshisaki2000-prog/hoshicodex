@@ -15,12 +15,13 @@ function fixture(t) {
   const waiters = [];
   let model = 'administrator-model-one';
   let providerId = 'managed-provider';
+  let contextPolicy = { mode: 'compact', contextWindow: null };
   const providers = {
     configured: () => false, // Keep the independent Dot scheduler offline.
     current(policy) {
       const selected = model;
       return { id: providerId, name: 'Shared provider', model: selected,
-        baseUrl: 'https://provider.example/v1', protocol: 'responses', policy,
+        baseUrl: 'https://provider.example/v1', protocol: 'responses', policy, contextPolicy,
         isCurrent: () => model === selected };
     },
   };
@@ -69,6 +70,7 @@ function fixture(t) {
     rmSync(base, { recursive: true, force: true });
   });
   return { open, calls, setModel(value) { model = value; }, setProviderId(value) { providerId = value; },
+    setContextPolicy(value) { contextPolicy = value; },
     async call(index) {
       while (!calls[index]) await new Promise(resolve => waiters.push(resolve));
       return calls[index];
@@ -79,6 +81,35 @@ function fixture(t) {
 const send = (account, prompt, extra = {}) => account.request('send', { requestId: randomUUID(), prompt, ...extra });
 const patch = (account, body) => account.request('preferences', body, 'PATCH');
 const policy = value => ({ effort: value.effort, fastMode: value.fastMode });
+
+test('managed no-compaction policy and rollover history survive snapshots without accepting member overrides', async t => {
+  const f = fixture(t);
+  const managed = { mode: 'rollover', contextWindow: 128000 };
+  f.setContextPolicy(managed);
+  const alice = f.open('rollover-member');
+  for (const override of [{ contextPolicy: { mode: 'compact' } }, { contextPolicies: [] }]) {
+    await assert.rejects(send(alice, 'override', override), { status: 403 });
+  }
+  await assert.rejects(send(alice, 'compact anyway', { compactFirst: true }), { status: 409 });
+  const { id } = await send(alice, 'continue the authorized task');
+  const task = await f.call(0);
+  assert.deepEqual(task.turn.provider.contextPolicy, managed);
+  task.turn.onEvent({ type: 'thread', threadId: 'old-thread' });
+  task.turn.onEvent({ type: 'rollover', reason: '正在保留进度接续新会话' });
+  task.turn.onEvent({ type: 'thread', threadId: 'new-thread' });
+  task.turn.onEvent({ type: 'rolledOver' });
+  task.turn.onEvent({ type: 'details', details: { activity: [{ seq: 1, kind: 'command', status: 'completed' }] } });
+  f.setContextPolicy({ mode: 'compact', contextWindow: null });
+  const current = await alice.request('chats/' + id);
+  assert.deepEqual(current.chat.contextPolicy, managed, 'a running task keeps its selected policy');
+  assert.equal(current.chat.canCompact, false);
+  assert.deepEqual(current.messages.at(-1).details.contextPolicy, managed);
+  assert.equal(current.messages.at(-1).details.rollovers.length, 1);
+  assert.ok(current.messages.at(-1).details.rollovers[0].endedAt);
+  assert.equal(current.messages.at(-1).details.activity[0].status, 'completed');
+  await alice.request('chats/' + id + '/stop', {});
+  assert.deepEqual((await alice.request('chats/' + id)).messages.at(-1).details.contextPolicy, managed);
+});
 
 test('the default two-task limit counts each account independently and releases stopped slots', { timeout: 5000 }, async t => {
   const f = fixture(t);

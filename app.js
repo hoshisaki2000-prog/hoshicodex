@@ -593,6 +593,9 @@ function watch(id) {
     lastSnapshot = performance.now();
     const follow = prefs.local.autoScroll && nearEnd();
     messages[messages.length - 1] = message;
+    const contextPolicyChanged = message.details.contextPolicy &&
+      JSON.stringify(message.details.contextPolicy) !== JSON.stringify(chat.contextPolicy);
+    if (message.details.contextPolicy) chat.contextPolicy = message.details.contextPolicy;
     if (JSON.stringify(message.details.changes) !== JSON.stringify(previous.details.changes)) {
       const counts = {added:0,removed:0};
       for (const change of message.details.changes || []) {
@@ -601,7 +604,7 @@ function watch(id) {
       }
       updateChanges(message.details.changes?.length ? counts : null);
     }
-    if (JSON.stringify(message.details.usage ?? null) !== JSON.stringify(chat.usage ?? null) ||
+    if (contextPolicyChanged || JSON.stringify(message.details.usage ?? null) !== JSON.stringify(chat.usage ?? null) ||
         message.details.calls?.count !== chat.calls?.count) {
       chat.usage = message.details.usage;
       chat.calls = message.details.calls;
@@ -610,7 +613,7 @@ function watch(id) {
     const row = $('#messages').lastElementChild;
     // Keep progress buttons in place while the final answer streams. Replacing
     // a button between touchstart and touchend can swallow the tap on phones.
-    const sameSteps = message.status === 'running' && ['activity','agents','steps','changes','policy','persistence','compactions','userInput'].every(
+    const sameSteps = message.status === 'running' && ['activity','agents','steps','changes','policy','persistence','compactions','rollovers','userInput'].every(
       key => JSON.stringify(previous.details[key]) === JSON.stringify(message.details[key])
     );
     if (sameSteps) {
@@ -629,6 +632,11 @@ function watch(id) {
       const answer = row.querySelector(':scope > .text');
       const question = row.querySelector(':scope > .user-input');
       const updated = makeMessage(message, messages.length - 1, answer, question);
+      for (const disclosure of row.querySelectorAll(':scope > .context-history[open]')) {
+        const retained = [...updated.querySelectorAll(':scope > .context-history')]
+          .find(item => item.dataset.history === disclosure.dataset.history);
+        if (retained) retained.open = true;
+      }
       const nodes = [...updated.childNodes].map(node => node === updated.answerAnchor ? answer :
         node === updated.userInputAnchor ? question : node);
       reconcileChildren(row, nodes);
@@ -858,13 +866,25 @@ function renderLists() {
   }
 }
 
+function currentContextPolicy() {
+  if (prefs.textOnly) return {mode:'compact',contextWindow:null};
+  return chat?.running && chat.contextPolicy ? chat.contextPolicy : prefs.contextPolicy;
+}
+
+function currentContextUsage() {
+  const policy = currentContextPolicy();
+  return chat?.usage && policy.mode === 'rollover' ? { ...chat.usage, limit: policy.contextWindow } : chat?.usage;
+}
+
 function updateInfo() {
-  const usage = chat?.usage;
+  const usage = currentContextUsage();
   const status = $('#usage');
   const waiting = $('#waiting');
   const count = chat?.queue?.length || 0;
   waiting.hidden = !count;
   if (count) waiting.replaceChildren(icon('queue'),count+' 条排队',icon('chevron'));
+  const rollover = currentContextPolicy().mode === 'rollover';
+  if (rollover) compactNext.delete(chat?.id);
   const pending = compactNext.has(chat?.id);
   status.hidden = !(pending || (prefs.local.showUsage && (usage?.used || chat?.calls?.count)));
   if (!status.hidden) {
@@ -879,7 +899,8 @@ function updateInfo() {
     ring.style.setProperty('--used',Math.min(percent ?? callsPercent,100)+'%');
     status.dataset.percent = pending ? '待整理' : percent === null ? callLabel : percent+'%';
     const nearCalls = calls?.threshold && calls.count >= calls.threshold;
-    status.classList.toggle('near-limit', pending || nearCalls || (percent !== null && usage.used >= compactAt(usage, prefs.autoCompact)));
+    const tokenThreshold = rollover ? Math.floor(usage?.limit*0.8) : usage && compactAt(usage,prefs.autoCompact);
+    status.classList.toggle('near-limit', pending || nearCalls || (percent !== null && usage.used >= tokenThreshold));
     status.replaceChildren(ring,el('span','usage-label',text));
     status.setAttribute('aria-label',text + '，查看上下文用量');
   }
@@ -890,8 +911,9 @@ function updateInfo() {
 }
 $('#usage').onclick = () => {
   const id = chat?.id;
-  const usage = chat?.usage;
+  const usage = currentContextUsage();
   if (!id) return;
+  const rollover = currentContextPolicy().mode === 'rollover';
   openSheet('上下文窗口');
   const count = usage?.used.toLocaleString();
   const limit = usage?.limit?.toLocaleString();
@@ -904,7 +926,7 @@ $('#usage').onclick = () => {
   }
   const calls = chat.calls;
   if (calls) {
-    const next = calls.threshold ? ' · '+calls.threshold+' 次时整理' : ' · 标准模式';
+    const next = calls.threshold ? ' · '+calls.threshold+(rollover ? ' 次时接续新会话' : ' 次时整理') : ' · 标准模式';
     sheet.append(el('p','note','本段主会话调用 '+(calls.estimated ? '约 ' : '')+calls.count+' 次'+next));
     if (calls.threshold) {
       const bar = el('progress','context-progress');
@@ -913,11 +935,12 @@ $('#usage').onclick = () => {
       bar.setAttribute('aria-label','主会话调用次数');
       sheet.append(bar);
     }
-    sheet.append(el('p','note','从上次整理起统计模型请求，包含重试。'+
+    sheet.append(el('p','note',(rollover ? '从本次会话开始统计模型请求，包含重试。' : '从上次整理起统计模型请求，包含重试。')+
       (calls.estimated ? '升级前的部分按历史记录估算。' : '')+'提供商可能另有计数规则。'));
   }
+  if (rollover) sheet.append(el('p','note','当前模型使用不压缩模式。达到窗口约 80% 或会话调用上限前，会保留任务进展并接续新会话，页面对话和工作区继续保留。'));
   const pending = compactNext.has(id);
-  if (pending || (!chat.running && chat.canCompact && !prefs.textOnly)) {
+  if (!rollover && (pending || (!chat.running && chat.canCompact && !prefs.textOnly))) {
     sheet.append(el('p','note','整理时，Codex 会先总结较早的内容，再处理你的下一条消息。完整聊天记录仍可查看。'));
     option('history',pending ? '取消发送前整理' : '下次发送前整理上下文',() => {
       if (pending) compactNext.delete(id);
@@ -1378,6 +1401,7 @@ function activityLabel(message) {
   const label = activity || (message.text ? '正在回复' : '正在处理');
   if (!live) return label;
   if (live.source === 'compact') return message.details.compactions?.at(-1)?.reason || '正在整理上下文';
+  if (live.source === 'rollover') return '正在接续新会话';
   if (live.source === 'retry') return label;
   if (live.idleMs >= 15000) {
     const state = live.source === 'tool' ? '等待工具返回' : '等待新进展';
@@ -1412,15 +1436,28 @@ async function askProgress(id, messageId, ask) {
 }
 
 function taskStatus(row, message) {
-  const { policy, persistence, compactions } = message.details;
+  const { policy, persistence, compactions, rollovers } = message.details;
   if (compactions?.length && (message.status !== 'running' || compactions.some(item => item.endedAt))) {
     const history = el('details','context-history');
+    history.dataset.history = 'compactions';
     const items = compactions.filter(item => item.endedAt || message.status !== 'running');
     history.append(el('summary','',items.length === 1 ? '上下文整理记录' : '上下文整理记录 · '+items.length+' 次'));
     for (const item of items) {
       const time = new Date(item.at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
       const result = item.failedAt ? '失败 · '+item.error : item.endedAt ? '耗时 '+duration(item.endedAt-item.at) : '未完成';
       history.append(el('p','',time+' · '+item.reason+' · '+result));
+    }
+    row.append(history);
+  }
+  if (rollovers?.length) {
+    const history = el('details','context-history');
+    history.dataset.history = 'rollovers';
+    const completed = rollovers.filter(item => item.endedAt).length;
+    const pending = message.status === 'running' ? '正在接续' : '接续未完成';
+    history.append(el('summary','','已接续新会话 '+completed+' 次'+(completed < rollovers.length ? ' · '+pending : '')));
+    for (const item of rollovers) {
+      const time = new Date(item.at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+      history.append(el('p','',time+' · '+item.reason+' · '+(item.endedAt ? '已接续' : pending)));
     }
     row.append(history);
   }
@@ -1580,7 +1617,7 @@ function resumeOptions(message) {
   openSheet('从中断处继续');
   if (last) {
     const names = { starting:'启动任务', waiting:'等待响应', model:'模型生成', tool:'执行工具',
-      reply:'输出回复', compact:'整理上下文', retry:'重新连接' };
+      reply:'输出回复', compact:'整理上下文', rollover:'接续新会话', retry:'重新连接' };
     sheet.append(el('p','note','上次停在「'+(names[last.source] || '处理中')+'」，距当时最后进展 '+duration(last.idleMs)+'。'));
   }
   const prompt = '请先核对已有进展，从中断处继续完成上一项任务，避免重复执行已完成的操作。';
@@ -1596,7 +1633,7 @@ function resumeOptions(message) {
     option('message','换新会话继续',() => resume(false,true));
   }
   option('arrowRight','直接继续',() => resume(false));
-  if ((chat.canCompact || message.canCompact) && !prefs.textOnly) {
+  if ((chat.canCompact || message.canCompact) && !prefs.textOnly && prefs.contextPolicy.mode !== 'rollover') {
     option('history','整理上下文后继续',() => resume(true));
   }
 }
@@ -1779,6 +1816,7 @@ function clearSubmitted(body, original) {
 async function submit(text, images, clear = true, files = tools.files, mode = tools.mode,
   { compactFirst = compactNext.has(chat?.id), resumeFrom, newSession } = {}) {
   if (sending || (!text && !images.length && !files.length)) return;
+  compactFirst = compactFirst && prefs.contextPolicy.mode !== 'rollover';
   const version = navVersion;
   const original = input.value;
   const body = {chatId:chat?.id || null, prompt:text,images:[...images],files:[...files],mode};
@@ -1806,6 +1844,7 @@ async function submit(text, images, clear = true, files = tools.files, mode = to
     if (!prefs.active) await prefs.load();
     if (!signedIn || navVersion !== version) return;
     if (!prefs.active) return prefs.open('providers');
+    if (prefs.contextPolicy.mode === 'rollover') delete body.compactFirst;
     body.providerId = prefs.active.id;
     body.model = prefs.active.model;
     body.baseUrl = prefs.active.baseUrl;

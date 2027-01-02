@@ -39,7 +39,7 @@ async function fixture(t, respond, options = {}) {
   chmodSync(process.env.CODEX_BIN, 0o700);
   writeFileSync(join(home, 'context-scenario'), options.scenario || 'normal');
   const done = runTurn({ home, cwd: home, threadId: 'existing-thread', prompt: 'Original unexecuted request',
-    provider: { model: 'managed-model', openRelay: async () => relay }, readOnly: true,
+    provider: { model: 'managed-model', contextPolicy: options.contextPolicy, openRelay: async () => relay }, readOnly: true,
     effort: 'ultra', fastMode: true, signal: controller.signal, ...options,
     onEvent(event) { events.push(event); for (const resolve of statusWaiters.splice(0)) resolve(); },
   });
@@ -406,4 +406,304 @@ test('the installed CLI precompacts a resumed thread before receiving its new pr
   assert.match(JSON.stringify(continued[0].body.input), /NEW ORIGINAL USER PROMPT/);
   assert.doesNotMatch(JSON.stringify(requests.filter(request => request.phase === 'compacting')), /NEW ORIGINAL USER PROMPT/);
   assert.ok(events.some(event => event.text === '上下文已压缩，正在继续'));
+});
+
+const rolloverPolicy = { mode: 'rollover', contextWindow: 128000 };
+
+test('no-compaction policy overrides native limits on resumed threads and skips manual compaction', async t => {
+  const f = await fixture(t, () => [completed('No compaction needed')], {
+    contextPolicy: rolloverPolicy, compactFirst: true, contextUsage: { used: 120000, limit: 128000 },
+    contextCalls: { count: 99 },
+  });
+  await f.done;
+  const resume = f.rpc().find(request => request.method === 'thread/resume');
+  assert.equal(resume.params.config.model_context_window, 1_000_000_000);
+  assert.equal(resume.params.config.model_auto_compact_token_limit, 900_000_000);
+  assert.equal(resume.params.config.model_post_turn_compact_threshold_percent, 0);
+  assert.equal(f.rpc().some(request => request.method === 'thread/compact/start'), false);
+  assert.equal(f.requests.length, 1, 'persisted usage waits for a complete relay input boundary');
+});
+
+test('no-compaction policy replaces a stopped CLI session using completed tool receipts', async t => {
+  const f = await fixture(t, (request, requests, relay) => {
+    if (requests.length === 1) {
+      relay.checkpointInput = [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Original unexecuted request' }] },
+        { type: 'function_call', call_id: 'finished-call', name: 'exec_command', arguments: '{"cmd":"pwd"}' },
+        { type: 'function_call_output', call_id: 'finished-call', output: 'Exit code: 0\\n/workspace' },
+      ];
+      relay.error = Object.assign(new Error('Boundary reached'), { sessionRolloverRequired: true });
+      return [contextFailed];
+    }
+    relay.error = undefined;
+    return [completed('Resumed without compaction')];
+  }, { contextPolicy: rolloverPolicy });
+  await f.done;
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.rpc().some(request => request.method === 'thread/compact/start'), false);
+  assert.equal(f.rpc().filter(request => request.method === 'thread/start').length, 1);
+  assert.equal(f.events.filter(event => event.type === 'rollover').length, 1);
+  assert.equal(f.events.filter(event => event.type === 'rolledOver').length, 1);
+  assert.match(f.requests[1].params.input[0].text, /finished-call/);
+  assert.match(f.requests[1].params.input[0].text, /Original unexecuted request/);
+});
+
+test('no-compaction policy refuses an unmarked or incomplete continuation boundary', async t => {
+  for (const unsafe of ['unmarked', 'missing-receipts']) {
+    const f = await fixture(t, (request, requests, relay) => {
+      relay.error = Object.assign(new Error('Boundary unavailable'), {
+        contextWindowExceeded: true, ...(unsafe === 'missing-receipts' ? { sessionRolloverRequired: true } : {}),
+      });
+      return [contextFailed];
+    }, { contextPolicy: rolloverPolicy });
+    await assert.rejects(f.done);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.rpc().some(request => request.method === 'thread/compact/start'), false);
+    assert.equal(f.events.some(event => event.type === 'rollover'), false);
+  }
+});
+
+
+for (const terminal of ['completed', 'failed']) {
+  test('no-compaction handoff waits for a pending command to actually finish: ' + terminal, async t => {
+    const f = await fixture(t, (request, requests, relay) => {
+      if (requests.length > 1) { relay.error = undefined; return [completed('Resumed after command exit')]; }
+      relay.checkpointInput = [{ type: 'message', role: 'user', content: 'Task' }];
+      relay.error = Object.assign(new Error('Boundary reached'), { sessionRolloverRequired: true });
+      return [
+        { method: 'item/started', params: { item: { id: 'running-command', type: 'commandExecution', command: 'sleep 3', status: 'inProgress' } } },
+        contextFailed,
+      ];
+    }, { contextPolicy: rolloverPolicy, scenario: 'wait-child-rollover' });
+    await f.status(/等待运行中的工具完成/);
+    assert.equal(f.settled(), false);
+    assert.equal(f.requests.length, 1);
+    // Retried/late main terminal notifications must not stop the live tool.
+    f.relay.error = undefined;
+    await f.continue([contextFailed]);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(f.settled(), false);
+    assert.equal(f.events.some(event => event.type === 'rollover'), false);
+    await f.continue([{ method: 'item/completed', params: { item: { id: 'running-command', type: 'commandExecution',
+      command: 'sleep 3', status: terminal, exitCode: terminal === 'failed' ? 2 : 0, aggregatedOutput: 'Actual command output.' } } }]);
+    await f.done;
+    assert.equal(f.requests.length, 2);
+    assert.equal(f.events.filter(event => event.type === 'rollover').length, 1);
+    assert.match(f.requests[1].params.input[0].text, /Actual command output/);
+    assert.ok(f.requests[1].params.input[0].text.includes(terminal));
+  });
+}
+
+test('canceling while waiting for a pending command never starts a replacement', async t => {
+  const f = await fixture(t, (request, requests, relay) => {
+    relay.checkpointInput = [{ type: 'message', role: 'user', content: 'Task' }];
+    relay.error = Object.assign(new Error('Boundary reached'), { sessionRolloverRequired: true });
+    return [{ method: 'item/started', params: { item: { id: 'running-command', type: 'commandExecution',
+      command: 'sleep 3', status: 'inProgress' } } }, contextFailed];
+  }, { contextPolicy: rolloverPolicy, scenario: 'wait-child-rollover' });
+  await f.status(/等待运行中的工具完成/);
+  f.controller.abort();
+  await assert.rejects(f.done, { name: 'AbortError' });
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.events.some(event => event.type === 'rollover'), false);
+});
+
+
+test('canceling while retiring the old session never starts a replacement', async t => {
+  const f = await fixture(t, (request, requests, relay) => {
+    relay.checkpointInput = [{ type: 'message', role: 'user', content: 'Task' }];
+    relay.error = Object.assign(new Error('Boundary reached'), { sessionRolloverRequired: true });
+    return [contextFailed];
+  }, { contextPolicy: rolloverPolicy });
+  // Abort as soon as the first model request is accepted, before the failed
+  // response can authorize any new session.
+  while (!f.requests.length) await new Promise(resolve => setImmediate(resolve));
+  f.controller.abort();
+  await assert.rejects(f.done, { name: 'AbortError' });
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.rpc().some(request => request.method === 'thread/start'), false);
+});
+
+test('repeated replacement sessions without new receipts stop instead of looping', async t => {
+  const f = await fixture(t, (request, requests, relay) => {
+    relay.checkpointInput = [{ type: 'message', role: 'user', content: 'Task without progress' }];
+    relay.error = Object.assign(new Error('Boundary reached'), { sessionRolloverRequired: true });
+    return [contextFailed];
+  }, { contextPolicy: rolloverPolicy });
+  await assert.rejects(f.done, /新会话仍无法容纳/);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.events.filter(event => event.type === 'rollover').length, 1);
+});
+
+
+test('a worker that ignores no-compaction settings cannot start a native summary', async t => {
+  const f = await fixture(t, () => [
+    { method: 'item/started', params: { item: { id: 'ignored-config', type: 'contextCompaction' } } },
+  ], { contextPolicy: rolloverPolicy });
+  await assert.rejects(f.done, /未能关闭上下文压缩/);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.events.some(event => event.type === 'compaction' || event.type === 'rollover'), false);
+  assert.equal(f.rpc().some(request => request.method === 'thread/compact/start'), false);
+});
+
+test('replacement sessions share the original active-time budget', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const f = await fixture(t, () => [], { contextPolicy: rolloverPolicy });
+  while (!f.requests.length) await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(20 * 60_000);
+  f.relay.checkpointInput = [{ type: 'message', role: 'user', content: 'Task' }];
+  f.relay.error = Object.assign(new Error('Boundary reached'), { sessionRolloverRequired: true });
+  await f.continue([contextFailed]);
+  while (f.requests.length < 2 && !f.settled()) await new Promise(resolve => setImmediate(resolve));
+  f.relay.error = undefined;
+  assert.equal(f.requests.length, 2);
+  t.mock.timers.tick(10 * 60_000);
+  await assert.rejects(f.done, /本轮处理超时/);
+  assert.equal(f.requests.length, 2, 'rollover does not grant another thirty minutes');
+});
+
+
+test('a completed spawn receipt waits for its child before replacing the session', async t => {
+  const f = await fixture(t, (request, requests, relay) => {
+    if (requests.length > 1) { relay.error = undefined; return [completed('Task resumed after child finished')]; }
+    relay.checkpointInput = [{ type: 'message', role: 'user', content: 'Delegated task' }];
+    relay.error = Object.assign(new Error('Boundary reached'), { sessionRolloverRequired: true });
+    return [
+      { method: 'item/completed', params: { item: { id: 'spawned-child', type: 'collabAgentToolCall',
+        tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['active-child'],
+        agentsStates: { 'active-child': { status: 'running' } } } } },
+      contextFailed,
+    ];
+  }, { contextPolicy: rolloverPolicy, scenario: 'wait-child-rollover' });
+  await f.status(/等待子任务完成/);
+  assert.equal(f.settled(), false);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.events.some(event => event.type === 'rollover'), false);
+  await f.continue([{ method: 'turn/completed', params: { threadId: 'active-child', turn: {
+    id: 'child-turn', status: 'completed', items: [{ type: 'agentMessage', phase: 'final_answer', text: 'Independent verification finished.' }],
+  } } }]);
+  await f.done;
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.events.filter(event => event.type === 'rollover').length, 1);
+  assert.ok(f.requests[1].params.input[0].text.includes('Independent verification finished.'));
+});
+
+
+test('old repeated tool receipts do not reset the replacement progress guard', async t => {
+  const f = await fixture(t, (request, requests, relay) => {
+    relay.checkpointInput = [
+      { type: 'message', role: 'user', content: 'Task' },
+      { type: 'function_call', call_id: 'old-finished-call', name: 'exec_command', arguments: '{"cmd":"pwd"}' },
+      { type: 'function_call_output', call_id: 'old-finished-call', output: 'Old completed result' },
+    ];
+    relay.error = Object.assign(new Error('Boundary reached'), { sessionRolloverRequired: true });
+    return [contextFailed];
+  }, { contextPolicy: rolloverPolicy });
+  await assert.rejects(f.done, /新会话仍无法容纳/);
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.events.filter(event => event.type === 'rollover').length, 2);
+});
+
+
+for (const childEnd of ['failed', 'cancelled']) {
+  test('waiting for child handoff handles ' + childEnd + ' without replaying task work', async t => {
+    const f = await fixture(t, (request, requests, relay) => {
+      if (requests.length > 1) { relay.error = undefined; return [completed('Child result acknowledged')]; }
+      relay.checkpointInput = [{ type: 'message', role: 'user', content: 'Delegated task' }];
+      relay.error = Object.assign(new Error('Boundary reached'), { sessionRolloverRequired: true });
+      return [
+        { method: 'item/completed', params: { item: { id: 'spawn-child', type: 'collabAgentToolCall',
+          tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['known-child'],
+          agentsStates: { 'known-child': { status: 'running' } } } } }, contextFailed,
+      ];
+    }, { contextPolicy: rolloverPolicy, scenario: 'wait-child-rollover' });
+    await f.status(/等待子任务完成/);
+    assert.equal(f.settled(), false);
+    if (childEnd === 'cancelled') {
+      f.controller.abort();
+      await assert.rejects(f.done, { name: 'AbortError' });
+      assert.equal(f.requests.length, 1);
+      assert.equal(f.events.some(event => event.type === 'rollover'), false);
+    } else {
+      await f.continue([{ method: 'turn/completed', params: { threadId: 'known-child', turn: {
+        id: 'child-turn', status: 'failed', items: [{ type: 'agentMessage', phase: 'final_answer', text: 'Independent verification failed; no files changed.' }],
+      } } }]);
+      await f.done;
+      assert.equal(f.requests.length, 2);
+      assert.ok(f.requests[1].params.input[0].text.includes('Independent verification failed'));
+      assert.ok(f.requests[1].params.input[0].text.includes('failed'));
+    }
+  });
+}
+
+
+test('unrelated child terminal notifications cannot release a pending handoff', async t => {
+  const f = await fixture(t, (request, requests, relay) => {
+    relay.checkpointInput = [{ type: 'message', role: 'user', content: 'Delegated task' }];
+    relay.error = Object.assign(new Error('Boundary reached'), { sessionRolloverRequired: true });
+    return [
+      { method: 'item/completed', params: { item: { id: 'spawn-known', type: 'collabAgentToolCall',
+        tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['known-running-child'],
+        agentsStates: { 'known-running-child': { status: 'running' } } } } }, contextFailed,
+    ];
+  }, { contextPolicy: rolloverPolicy, scenario: 'wait-child-rollover' });
+  await f.status(/等待子任务完成/);
+  await f.continue([{ method: 'turn/completed', params: { threadId: 'unrelated-child', turn: {
+    id: 'unrelated-turn', status: 'completed', items: [{ type: 'agentMessage', phase: 'final_answer', text: 'Unrelated text must be ignored.' }],
+  } } }]);
+  // Let the stdio notification reach the bridge before observing its state.
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(f.settled(), false);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.events.some(event => event.type === 'rollover'), false);
+  f.controller.abort();
+  await assert.rejects(f.done, { name: 'AbortError' });
+});
+
+test('handoff keeps a child app-server alive after its final while its background command is running', async t => {
+  const f = await fixture(t, (request, requests, relay) => {
+    if (requests.length > 1) { relay.error = undefined; return [completed('Child command accounted for')]; }
+    relay.checkpointInput = [{ type: 'message', role: 'user', content: 'Delegated background task' }];
+    relay.error = Object.assign(new Error('Boundary reached'), { sessionRolloverRequired: true });
+    return [
+      { method: 'item/completed', params: { item: { id: 'spawn-background-child', type: 'collabAgentToolCall',
+        tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['background-child'],
+        agentsStates: { 'background-child': { status: 'running' } } } } },
+      { method: 'item/started', params: { threadId: 'background-child', turnId: 'child-turn', item: {
+        id: 'child-command', type: 'commandExecution', command: 'sleep 3', status: 'inProgress' } } },
+      contextFailed,
+    ];
+  }, { contextPolicy: rolloverPolicy, scenario: 'wait-child-rollover' });
+  await f.status(/等待运行中的工具完成/);
+  await f.continue([{ method: 'turn/completed', params: { threadId: 'background-child', turn: {
+    id: 'child-turn', status: 'completed', items: [{ type: 'agentMessage', phase: 'final_answer', text: 'Child final before its background exit.' }],
+  } } }]);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(f.settled(), false, 'a child final is not proof that its yielded process exited');
+  assert.equal(f.events.some(event => event.type === 'rollover'), false);
+  await f.continue([{ method: 'item/completed', params: { threadId: 'background-child', turnId: 'child-turn', item: {
+    id: 'child-command', type: 'commandExecution', command: 'sleep 3', status: 'completed', exitCode: 0,
+    aggregatedOutput: 'Child background exited successfully.' } } }]);
+  await f.done;
+  assert.equal(f.requests.length, 2);
+  const handoff = f.requests[1].params.input[0].text;
+  assert.match(handoff, /Child final before its background exit/);
+  assert.match(handoff, /Child background exited successfully/);
+});
+
+test('command terminal arriving before the main failed turn remains in the handoff', async t => {
+  const f = await fixture(t, (request, requests, relay) => {
+    if (requests.length > 1) { relay.error = undefined; return [completed('Terminal retained')]; }
+    relay.checkpointInput = [{ type: 'message', role: 'user', content: 'Task' }];
+    relay.error = Object.assign(new Error('Boundary reached'), { sessionRolloverRequired: true });
+    return [
+      { method: 'item/started', params: { item: { id: 'just-finished-command', type: 'commandExecution', command: 'pwd', status: 'inProgress' } } },
+      { method: 'item/completed', params: { item: { id: 'just-finished-command', type: 'commandExecution',
+        command: 'pwd', status: 'completed', exitCode: 0, aggregatedOutput: 'Terminal arrived before main failure.' } } },
+      contextFailed,
+    ];
+  }, { contextPolicy: rolloverPolicy });
+  await f.done;
+  assert.equal(f.requests.length, 2);
+  assert.match(f.requests[1].params.input[0].text, /Terminal arrived before main failure/);
 });
