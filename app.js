@@ -19,7 +19,7 @@ import { setupSilk } from './silk.js';
 import { openFiles } from './workspace-files.js';
 import { bindTaskSwipe } from './task-swipe.js';
 import { createSettings } from './settings.js';
-import { createTools, modes } from './compose-tools.js';
+import { createTools, modes, renderImageAttachments } from './compose-tools.js';
 import { createDetails } from './details.js';
 import { openSearch, revealMessage } from './task-search.js';
 import { createDot } from './dot-ui.js';
@@ -1574,17 +1574,7 @@ function resizeInput() {
   syncSend();
 }
 function renderImages() {
-  $('#images').replaceChildren(...uploads.map((data,index) => {
-    const wrap = el('div');
-    const img = el('img');
-    img.src = data;
-    img.alt = '待发送图片 ' + (index+1);
-    wrap.append(img,button('x','移除图片',() => {
-      uploads.splice(index,1);
-      renderImages();
-    }));
-    return wrap;
-  }));
+  renderImageAttachments({ container:$('#images'), uploads, input, el, button, onChange:renderImages });
   syncSend();
 }
 function readImage(file) {
