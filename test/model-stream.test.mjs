@@ -4,10 +4,45 @@ import { setImmediate } from 'node:timers/promises';
 import { PassThrough, Readable } from 'node:stream';
 import { test } from 'node:test';
 import { handleChat } from '../chat-adapter.mjs';
-import { modelLines, responseStream } from '../model-stream.mjs';
+import { modelLines, responseStream, ModelStreamError } from '../model-stream.mjs';
 
 const frame = event => 'data: ' + JSON.stringify(event) + '\r\n\r\n';
 const collect = async source => { let text = ''; for await (const chunk of source) text += chunk; return text; };
+
+test('a response ending after text or incomplete tool arguments is an interrupted stream, not a successful result', async () => {
+  for (const event of [
+    { type: 'response.output_text.delta', delta: 'partial reply' },
+    { type: 'response.function_call_arguments.delta', delta: '{"path":' },
+  ]) {
+    let completed = 0;
+    await assert.rejects(collect(responseStream(Readable.from([frame(event)]), {
+      onCompleted() { completed++; },
+    })), error => error instanceof ModelStreamError && error.streamInterrupted === true);
+    assert.equal(completed, 0);
+  }
+});
+
+test('a complete terminal frame at EOF is accepted without an empty delimiter', async () => {
+  for (const suffix of ['', '\n', '\r\n']) {
+    let completed = 0;
+    const data = 'data: ' + JSON.stringify({ type: 'response.completed', response: { status: 'completed', output: [] } }) + suffix;
+    const result = await collect(responseStream(Readable.from([data]), { onCompleted() { completed++; } }));
+    assert.match(result, /response.completed/);
+    assert.equal(completed, 1);
+    assert.match(await collect(responseStream(Readable.from(['data: [DONE]' + suffix]))), /\[DONE\]/);
+  }
+});
+
+test('a truncated final JSON event is marked interrupted without leaking partial upstream content', async () => {
+  await assert.rejects(collect(responseStream(Readable.from([
+    frame({ type: 'response.output_text.delta', delta: 'partial' }),
+    'data: {"type":"response.completed","private":"unfinished',
+  ]))), error => {
+    assert.equal(error.streamInterrupted, true);
+    assert.doesNotMatch(error.message, /private|unfinished/);
+    return true;
+  });
+});
 
 test('Responses completes and releases an HTTP stream that never closes', { timeout: 2000 }, async t => {
   const upstream = new PassThrough();

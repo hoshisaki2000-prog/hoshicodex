@@ -156,7 +156,7 @@ function compactionError(error, status, detail) {
   return error;
 }
 
-function requestProvider(target, key, path, body, signal, headers = {}) {
+function requestProvider(target, key, path, body, signal, headers = {}, { headerTimeoutMs } = {}) {
   const { url, host, address } = target;
   return new Promise((resolve, reject) => {
     const data = body ? Buffer.from(JSON.stringify(body)) : undefined;
@@ -194,7 +194,11 @@ function requestProvider(target, key, path, body, signal, headers = {}) {
         resolve(response);
       }
     });
-    const connectTimer = setTimeout(() => req.destroy(new Error('timeout')), data ? 45_000 : 15_000);
+    // Compaction owns a single phase deadline, including HTTP headers. Its
+    // caller disables this shorter ordinary-request timer and aborts the
+    // transport with a typed error when that absolute deadline is reached.
+    const connectTimer = headerTimeoutMs === null ? undefined :
+      setTimeout(() => req.destroy(new Error('timeout')), headerTimeoutMs ?? (data ? 45_000 : 15_000));
     req.setTimeout(120_000, () => req.destroy(new Error('timeout')));
     req.on('error', () => {
       clearTimeout(connectTimer);
@@ -221,7 +225,7 @@ async function parseBody(stream, maxBytes) {
   }
 }
 
-async function compactResponse(upstream) {
+async function compactResponse(upstream, { idleMs = 60_000 } = {}) {
   // A compact response is JSON, not a generation stream. Some compatible
   // gateways nevertheless wrap it in SSE or put an error inside HTTP 200.
   // Validate before the CLI sees it, while the shared request deadline applies.
@@ -229,19 +233,24 @@ async function compactResponse(upstream) {
     let result;
     if ((upstream.headers['content-type'] || '').includes('text/event-stream')) {
       let data = [];
-      for await (const line of modelLines(upstream, { idleMs: 60_000 })) {
-        if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
-        if (line || !data.length) continue;
-        const value = data.join('\n'); data = [];
-        if (value === '[DONE]') break;
+      function consume(value) {
+        if (value === '[DONE]') return true;
         let event;
         try { event = JSON.parse(value); }
         catch { throw new ProviderError('提供商未返回有效的上下文压缩数据，请检查接口协议。'); }
-        if (event.error || ['error', 'response.failed', 'response.incomplete'].includes(event.type)) {
+        if (event?.error || ['error', 'response.failed', 'response.incomplete'].includes(event?.type)) {
           throw compactionError(streamError(event), 400, { error: event.error || event.response?.error });
         }
-        if (event.type === 'response.completed') { result = event.response; break; }
+        if (event?.type === 'response.completed') { result = event.response; return true; }
+        return false;
       }
+      for await (const line of modelLines(upstream, { idleMs })) {
+        if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+        if (line || !data.length) continue;
+        const value = data.join('\n'); data = [];
+        if (consume(value)) break;
+      }
+      if (data.length) consume(data.join('\n'));
     } else result = await parseBody(upstream, 16 * 1024 * 1024);
     if (result?.error || ['failed', 'incomplete'].includes(result?.status)) {
       throw compactionError(streamError(result), 400, { error: result.error });
@@ -411,6 +420,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
   let mainThread;
   let contextUsage;
   let contextCompacting = false;
+  let compactionDeadline;
   let autoCompact = 'adaptive';
   let progressSinceCompact = false;
   let calls;
@@ -424,11 +434,28 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
     snapshotPending = false;
     for (const resolve of snapshotWaiters) resolve();
   }
-  function isMainRequest(req) {
-    const identities = ['session_id', 'session-id', 'thread_id', 'thread-id',
-      'conversation_id', 'conversation-id'].map(name => req.headers[name]).filter(value => value !== undefined);
-    return !probe && mainThread && req.url === '/v1/responses' && identities.length > 0 &&
-      identities.every(value => typeof value === 'string' && value === mainThread);
+  function requestScope(req) {
+    const values = names => names.map(name => req.headers[name]).filter(value => value !== undefined);
+    const threads = values(['thread_id', 'thread-id']);
+    const sessions = values(['session_id', 'session-id']);
+    const conversations = values(['conversation_id', 'conversation-id']);
+    const consistent = ids => ids.every(value => typeof value === 'string' && value.length > 0 && value === ids[0]);
+    if (!mainThread) return 'legacy';
+    // Official child agents retain the root session-id while supplying their
+    // own thread-id. The thread is authoritative; conflicting aliases or an
+    // unrelated session remain ambiguous and keep the legacy failure behavior.
+    if (threads.length) {
+      if (!consistent(threads) || !consistent(sessions) || !consistent(conversations) ||
+          [...sessions, ...conversations].some(value => value !== mainThread && value !== threads[0])) return 'legacy';
+      return threads[0] === mainThread ? 'main' : 'child';
+    }
+    const identities = [...sessions, ...conversations];
+    if (!identities.length || !consistent(identities)) return 'legacy';
+    return identities[0] === mainThread ? 'main' : 'child';
+  }
+  function summaryTimeout() {
+    return Object.assign(new ProviderError('上下文摘要等待超时。已完成的操作已保留，请稍后重试压缩。'),
+      { compactionFailure: true, compactionTimeout: true });
   }
   async function awaitContextSnapshot(stop) {
     if (!snapshotPending || contextCompacting) return;
@@ -446,7 +473,8 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       if (stop.aborted) abort();
     });
   }
-  function onFailure(event, compacting = false) {
+  function onFailure(event, compacting = false, primary = true) {
+    if (!primary) return;
     handle.error = compacting ? compactionError(streamError(event)) : streamError(event);
     // Once generated output has been exposed, retrying could repeat tool work.
     // Context errors are handled by the bridge's compaction recovery instead.
@@ -466,16 +494,20 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
     res.once('close', () => disconnect.abort());
     const signals = [lifetime.signal, disconnect.signal];
     if (signal) signals.push(signal);
-    const stop = AbortSignal.any(signals);
+    let stop = AbortSignal.any(signals);
     let compactionRequest = req.url === '/v1/responses/compact';
+    const scope = requestScope(req);
+    const primaryRequest = probe || scope !== 'child';
+    let summaryLimit, summaryTimer;
     let sourceFailure;
     async function relay() {
       const body = await parseBody(req, 48 * 1024 * 1024);
-      const mainRequest = isMainRequest(req);
-      const nativeSummary = contextCompacting && mainRequest;
+      const mainRequest = !probe && scope === 'main' && req.url === '/v1/responses';
+      const nativeSummary = !probe && contextCompacting && primaryRequest && req.url === '/v1/responses';
       compactionRequest ||= nativeSummary;
       const onCompleted = () => {
-        if (compactionRequest && handle.error?.compactionFailure) handle.error = undefined;
+        if (primaryRequest && ((compactionRequest && handle.error?.compactionFailure) ||
+            handle.error?.streamInterrupted)) handle.error = undefined;
         if (mainRequest && !contextCompacting) {
           snapshotPending = true;
           progressSinceCompact = true;
@@ -556,8 +588,23 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
         });
       }
       const headers = forwardedHeaders(req.headers, cli);
-      // Option negotiation and temporary failures share one wall-clock budget.
-      const requestDeadline = Date.now() + 60_000;
+      // A summary may spend longer prefilling a full context than an ordinary
+      // request. All requests in its phase share one absolute deadline; HTTP
+      // metadata, retries and repeated state snapshots never extend it.
+      // Explicit child compaction uses its own deadline and cannot consume the
+      // main thread's remaining phase budget.
+      const requestDeadline = compactionRequest
+        ? primaryRequest ? (compactionDeadline ??= Date.now() + 110_000) : Date.now() + 110_000
+        : Date.now() + 60_000;
+      if (compactionRequest) {
+        // Preflight releases an ordinary model stream after its first useful
+        // event. A summary still owns its deadline until the entire summary
+        // completes, including native summaries that use that same stream.
+        summaryLimit = new AbortController();
+        summaryTimer = setTimeout(() => summaryLimit.abort(summaryTimeout()),
+          Math.max(0, requestDeadline - Date.now()));
+        stop = AbortSignal.any([stop, summaryLimit.signal]);
+      }
       const retryState = { retries: 0 };
       const post = (path, value) => withUpstreamRetry(
         async attemptSignal => {
@@ -568,12 +615,16 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
             reportCalls();
           }
           const upstream = await requestProvider(target, secret, path, value, attemptSignal,
-            path === '/responses/compact' ? { ...headers, accept: 'application/json' } : headers);
-          return path.endsWith('/compact') ? compactResponse(upstream) : primeModelStream(upstream, streamError);
+            path === '/responses/compact' ? { ...headers, accept: 'application/json' } : headers,
+            compactionRequest ? { headerTimeoutMs: null } : undefined);
+          return path.endsWith('/compact') ? compactResponse(upstream,
+            { idleMs: Math.max(1, requestDeadline - Date.now()) }) : primeModelStream(upstream, streamError);
         },
-        { signal: stop, state: retryState, budgetMs: Math.max(0, requestDeadline - Date.now()),
-          onRetry: detail => retryEvents.dispatchEvent(new CustomEvent('retry', { detail })) });
-      const streamOptions = { onProgress, onFailure: event => onFailure(event, compactionRequest), onCompleted,
+        { signal: stop, state: retryState, deadline: requestDeadline,
+          ...(compactionRequest ? { timeoutError: summaryTimeout } : {}),
+          onRetry: detail => { if (primaryRequest) retryEvents.dispatchEvent(new CustomEvent('retry', { detail })); } });
+      const streamOptions = { onProgress: primaryRequest ? onProgress : undefined,
+        onFailure: event => onFailure(event, compactionRequest, primaryRequest), onCompleted,
         idleMs: mainRequest ? 120_000 : undefined };
       const applyPolicy = nativeSummary ? summarize : send;
       if (profile.protocol === 'chat') {
@@ -595,6 +646,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       const upstream = compact
         ? await post('/responses/compact', body)
         : await applyPolicy(body, stop, () => post('/responses', body));
+      if (compact) onCompleted();
       const resultHeaders = {
         'content-type': (upstream.headers['content-type'] || 'text/event-stream').replaceAll(secret,'[redacted]'),
       };
@@ -615,15 +667,25 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       await pipeline(probe ? probeEvents(text) : text, res);
     }
     relay().catch(error => {
+      if (summaryLimit?.signal.aborted) error = summaryLimit.signal.reason;
       // pipeline destroys its destination before rejecting on a source error.
       // Preserve that error even if the resulting close already fired.
       const knownFailure = error instanceof ProviderError || error instanceof ModelStreamError || error.upstreamRetryExhausted;
       if (signal?.aborted || (lifetime.signal.aborted && !failure.signal.aborted) || res.writableEnded ||
           (disconnect.signal.aborted && !sourceFailure && !knownFailure)) return;
-      handle.error = error instanceof ProviderError || error instanceof ModelStreamError || error.upstreamRetryExhausted
-        ? error : new ProviderError('接收模型回复失败，请稍后重试。');
-      if (compactionRequest) compactionError(handle.error);
-      if (probe || error instanceof ModelStreamError || error.upstreamRetryExhausted) {
+      const transportCodes = new Set(['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE',
+        'UND_ERR_SOCKET', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'ABORT_ERR']);
+      const interrupted = !summaryLimit?.signal.aborted &&
+        (transportCodes.has(sourceFailure?.code) || transportCodes.has(error.code) ||
+          transportCodes.has(error.cause?.code));
+      const publicError = error instanceof ProviderError || error instanceof ModelStreamError || error.upstreamRetryExhausted
+        ? error : interrupted
+          ? Object.assign(new ProviderError('模型连接在回复中断开，已保留收到的内容。'), { streamInterrupted: true })
+          : new ProviderError('接收模型回复失败，请稍后重试。');
+      if (compactionRequest) compactionError(publicError);
+      if (primaryRequest) handle.error = publicError;
+      if (primaryRequest && (probe || (error instanceof ModelStreamError && !error.streamInterrupted) ||
+          error.upstreamRetryExhausted || error.compactionTimeout)) {
         // A semantic timeout is terminal for this task. Interrupt the CLI so
         // its stream retry cannot silently repeat the same wait. Text-only
         // protocol failures are terminal too; never replay a rejected tool call.
@@ -636,13 +698,13 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       // standard context-length code survives the gateway. Replacing it with
       // a generic api_error makes recoverable overflows fail immediately.
       // Emit only our fixed, recognized codes, never an upstream diagnostic.
-      const code = handle.error.contextWindowExceeded && !handle.error.preemptiveCompaction
+      const code = publicError.contextWindowExceeded && !publicError.preemptiveCompaction
         ? 'context_length_exceeded'
-        : handle.error.sessionTurnLimitExceeded ? 'session_turn_limit_exceeded' : undefined;
+        : publicError.sessionTurnLimitExceeded ? 'session_turn_limit_exceeded' : undefined;
       res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: handle.error.message,
+      res.end(JSON.stringify({ error: { message: publicError.message,
         type: code ? 'invalid_request_error' : 'api_error', ...(code ? { code } : {}) } }));
-    });
+    }).finally(() => clearTimeout(summaryTimer));
   });
   const handle = {
     token, failureSignal: failure.signal, progressEvents, retryEvents,
@@ -650,6 +712,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       if (!threadId) {
         contextUsage = undefined;
         contextCompacting = false;
+        compactionDeadline = undefined;
         contextUpdated();
         return;
       }
@@ -662,6 +725,8 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
         }
       }
       if (threadId !== mainThread) return;
+      if (compacting === true) compactionDeadline ??= Date.now() + 110_000;
+      else compactionDeadline = undefined;
       autoCompact = mode || 'adaptive';
       if (contextCompacting && !compacting) {
         calls = { count: 0, estimated: false };

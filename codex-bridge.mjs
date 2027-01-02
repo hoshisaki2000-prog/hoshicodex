@@ -396,10 +396,10 @@ async function executeTurn({
     // A hard deadline for this phase: heartbeats, retries and token metadata
     // must not extend an automatic or manually requested compaction forever.
     if (!compactTimer) compactTimer = setTimeout(() => finish(compactionFailure(undefined,
-      '上下文压缩超时，已停止本轮。已完成的操作会保留，可以换新会话接续任务。'), true), 120_000);
+      '上下文压缩超时，已停止本轮。已完成的操作会保留，可以换新会话接续任务。', true), true), 120_000);
   }
 
-  function compactionFailure(nativeError, fallback) {
+  function compactionFailure(nativeError, fallback, timedOut = false) {
     // Relay errors are already mapped to public messages. RPC messages and CLI
     // stderr are not safe diagnostics, so only inspect their typed error data.
     const cause = relay.error;
@@ -423,6 +423,9 @@ async function executeTurn({
     }
     const error = new ContextCompactionError(message);
     error.compactionFailure = true;
+    if (timedOut || (!fallback && cause?.compactionTimeout)) error.compactionTimeout = true;
+    if (!fallback && cause?.upstreamRetryExhausted) error.upstreamRetryExhausted = true;
+    if (!fallback && cause?.contextWindowExceeded) error.contextWindowExceeded = true;
     if (cause?.sessionTurnLimitExceeded) error.sessionTurnLimitExceeded = true;
     if (cause?.compactionUnsupported) error.compactionUnsupported = true;
     return error;

@@ -40,6 +40,20 @@ export async function primeModelStream(upstream, failure) {
       }
       if (bytes > 128 * 1024) throw new Error('模型服务未返回有效进度，请稍后重试。');
     }
+    // Some gateways omit the last SSE delimiter. Preserve a complete terminal
+    // event at EOF, including failures that must retain their safe category.
+    // A partial generation or metadata-only response still has no completion.
+    if (pending.startsWith('data:')) data.push(pending.slice(5).replace(/^ /, '').replace(/\r$/, ''));
+    if (data.length) {
+      const raw = data.join('\n');
+      if (raw === '[DONE]') return replay();
+      let event;
+      try { event = JSON.parse(raw); } catch { /* A truncated final event is retryable before exposure. */ }
+      if (event?.error || ['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event?.type) ||
+          event?.choices?.some(choice => choice.finish_reason)) {
+        if (accept(event)) return replay();
+      }
+    }
     throw Object.assign(new Error('模型连接在回复开始前中断，请稍后重试。'), { retryable: true });
   } catch (error) {
     upstream.destroy();

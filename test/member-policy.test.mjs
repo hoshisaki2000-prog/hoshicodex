@@ -244,6 +244,7 @@ test('a failed compression permits a confirmed scoped handoff without retrying t
   assert.equal(previous.details.compactionFailed, true);
   assert.equal(previous.details.sessionLimitReached, undefined);
   assert.equal(previous.details.compactions.at(-1).error, '上下文压缩失败。');
+  assert.equal(previous.details.compactions.at(-1).failureCode, 'upstream_error');
   assert.ok(previous.details.compactions.at(-1).failedAt);
   const next = { chatId: id, newSession: true, resumeFrom: previous.id };
   await assert.rejects(send(bob, 'resume', next), { status: 409 });
@@ -257,6 +258,27 @@ test('a failed compression permits a confirmed scoped handoff without retrying t
   assert.deepEqual(resumed.turn.messages, [{ role: 'user', text: 'keep the completed work' }]);
   await assert.rejects(send(alice, 'resume', next), { status: 409 });
   resumed.complete();
+});
+
+test('compaction retries retain their phase and store a typed timeout without exposing upstream data', async t => {
+  const f = fixture(t);
+  const alice = f.open('alice');
+  const { id } = await send(alice, 'keep the completed work');
+  const first = await f.call(0);
+  first.turn.onEvent({ type: 'thread', threadId: 'timed-out-compact-thread' });
+  first.turn.onEvent({ type: 'compaction', reason: '正在按要求整理上下文' });
+  first.turn.onEvent({ type: 'status', text: '上游暂时不可用，正在进行第二次尝试，共三次' });
+  first.fail(Object.assign(new Error('上下文摘要等待超时，已保留任务进度。'), {
+    compactionFailure: true, compactionTimeout: true, upstreamRetryExhausted: true,
+    privateUpstreamDetail: 'private-upstream-content',
+  }));
+  await new Promise(setImmediate);
+  const previous = (await alice.request('chats/' + id)).messages.at(-1);
+  assert.equal(previous.details.compactionFailed, true);
+  assert.equal(previous.details.lastProgress.source, 'compact');
+  assert.equal(previous.details.compactions.at(-1).failureCode, 'timeout');
+  assert.match(previous.details.compactions.at(-1).error, /上下文摘要等待超时/);
+  assert.doesNotMatch(JSON.stringify(previous), /private-upstream-content/);
 });
 
 test('an ordinary failure cannot enable a handoff using request body flags', async t => {

@@ -58,6 +58,42 @@ test('the total budget interrupts a stalled attempt and includes previous attemp
   assert.equal(calls, 2);
 });
 
+test('a summary can own a longer fixed deadline without being mislabeled as exhausted retries', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let calls = 0, settled = false;
+  const reason = Object.assign(new Error('summary timeout'), { compactionTimeout: true });
+  const done = withUpstreamRetry(signal => {
+    calls++;
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  }, { deadline: 110_000, now: () => 0, timeoutError: () => reason });
+  done.then(() => { settled = true; }, () => { settled = true; });
+  const rejected = assert.rejects(done, error => error === reason && !error.upstreamRetryExhausted);
+  t.mock.timers.tick(60_000);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  t.mock.timers.tick(50_000);
+  await rejected;
+  assert.equal(calls, 1);
+});
+
+test('parameter negotiation cannot renew a summary phase deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let clock = 0, signal;
+  const validation = new Error('unsupported option');
+  const reason = Object.assign(new Error('summary timeout'), { compactionTimeout: true });
+  const options = { deadline: 110_000, now: () => clock, timeoutError: () => reason };
+  await assert.rejects(withUpstreamRetry(async () => { clock = 80_000; throw validation; }, options), validation);
+  const done = withUpstreamRetry(stop => {
+    signal = stop;
+    return new Promise((resolve, reject) => stop.addEventListener('abort', () => reject(stop.reason), { once: true }));
+  }, options);
+  const rejected = assert.rejects(done, error => error === reason);
+  t.mock.timers.tick(29_999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  await rejected;
+});
+
 test('canceling retry backoff prevents another upstream request', async () => {
   const controller = new AbortController();
   let calls = 0;

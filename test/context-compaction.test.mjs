@@ -236,6 +236,24 @@ test('an unsupported compaction RPC has a safe actionable diagnosis without repl
   assert.equal(f.rpc().some(request => request.method === 'turn/start'), false);
 });
 
+test('a relay summary timeout keeps its safe classification without replaying the task', async t => {
+  const f = await fixture(t, (request, requests, relay) => {
+    relay.error = Object.assign(new Error('上下文摘要等待超时，已保留任务进度。'), {
+      compactionFailure: true, compactionTimeout: true, upstreamRetryExhausted: true,
+    });
+    return [contextFailed];
+  }, { compactFirst: true });
+  await assert.rejects(f.done, error => {
+    assert.equal(error.compactionFailure, true);
+    assert.equal(error.compactionTimeout, true);
+    assert.equal(error.upstreamRetryExhausted, true);
+    assert.match(error.message, /上下文摘要等待超时/);
+    return true;
+  });
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.rpc().some(request => request.method === 'turn/start'), false);
+});
+
 test('a long turn can preemptively compact twice when fresh usage reaches the threshold again', async t => {
   let generations = 0;
   const f = await fixture(t, (request, requests, relay) => {

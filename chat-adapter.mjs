@@ -265,7 +265,13 @@ export async function handleChat({ body, res, request, probe = false, onProgress
     await relay(upstream, res, body.model, tools, probe, { onProgress, onFailure, onCompleted, idleMs });
     res.end();
   } catch (error) {
-    if (error instanceof ModelStreamError) throw error;
+    // Let the owning relay preserve phase deadlines and interrupted-stream
+    // classification. Converting an aborted transport into response.failed
+    // would hide a summary timeout after Chat has already emitted text.
+    if (error instanceof ModelStreamError || error.compactionTimeout || error.upstreamRetryExhausted ||
+        ['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE', 'UND_ERR_SOCKET',
+          'UND_ERR_BODY_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'ABORT_ERR'].includes(error.code) ||
+        error.cause?.compactionTimeout) throw error;
     // Upstream errors can echo request headers or input. Never forward raw messages.
     if (!res.destroyed && !res.writableEnded) {
       const error = { code: 'server_error', message: '模型服务响应异常。' };
