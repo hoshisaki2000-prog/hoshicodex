@@ -130,6 +130,10 @@ test('an input request survives history, progress and SSE reloads until a single
     const task = await account.send();
     let state = await account.request('chats/' + task.chatId);
     assert.equal(state.chat.running, true);
+    assert.equal(state.chat.pendingInput, task.requestId);
+    const listed = (await account.request('chats')).chats.find(chat => chat.id === task.chatId);
+    assert.equal(listed.pendingInput, task.requestId);
+    assert.doesNotMatch(JSON.stringify(listed), /工作方向|修复错误|补充信息|private-answer-only/);
     assert.equal(state.messages.at(-1).details.userInput.requestId, task.requestId);
     assert.deepEqual(state.messages.at(-1).details.userInput.questions, questions);
     assert.equal(state.messages.at(-1).live.source, 'input');
@@ -165,6 +169,7 @@ test('an input request survives history, progress and SSE reloads until a single
     await eventually(async () => !(await account.request('chats/' + task.chatId)).chat.running);
     state = await account.request('chats/' + task.chatId);
     assert.equal(state.messages.at(-1).status, 'done');
+    assert.equal(state.chat.pendingInput, null);
     assert.equal(state.messages.at(-1).details.userInput, undefined);
     assert.match(state.messages.at(-1).text, /Continued the original task/);
     assert.equal(state.messages.length, 2, 'the answer resumes the existing assistant message');

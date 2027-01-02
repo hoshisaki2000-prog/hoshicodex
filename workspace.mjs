@@ -152,7 +152,8 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       prompt: turn.prompt.trim().slice(0, 120) || turn.files[0]?.name || '图片',
     })) : [];
     const activity = job ? job.message.activity || (job.message.text ? '正在回复' : '正在处理') : undefined;
-    return { id, title, pinned: !!pinned, archived: !!archived, updatedAt, running: !!job, activity, queue, changes };
+    return { id, title, pinned: !!pinned, archived: !!archived, updatedAt, running: !!job,
+      pendingInput: job?.userInput?.requestId || null, activity, queue, changes };
   }
 
   function getChat(id) {

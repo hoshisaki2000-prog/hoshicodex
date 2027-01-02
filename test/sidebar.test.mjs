@@ -142,6 +142,20 @@ test('sidebar preserves usable focus across responsive layouts and keyboard navi
       }
     });
 
+    await t.test('sidebar resize handle returns focus to visible navigation when hidden', async () => {
+      for (const home of [false, true]) {
+        await reset({ width: 761, home });
+        await focus('#resize-side');
+        await resize(760);
+        await expectFocus(home ? inbox : mobile, 'resize handle entering mobile layout');
+      }
+      await reset({ width: 1366 });
+      await focus('#resize-side');
+      await evaluate('document.querySelector("#app").classList.add("folded")');
+      await settle();
+      await expectFocus('#navbtn', 'resize handle hidden by sidebar collapse');
+    });
+
     await t.test('open drawer transitions preserve visible focus or move to the folded desktop entry', async () => {
       for (const folded of [false, true]) {
         await reset({ width: 760, folded });

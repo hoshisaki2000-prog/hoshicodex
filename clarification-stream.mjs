@@ -40,10 +40,16 @@ export async function* guardClarificationStream(source, body) {
       if (terminal && complete?.trim()) text.set(key, complete);
       return;
     }
-    const merged = { ...items.get(key), ...item };
+    const previous = items.get(key);
+    const merged = { ...previous, ...item };
     if (terminal) {
+      if (['function_call', 'custom_tool_call'].includes(item.type)) {
+        // A response snapshot cannot make a previously unsuccessful terminal
+        // call executable, even when the snapshot omits or contradicts status.
+        merged.status = finished.has(key) && previous?.status !== 'completed'
+          ? previous?.status : item.status ?? 'completed';
+      }
       finished.add(key);
-      if (['function_call', 'custom_tool_call'].includes(item.type)) merged.status = item.status ?? 'completed';
       for (const field of ['arguments', 'input']) {
         if (typeof item[field] !== 'string' || !item[field]) continue;
         let value = toolArguments.get(key);
@@ -141,7 +147,8 @@ export async function* guardClarificationStream(source, body) {
       if (started.has(key)) return;
       started.add(key);
       yield emit({ type: 'response.output_item.added', output_index: 0,
-        item: { ...item, status: 'in_progress', ...(item.type === 'function_call' ? { arguments: '' } : {}) } }, key);
+        item: { ...item, status: 'in_progress', ...(item.type === 'function_call' ? { arguments: '' } :
+          item.type === 'custom_tool_call' ? { input: '' } : {}) } }, key);
     }
     for (const entry of buffered) {
       if (!allowed.has(entry.key) || released.has(entry.key)) continue;
