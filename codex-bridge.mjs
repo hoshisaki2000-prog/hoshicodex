@@ -10,6 +10,7 @@ import { runTextTurn } from './text-runner.mjs';
 import { compactAt, compactAfterCalls } from './context-policy.mjs';
 import { agentThreads } from './agent-policy.mjs';
 import { randomUUID } from 'node:crypto';
+import { constants as osConstants } from 'node:os';
 import { normalizeUserInputQuestions, validateUserInputAnswers } from './user-input.mjs';
 import { upstreamRetryStatus } from './upstream-retry.mjs';
 import { copyUpstreamDiagnostics } from './upstream-errors.mjs';
@@ -17,6 +18,7 @@ import { copyUpstreamDiagnostics } from './upstream-errors.mjs';
 const clientInfo = { name: 'hoshicodex', title: 'HoshiCodex', version };
 class ReconnectTimeoutError extends Error {}
 class ContextCompactionError extends Error {}
+const processSignals = new Set(Object.keys(osConstants.signals));
 
 function validContextUsage(value) {
   return Number.isSafeInteger(value?.used) && value.used >= 0 &&
@@ -76,6 +78,11 @@ function denyRequest({ id, method }) {
 function answerStream(onEvent, details) {
   const parts = new Map();
   let visible = '';
+  let completedFinal;
+
+  function resetFinal() {
+    completedFinal = undefined;
+  }
 
   function partFor(id) {
     if (!parts.has(id)) parts.set(id, { id, text: '', phase: null, complete: false });
@@ -105,6 +112,7 @@ function answerStream(onEvent, details) {
     if (!id || !text) return;
     const part = partFor(id);
     if (part.complete) return;
+    if (part.phase !== 'commentary') resetFinal();
     part.text += text;
     publish(part);
   }
@@ -118,12 +126,17 @@ function answerStream(onEvent, details) {
     else if (item.phase) part.phase = item.phase;
     if (item.text) part.text = item.text;
     part.complete = complete;
+    if (part.phase !== 'commentary') {
+      resetFinal();
+      if (complete && part.phase === 'final_answer' && part.text.trim()) completedFinal = part.id;
+    }
     publish(part);
   }
 
   // Providers without phase metadata may send a preamble as ordinary text.
   // A subsequent tool call identifies it as progress, even in Chat mode.
   function beforeTool() {
+    resetFinal();
     for (const part of parts.values()) {
       if (part.phase || !part.text) continue;
       part.phase = 'commentary';
@@ -132,9 +145,8 @@ function answerStream(onEvent, details) {
     }
   }
 
-  const hasFinal = () => [...parts.values()].some(part =>
-    part.complete && part.phase === 'final_answer' && part.text.trim());
-  return { append, itemText, beforeTool, hasFinal };
+  const hasFinal = () => Boolean(completedFinal);
+  return { append, itemText, beforeTool, hasFinal, resetFinal };
 }
 
 function childEnv(home, codexHome) {
@@ -181,7 +193,9 @@ async function runWithAccess({ provider, ...turn }, rootAccess, legacyHostSocket
     await executeTurn({ ...turn, model: provider.model, sessionLimit: provider.sessionLimit, relay, rootAccess, legacyHostSocket });
   } catch (error) {
     if (error.name === 'AbortError' || error instanceof ReconnectTimeoutError || error instanceof ContextCompactionError) throw error;
-    throw relay.error || error;
+    const failure = relay.error || error;
+    if (error.cliExit) failure.cliExit = error.cliExit;
+    throw failure;
   } finally {
     relay.close();
   }
@@ -285,6 +299,7 @@ async function executeTurn({
   let progressRequest;
   let idleTimer;
   const userInputRequests = new Map();
+  const pendingTools = new Set();
   let turnTimer;
   let turnTimerStarted;
   let turnTimeRemaining = 30 * 60_000;
@@ -352,6 +367,7 @@ async function executeTurn({
         return true;
       },
     };
+    answer.resetFinal();
     userInputRequests.set(key, request);
     pauseTurnTimer();
     clearTimeout(startTimer);
@@ -458,6 +474,7 @@ async function executeTurn({
   }
 
   function startTurn(id, turnInput) {
+    answer.resetFinal();
     visibleProgress();
     clearTimeout(idleTimer);
     idleTimer = undefined;
@@ -724,6 +741,10 @@ async function executeTurn({
       turnId = params.turn.id;
     }
     if (!turnId || (params.turnId || params.turn?.id) !== turnId) return;
+    if (isToolItem(params.item)) {
+      if (method === 'item/started') pendingTools.add(params.item.id);
+      else if (method === 'item/completed') pendingTools.delete(params.item.id);
+    }
     if (params.item?.type === 'contextCompaction') {
       if (method === 'item/started') {
         if (!compacting) {
@@ -868,14 +889,36 @@ async function executeTurn({
       finish(new Error('无法处理 Codex 的响应。'), true);
     }
   });
-  const closed = new Promise(resolve => child.once('close', resolve));
+  const closed = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
   const capabilities = setMode ? { experimentalApi: true } : undefined;
   if (relay.failureSignal?.aborted) relayFailure();
   else {
     if (legacyHostSocket) send([relay.token, args]);
     send({ id: 1, method: 'initialize', params: { clientInfo, capabilities } });
   }
-  await closed;
+  const exit = await closed;
+  const hadPendingUserInputs = userInputRequests.size > 0;
+  // Some transports close cleanly after a complete final item without forwarding
+  // turn/completed. Accept only this turn's terminal answer, with no work pending.
+  if (!stopping && !failure && !relay.error && exit.code === 0 && !exit.signal &&
+      !compacting && !automaticCompaction && !hadPendingUserInputs && !pendingTools.size && answer.hasFinal()) {
+    stopping = true;
+  }
+  if (!stopping) {
+    const diagnostic = Object.freeze({
+      category: 'cli_exit',
+      transport: legacyHostSocket ? 'host' : rootAccess ? 'admin' : 'sandbox',
+      phase: compacting || automaticCompaction ? 'compaction' : hadPendingUserInputs ? 'user_input'
+        : pendingTools.size ? 'tool' : 'reply',
+      ...(Number.isSafeInteger(exit.code) ? { exitCode: exit.code } : {}),
+      ...(processSignals.has(exit.signal) ? { signal: exit.signal } : {}),
+    });
+    failure ||= compacting || automaticCompaction ? compactionFailure(undefined,
+      'Codex 在完成上下文压缩前退出。已完成的操作会保留，可以换新会话接续任务。')
+      : new Error('Codex 在完成回复前退出。已完成的操作会保留，请核对进度后继续。');
+    failure.cliExit = diagnostic;
+    console.warn('Codex 执行器提前退出', JSON.stringify(diagnostic));
+  }
   clearUserInputs();
   clearTimeout(idleTimer);
   setProgressRequest?.(null);
@@ -888,6 +931,4 @@ async function executeTurn({
   lines.close();
   details.finish(!!failure || !stopping);
   if (failure) throw failure;
-  if (!stopping) throw compacting || automaticCompaction ? compactionFailure(undefined,
-    'Codex 在完成上下文压缩前退出。已完成的操作会保留，可以换新会话接续任务。') : new Error('Codex 在完成回复前退出。');
 }
