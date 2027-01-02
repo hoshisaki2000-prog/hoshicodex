@@ -202,6 +202,38 @@ test('dedicated compact accepts JSON and normalizes compatible SSE completion in
   }
 });
 
+for (const suffix of ['', '\n', '\r\n']) {
+  test('dedicated compact accepts a complete SSE terminal event with EOF suffix ' + JSON.stringify(suffix), async t => {
+    const output = [{ type: 'compaction', encrypted_content: 'offline-checkpoint' }];
+    const f = await fixture(t, { respond: () => ({ type: 'text/event-stream',
+      chunks: ['data: ' + JSON.stringify({ type: 'response.completed', response: { output } }) + suffix] }) });
+    const relay = await f.relay();
+    const result = await f.send(relay, { path: '/responses/compact' });
+    assert.equal(result.status, 200);
+    assert.deepEqual(JSON.parse(result.text).output, output);
+    assert.equal(f.requests.length, 1);
+    assert.equal(relay.error, undefined);
+  });
+}
+
+for (const [label, event] of [
+  ['a terminal failure', JSON.stringify({ type: 'response.failed', response: {
+    error: { code: 'context_length_exceeded', message: 'private-upstream-echo' } } })],
+  ['an unfinished terminal event', '{"type":"response.completed","private":"unfinished'],
+  ['a partial summary', JSON.stringify({ type: 'response.output_text.delta', delta: 'private partial summary' })],
+]) {
+  test('dedicated compact rejects ' + label + ' at EOF without exposing upstream data', async t => {
+    const f = await fixture(t, { respond: () => ({ type: 'text/event-stream', chunks: ['data: ' + event] }) });
+    const relay = await f.relay();
+    const result = await f.send(relay, { path: '/responses/compact' });
+    assert.equal(result.status, 400);
+    assert.equal(relay.error.compactionFailure, true);
+    if (label === 'a terminal failure') assert.equal(relay.error.contextWindowExceeded, true);
+    assert.doesNotMatch(result.text, /private|unfinished/);
+    assert.equal(f.requests.length, 1);
+  });
+}
+
 test('the installed CLI summarizes gpt-6.3-astra in place and continues with normalized text-only summary requests',
   { timeout: 30000 }, async t => {
     const f = await fixture(t);

@@ -372,7 +372,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
         message.activity = '';
       } else if (event.type === 'status') {
         message.activity = event.text;
-        if (/重新连接 Codex|上游暂时不可用/.test(event.text)) phase('retry');
+        if (/重新连接 Codex|上游暂时不可用/.test(event.text) && job.source !== 'compact') phase('retry');
         else if (event.text === '正在等待模型继续' || event.text === '准备接续任务') phase('waiting');
       } else if (event.type === 'details') {
         const { policy, persistence, providerId, compactions, calls } = message.details;
@@ -424,6 +424,11 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
           if (latest && !latest.endedAt) {
             latest.failedAt = Date.now();
             latest.error = reason;
+            latest.failureCode = error.compactionTimeout ? 'timeout'
+              : error.compactionUnsupported ? 'unsupported'
+              : error.sessionTurnLimitExceeded ? 'session_limit'
+              : error.contextWindowExceeded ? 'context_limit'
+              : error.upstreamRetryExhausted ? 'retry_exhausted' : 'upstream_error';
           }
         }
         message.text += (message.text ? '\n\n' : '') + reason;

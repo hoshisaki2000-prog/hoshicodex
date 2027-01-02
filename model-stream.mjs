@@ -62,20 +62,43 @@ export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 10
 // HTTP connection open after response.completed, so waiting for EOF can hang.
 export async function* responseStream(stream, options) {
   let data = [];
+  function eventOf(value, ended = false) {
+    try { return JSON.parse(value); }
+    catch {
+      if (ended) throw interruptedResponse();
+      throw new ModelStreamError('模型服务返回了无效的流式数据，请检查接口协议。');
+    }
+  }
+  function completed(event) {
+    if (['response.failed', 'response.incomplete', 'error'].includes(event?.type)) options?.onFailure?.(event);
+    if (event?.type === 'response.completed') options?.onCompleted?.();
+    return ['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event?.type);
+  }
   for await (const line of modelLines(stream, options)) {
     if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
     if (line || !data.length) { yield line + '\n'; continue; }
     const value = data.join('\n');
     data = [];
     if (value === '[DONE]') { yield line + '\n'; return; }
-    let event;
-    try { event = JSON.parse(value); }
-    catch { throw new ModelStreamError('模型服务返回了无效的流式数据，请检查接口协议。'); }
-    if (['response.failed', 'response.incomplete', 'error'].includes(event?.type)) options?.onFailure?.(event);
     // Notify before publishing the final event delimiter. The CLI cannot report
     // this response's usage until it has consumed that complete SSE event.
-    if (event?.type === 'response.completed') options?.onCompleted?.();
+    const terminal = completed(eventOf(value));
     yield line + '\n';
-    if (['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event?.type)) return;
+    if (terminal) return;
   }
+  // Compatible gateways sometimes omit only the last empty delimiter. Accept
+  // their complete terminal event, but never mistake an EOF after partial text
+  // or tool arguments for a successful model response.
+  if (data.length) {
+    const value = data.join('\n');
+    if (value === '[DONE]' || completed(eventOf(value, true))) {
+      yield '\n';
+      return;
+    }
+  }
+  throw interruptedResponse();
+}
+
+function interruptedResponse() {
+  return Object.assign(new ModelStreamError('模型连接中断，请稍后重试。'), { streamInterrupted: true });
 }

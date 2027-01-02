@@ -8,14 +8,15 @@ export async function withUpstreamRetry(request, { signal, onRetry,
   attempts = retryPolicy.attempts, budgetMs = retryPolicy.budgetMs,
   state = { retries: 0 },
   now = Date.now, sleep = (ms, stop) => delay(ms, undefined, { signal: stop }),
+  deadline: requestDeadline, timeoutError = exhausted,
 } = {}) {
-  const deadline = now() + budgetMs;
+  const deadline = requestDeadline ?? now() + budgetMs;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     signal?.throwIfAborted();
     const remaining = deadline - now();
-    if (remaining <= 0) throw exhausted();
+    if (remaining <= 0) throw timeoutError();
     const limit = new AbortController();
-    const timer = setTimeout(() => limit.abort(exhausted()), remaining);
+    const timer = setTimeout(() => limit.abort(timeoutError()), remaining);
     const stop = signal ? AbortSignal.any([signal, limit.signal]) : limit.signal;
     try {
       return await request(stop);

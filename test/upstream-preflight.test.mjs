@@ -79,3 +79,32 @@ test('an empty or metadata-only response ending before generation is retryable',
     await assert.rejects(primeModelStream(Readable.from(chunks), failure), error => error.retryable === true);
   }
 });
+
+test('complete terminal events at EOF survive preflight without a final SSE delimiter', async () => {
+  for (const event of [
+    { type: 'response.completed', response: { status: 'completed', output: [] } },
+    { choices: [{ delta: {}, finish_reason: 'stop' }] },
+  ]) {
+    for (const suffix of ['', '\n', '\r\n']) {
+      const text = frame({ type: 'response.created' }) + 'data: ' + JSON.stringify(event) + suffix;
+      const upstream = Readable.from(Array.from(Buffer.from(text), byte => Buffer.from([byte])));
+      assert.equal(await collect(await primeModelStream(upstream, failure)), text);
+    }
+  }
+});
+
+test('a terminal failure at EOF retains its classification and an unfinished event remains retryable', async () => {
+  const upstream = Readable.from(['data: ' + JSON.stringify({ type: 'response.failed' })]);
+  await assert.rejects(primeModelStream(upstream, failure), /safe upstream failure/);
+  for (const tail of [
+    'data: ' + JSON.stringify({ type: 'response.created' }),
+    'data: ' + JSON.stringify({ type: 'response.output_text.delta', delta: 'private partial reply' }),
+    'data: {"type":"response.completed","private":"unfinished',
+  ]) {
+    await assert.rejects(primeModelStream(Readable.from([tail]), failure), error => {
+      assert.equal(error.retryable, true);
+      assert.doesNotMatch(error.message, /private|unfinished/);
+      return true;
+    });
+  }
+});
