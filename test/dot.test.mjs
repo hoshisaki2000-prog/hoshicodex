@@ -7,6 +7,7 @@ import { setImmediate as settle } from 'node:timers/promises';
 import { createDot } from '../dot.mjs';
 import { dotPreview } from '../dot-preview.mjs';
 import { ApiError } from '../http.mjs';
+import { upstreamDiagnostics, upstreamError } from '../upstream-errors.mjs';
 
 const start = Date.parse('2027-01-01T10:00:00+08:00'); // Friday in Beijing.
 const oneMinute = 60_000;
@@ -173,10 +174,32 @@ for (const [source, category, expected] of [
   });
 }
 
+test('Dot records trusted upstream diagnostics without exposing provider messages', async t => {
+  const source = upstreamError(400, { error: { code: 'session_request_limit_exceeded',
+    type: 'invalid_request_error', message: 'private-api-key private-user-prompt' } });
+  const f = fixture(t, { streamReply: async () => { throw source; } });
+  f.state.configured = true;
+  f.invoke('/send', { requestId:randomUUID(), prompt:'private-user-prompt' });
+  await settle();
+  const reply = f.page().messages.at(-1);
+  const [label, detail] = f.warnings[0];
+  assert.equal(label, 'Dot 回复失败');
+  assert.equal(detail.category, 'context_full');
+  assert.equal(reply.status, 'error');
+  const diagnostics = upstreamDiagnostics(source);
+  assert.ok(diagnostics);
+  for (const [key, value] of Object.entries(diagnostics)) {
+    assert.deepEqual(detail[key === 'category' ? 'upstreamCategory' : key], value);
+  }
+  assert.doesNotMatch(JSON.stringify([reply, f.warnings]), /private-/);
+});
+
 test('Dot does not expose unknown diagnostics or treat appended text as a trusted error', async t => {
   const f = fixture(t, { streamReply: async () => {
     const error = new Error('认证失败，请检查密钥。 private-api-key private-user-prompt');
     error.category = 'authentication';
+    error.upstreamCode = 'private-api-key';
+    error.upstreamDiagnostics = { upstreamCode:'private-api-key' };
     throw error;
   } });
   f.state.configured = true;

@@ -1,7 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { copyUpstreamDiagnostics, upstreamDiagnostics } from './upstream-errors.mjs';
 
 export const retryPolicy = Object.freeze({ attempts: 3, budgetMs: 60_000, maxDelayMs: 8_000,
   rateLimitAttempts: 5, rateLimitDelayMs: 2_000, maxRateLimitDelayMs: 60_000 });
+const previousFailures = new WeakMap();
 
 // Retry a single upstream request before its response is exposed. A successful
 // stream is never replayed here, and no workspace turn or tool is repeated.
@@ -13,18 +15,26 @@ export async function withUpstreamRetry(request, { signal, onRetry,
   deadline: requestDeadline, timeoutError = exhausted,
 } = {}) {
   const deadline = requestDeadline ?? now() + budgetMs;
+  let lastFailure = previousFailures.get(state);
+  const timeout = () => copyUpstreamDiagnostics(lastFailure, timeoutError());
+  const abortReason = () => signal.reason?.compactionTimeout || signal.reason?.upstreamRetryExhausted
+    ? copyUpstreamDiagnostics(lastFailure, signal.reason) : signal.reason;
   for (;;) {
-    signal?.throwIfAborted();
+    if (signal?.aborted) throw abortReason();
     const remaining = deadline - now();
-    if (remaining <= 0) throw timeoutError();
+    if (remaining <= 0) throw timeout();
     const limit = new AbortController();
-    const timer = setTimeout(() => limit.abort(timeoutError()), remaining);
+    const timer = setTimeout(() => limit.abort(timeout()), remaining);
     const stop = signal ? AbortSignal.any([signal, limit.signal]) : limit.signal;
     try {
       return await request(stop);
     } catch (error) {
-      if (signal?.aborted) throw signal.reason;
-      if (limit.signal.aborted) throw limit.signal.reason;
+      if (upstreamDiagnostics(error)) {
+        lastFailure = error;
+        previousFailures.set(state, error);
+      }
+      if (signal?.aborted) throw abortReason();
+      if (limit.signal.aborted) throw copyUpstreamDiagnostics(lastFailure, limit.signal.reason);
       if (!error.retryable) throw error;
       const count = state.retries + 1;
       const rateLimited = error.rateLimited === true;
@@ -41,8 +51,8 @@ export async function withUpstreamRetry(request, { signal, onRetry,
         ...(rateLimited ? { kind: 'rate_limit' } : {}) });
       try { await sleep(pause, stop); }
       catch (waitError) {
-        if (signal?.aborted) throw signal.reason;
-        if (limit.signal.aborted) throw limit.signal.reason;
+        if (signal?.aborted) throw abortReason();
+        if (limit.signal.aborted) throw copyUpstreamDiagnostics(lastFailure, limit.signal.reason);
         throw waitError;
       }
     } finally { clearTimeout(timer); }

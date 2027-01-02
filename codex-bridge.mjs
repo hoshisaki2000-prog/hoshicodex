@@ -12,6 +12,7 @@ import { agentThreads } from './agent-policy.mjs';
 import { randomUUID } from 'node:crypto';
 import { normalizeUserInputQuestions, validateUserInputAnswers } from './user-input.mjs';
 import { upstreamRetryStatus } from './upstream-retry.mjs';
+import { copyUpstreamDiagnostics } from './upstream-errors.mjs';
 
 const clientInfo = { name: 'hoshicodex', title: 'HoshiCodex', version };
 class ReconnectTimeoutError extends Error {}
@@ -511,7 +512,7 @@ async function executeTurn({
     if (!fallback && cause?.contextWindowExceeded) error.contextWindowExceeded = true;
     if (cause?.sessionTurnLimitExceeded) error.sessionTurnLimitExceeded = true;
     if (cause?.compactionUnsupported) error.compactionUnsupported = true;
-    return error;
+    return copyUpstreamDiagnostics(cause, error);
   }
 
   function contextRecoveryAvailable() {

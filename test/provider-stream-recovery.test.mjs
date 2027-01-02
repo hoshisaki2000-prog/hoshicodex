@@ -11,6 +11,7 @@ import { PassThrough, Readable, Writable } from 'node:stream';
 import { test } from 'node:test';
 import { createProviders, upstreamError } from '../providers.mjs';
 import { ApiError } from '../http.mjs';
+import { upstreamDiagnostics } from '../upstream-errors.mjs';
 
 const frame = event => 'data: ' + JSON.stringify(event) + '\n\n';
 const success = () => [frame({ type: 'response.output_text.delta', delta: 'Offline complete reply.' }),
@@ -18,7 +19,7 @@ const success = () => [frame({ type: 'response.output_text.delta', delta: 'Offli
 const requestBody = { model: 'untrusted-model', stream: true, input: [{ type: 'message', role: 'user',
   content: [{ type: 'input_text', text: 'Continue the offline task.' }] }] };
 
-async function fixture(t, respond) {
+async function fixture(t, respond, { protocol = 'responses' } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'hoshi-stream-recovery-'));
   const saved = process.env.PANEL_MASTER_FILE;
   process.env.PANEL_MASTER_FILE = join(home, 'master');
@@ -55,7 +56,7 @@ async function fixture(t, respond) {
   });
   syncBuiltinESMExports();
   const providers = createProviders(db, ApiError);
-  await providers.handle('POST', '/api/providers', { name: 'Offline stream provider', protocol: 'responses',
+  await providers.handle('POST', '/api/providers', { name: 'Offline stream provider', protocol,
     model: 'managed-model', apiKey: 'offline-test-key', baseUrl: 'https://1.1.1.1/v1' });
   const provider = providers.current();
   const relay = await provider.openRelay(t.signal);
@@ -179,6 +180,92 @@ test('rate-limit and quota classifications do not absorb per-session limits', ()
   assert.equal(rate.rateLimited, true);
   assert.equal(rate.retryable, true);
 });
+
+const sessionFailureCode = 'session_request_limit_exceeded';
+const sessionFailure = { code: sessionFailureCode, type: 'invalid_request_error',
+  message: 'private-upstream-message offline-test-key private-prompt',
+  headers: { authorization: 'Bearer offline-test-key', 'x-private': 'private-header-value' } };
+
+function captureSessionDiagnostics(t) {
+  const logs = [];
+  t.mock.method(console, 'warn', (...args) => logs.push(args));
+  return logs;
+}
+
+function assertSessionDiagnostics(error, { status, operation, logs }) {
+  assert.equal(error.sessionTurnLimitExceeded, true);
+  assert.equal(error.rateLimited, undefined);
+  assert.equal(error.quotaExceeded, undefined);
+  assert.notEqual(error.retryable, true);
+  assert.match(error.message, /回复次数上限/);
+  assert.doesNotMatch(error.message, /请求格式|private-|offline-test-key/);
+  const detail = upstreamDiagnostics(error);
+  assert.equal(detail.category, 'session_limit');
+  assert.equal(detail.httpStatus, status);
+  assert.equal(detail.upstreamCode, sessionFailureCode);
+  assert.equal(detail.operation, operation);
+  assert.equal(logs.length, 1);
+  const log = JSON.parse(logs[0].find(value => typeof value === 'string' && value.startsWith('{')));
+  assert.deepEqual(log, detail);
+  assert.doesNotMatch(JSON.stringify(logs), /private-|offline-test-key|Bearer|Continue the offline task|authorization/);
+}
+
+for (const protocol of ['responses', 'chat']) {
+  for (const [label, response] of [
+    ['top-level SSE error', { chunks: [frame({ ...sessionFailure, type: 'error' })] }],
+    ['wrapped SSE error', { chunks: [frame({ data: { error: sessionFailure } })] }],
+    ['nested HTTP 400 error', { status: 400, type: 'application/json',
+      chunks: [JSON.stringify({ error: { type: 'invalid_request_error', details: { innererror: sessionFailure } } })] }],
+    ['JSON-string HTTP 400 body', { status: 400, type: 'application/json',
+      chunks: [JSON.stringify({ body: JSON.stringify({ error: sessionFailure }) })] }],
+    ['HTTP 200 JSON error', { type: 'application/json', chunks: [JSON.stringify({ error: sessionFailure })] }],
+    ['HTTP 200 wrapped JSON error', { type: 'application/json',
+      chunks: [JSON.stringify({ data: { error: sessionFailure } })] }],
+  ]) {
+    test(protocol + ' ' + label + ' keeps the session-limit category, genuine code and safe logs without retries', async t => {
+      const logs = captureSessionDiagnostics(t);
+      const f = await fixture(t, () => response, { protocol });
+      const result = await f.send();
+      assert.equal(result.status, 400);
+      assert.match(result.text, /回复次数上限/);
+      assert.doesNotMatch(result.text, /请求格式|private-|offline-test-key/);
+      assert.equal(f.requests.length, 1);
+      assert.deepEqual(f.notices, []);
+      assertSessionDiagnostics(f.relay.error, { status: response.status || 200,
+        operation: protocol === 'chat' ? '/chat/completions' : '/responses', logs });
+    });
+  }
+
+  test(protocol + ' session limits after generated output retain classification and are never replayed',
+    { timeout: 5000 }, async t => {
+      const logs = captureSessionDiagnostics(t);
+      const source = new PassThrough();
+      source.write(frame(protocol === 'chat'
+        ? { choices: [{ index: 0, delta: { content: 'Already received content.' }, finish_reason: null }] }
+        : { type: 'response.output_item.added', item: {
+          type: 'function_call', call_id: 'once-only', name: 'write_file', arguments: '{}' } }));
+      const f = await fixture(t, () => ({ stream: source }), { protocol });
+      const response = await f.request();
+      assert.equal(response.status, 200);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      const marker = protocol === 'chat' ? 'Already received content.' : 'once-only';
+      let exposed = '';
+      while (!exposed.includes(marker)) {
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        exposed += decoder.decode(chunk.value, { stream: true });
+      }
+      source.end(frame({ ...sessionFailure, type: 'error' }));
+      try { while (!(await reader.read()).done) {} } catch { /* Chat closes its failed stream. */ }
+      finally { reader.releaseLock(); }
+      for (let index = 0; index < 20 && !f.relay.error; index++) await setImmediate();
+      assert.equal(f.requests.length, 1);
+      assert.deepEqual(f.notices, []);
+      assertSessionDiagnostics(f.relay.error, { status: 200,
+        operation: protocol === 'chat' ? '/chat/completions' : '/responses', logs });
+    });
+}
 
 test('a rate limit after exposed tool output never replays the pending model request', { timeout: 5000 }, async t => {
   const source = new PassThrough();
