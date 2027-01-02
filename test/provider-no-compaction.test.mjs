@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Readable, Writable } from 'node:stream';
-import { setTimeout as delay } from 'node:timers/promises';
+import timers, { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { ApiError } from '../http.mjs';
 import { createProviders } from '../providers.mjs';
@@ -212,12 +212,25 @@ for (const protocol of ['responses', 'chat']) {
 
   for (const [status, code] of [[401, 'context_length_exceeded'], [403, 'session_turn_limit_exceeded'], [429, 'rate_limit_exceeded']]) {
     test(protocol + ' authentication, access, and rate restrictions never request rollover, HTTP=' + status, async t => {
+      let clock = 0;
+      if (status === 429) {
+        t.mock.method(Date, 'now', () => clock);
+        t.mock.method(timers, 'setTimeout', async (ms, value, { signal } = {}) => {
+          signal?.throwIfAborted();
+          clock += ms;
+          return value;
+        });
+      }
       const f = await fixture(t, { protocol, respond: () => ({ status, headers: { 'retry-after': '61' },
         chunks: [JSON.stringify({ error: { code, message: 'private-upstream-error offline-test-key' } })] }) });
       const relay = await f.relay();
       assert.equal((await f.send(relay)).status, 400);
       assert.equal(relay.error.sessionRolloverRequired, undefined);
-      assert.equal(f.requests.length, 1);
+      assert.equal(f.requests.length, status === 429 ? 3 : 1);
+      if (status === 429) {
+        assert.equal(clock, 180_000);
+        assert.equal(relay.error.upstreamRetryExhausted, true);
+      }
       assert.doesNotMatch(JSON.stringify(f.logs), /private-upstream-error|offline-test-key/);
     });
   }
