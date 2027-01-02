@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { ApiError } from '../http.mjs';
 import { createWorkspace } from '../workspace.mjs';
+import { upstreamError } from '../upstream-errors.mjs';
 
 function fixture(t) {
   const base = mkdtempSync(join(tmpdir(), 'hoshicodex-member-policy-'));
@@ -53,7 +54,7 @@ function fixture(t) {
     });
     accounts.add(space);
     return {
-      space,
+      space, home,
       async request(path, body, method = body === undefined ? 'GET' : 'POST') {
         const response = { statusCode: 0, data: undefined,
           writeHead(status) { this.statusCode = status; },
@@ -438,6 +439,7 @@ test('compaction retries retain their phase and store a typed timeout without ex
 test('an ordinary failure cannot enable a handoff using request body flags', async t => {
   const f = fixture(t);
   const alice = f.open('alice');
+  await patch(alice, { readOnly: true });
   const { id } = await send(alice, 'original request');
   const first = await f.call(0);
   first.turn.onEvent({ type: 'thread', threadId: 'ordinary-thread' });
@@ -446,6 +448,83 @@ test('an ordinary failure cannot enable a handoff using request body flags', asy
   const previous = (await alice.request('chats/' + id)).messages.at(-1);
   await assert.rejects(send(alice, 'resume', { chatId: id, newSession: true,
     resumeFrom: previous.id, compactionFailed: true }), { status: 409 });
+  await send(alice, 'continue after the earlier failure', { chatId: id });
+  const resumed = await f.call(1);
+  assert.equal(resumed.turn.threadId, null);
+  assert.equal(resumed.turn.readOnly, true);
+  assert.deepEqual(resumed.turn.messages, [{ role: 'user', text: 'original request' }],
+    'legacy error text is not part of the clean handoff');
+  resumed.complete();
+});
+
+test('a failed upstream turn keeps the partial reply and restarts without its tool history', async t => {
+  const f = fixture(t);
+  const alice = f.open('failed-turn');
+  const { id } = await send(alice, 'Inspect the existing work.', { mode: 'plan' });
+  const task = await f.call(0);
+  task.turn.onEvent({ type: 'thread', threadId: 'old-cli-thread' });
+  task.turn.onEvent({ type: 'calls', calls: { count: 99 } });
+  task.turn.onEvent({ type: 'delta', text: 'The first verification passed.' });
+  task.turn.onEvent({ type: 'details', details: {
+    usage: { used: 123, limit: 500 },
+    activity: [
+      { kind: 'command', status: 'completed', output: 'tool-output-sentinel', command: 'command-sentinel' },
+      { kind: 'agent', status: 'interrupted', text: 'agent-log-sentinel' },
+    ],
+    changes: [
+      { path: 'src/result.js', diff: 'diff-sentinel' },
+      { path: 'api-key.txt', diff: 'hidden-diff' },
+    ],
+  } });
+  await send(alice, 'queued work', { chatId: id, followUp: 'queue' });
+  task.fail(upstreamError(400, { error: { code: 'upstream_error',
+    message: 'Gateway aborted the request.\nTrace 123: <diagnostic>.' } }));
+  await new Promise(setImmediate);
+  const saved = await alice.request('chats/' + id);
+  const previous = saved.messages.at(-1);
+  assert.equal(saved.chat.canCompact, false);
+  assert.equal(saved.chat.queue.length, 0);
+  assert.equal(previous.details.canceledQueue, 1);
+  assert.equal(previous.status, 'error');
+  assert.equal(previous.text, 'The first verification passed.');
+  assert.equal(previous.details.upstreamError.code, 'upstream_error');
+  assert.equal(previous.details.upstreamError.message, 'Gateway aborted the request.\nTrace 123: <diagnostic>.');
+
+  await alice.close();
+  const reopened = f.open('failed-turn');
+  const request = { requestId: randomUUID(), chatId: id, prompt: 'Continue the inspection.',
+    mode: 'plan', resumeFrom: previous.id, compactFirst: true };
+  await reopened.request('send', request);
+  assert.equal((await reopened.request('send', request)).id, id);
+  const { turn, fail } = await f.call(1);
+  assert.equal(f.calls.length, 2, 'queue cancellation and duplicate retry must not start more runs');
+  assert.equal(turn.threadId, null);
+  assert.equal(turn.readOnly, true);
+  assert.equal(turn.compactFirst, false);
+  assert.equal(turn.contextCalls, undefined);
+  assert.equal(turn.contextUsage, undefined);
+  assert.match(turn.instructions, /已完成的操作不要再执行/);
+  assert.deepEqual(turn.messages.slice(0, 2), [
+    { role: 'user', text: 'Inspect the existing work.' },
+    { role: 'assistant', text: 'The first verification passed.' },
+  ]);
+  const handoff = turn.messages.at(-1).text;
+  assert.match(handoff, /"completed":1.*"interrupted":1.*src\/result.js/);
+  assert.doesNotMatch(JSON.stringify(turn.messages), /sentinel|api-key|Gateway aborted|queued work/);
+  const db = new DatabaseSync(join(reopened.home, 'state', 'panel.sqlite'), { readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT threadId FROM chats WHERE id = ?').get(id).threadId, null,
+      'a crash before the new thread event must not restore the retired thread');
+  } finally { db.close(); }
+
+  fail(upstreamError(503, { error: { code: 'upstream_error', message: 'Another outage.' } }));
+  await new Promise(setImmediate);
+  await send(reopened, 'Continue again.', { chatId: id, mode: 'plan' });
+  const retried = await f.call(2);
+  assert.equal(retried.turn.threadId, null);
+  assert.equal(retried.turn.readOnly, true);
+  assert.equal(retried.turn.messages.at(-1).text, handoff, 'a failed attempt without progress keeps the earlier receipts');
+  retried.complete();
 });
 
 test('members can override effort per turn but cannot inject models or invalid preferences', { timeout: 3000 }, async t => {

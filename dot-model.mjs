@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { runTurn } from './codex-bridge.mjs';
+import { upstreamReply } from './upstream-errors.mjs';
 
 // Use the panel's official CLI and the same isolated, text-only path as a
 // connection check. Dot never needs an execution tool.
@@ -33,7 +34,7 @@ export async function streamDot({provider,instructions,messages,tasks=[],signal,
   } catch (error) {
     // The CLI bridge reports any canceled signal as AbortError. Preserve the
     // distinction between Dot's deadline and an explicit stop by the user.
-    if (timeout.aborted && !signal?.aborted) {
+    if (timeout.aborted && !signal?.aborted && !upstreamReply(error)) {
       throw new DOMException('模型回复超时，请稍后重试。','TimeoutError');
     }
     throw error;

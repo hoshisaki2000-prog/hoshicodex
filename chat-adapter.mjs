@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { modelLines, ModelStreamError } from './model-stream.mjs';
+import { modelLines, parseModelEvent, failedModelEvent, ModelStreamError } from './model-stream.mjs';
 import { isUpstreamFailure, ProviderError } from './upstream-errors.mjs';
 import { createClarificationCall, isUserInputCall } from './clarification.mjs';
 
@@ -124,24 +124,34 @@ export function toChat(body, tools = decodeTools(body)) {
 async function* chunks(upstream, options) {
   // Some compatible gateways return a single JSON completion despite stream=true.
   let raw = '';
+  let data = [], name;
   let streaming = false;
-  let finished = false;
+  const decode = () => parseModelEvent(data.join('\n'), name);
   for await (const line of modelLines(upstream, options)) {
+    if (line.startsWith('event:')) { name = line.slice(6).trim(); continue; }
     if (line.startsWith('data:')) {
       streaming = true;
-      const data = line.slice(5).trim();
-      if (data === '[DONE]') { if (!finished) throw invalid(); return; }
-      if (!data) continue;
-      const chunk = JSON.parse(data);
-      if (chunk.choices?.[0]?.finish_reason) finished = true;
-      yield chunk;
-      if (finished) return;
+      data.push(line.slice(5).replace(/^ /, ''));
     } else if (!streaming && (raw || line.trimStart().startsWith('{'))) {
       raw += line;
     }
+    if (line) continue;
+    if (data.length && data.join('\n').trim()) {
+      if (data.join('\n') === '[DONE]') throw invalid();
+      const chunk = decode();
+      yield chunk;
+      if (chunk?.choices?.[0]?.finish_reason || isUpstreamFailure(chunk)) return;
+    }
+    data = [];
+    name = undefined;
+  }
+  if (data.length && data.join('\n') !== '[DONE]') {
+    const chunk = decode();
+    yield chunk;
+    if (chunk?.choices?.[0]?.finish_reason || isUpstreamFailure(chunk)) return;
   }
   // Do not execute a partially received tool call after an unexpected disconnect.
-  if (streaming && !finished) throw invalid();
+  if (streaming) throw Object.assign(new ModelStreamError('模型连接中断，请稍后重试。'), { streamInterrupted: true });
   if (!streaming && raw) yield JSON.parse(raw);
 }
 
@@ -202,7 +212,13 @@ async function relay(upstream, res, model, tools, probe, options) {
   let finish;
   let tokens;
   for await (const chunk of chunks(upstream, options)) {
-    if (isUpstreamFailure(chunk)) throw options.onFailure?.(chunk) || invalid();
+    if (isUpstreamFailure(chunk)) {
+      const error = options.onFailure?.(chunk);
+      if (!error) throw invalid();
+      const failed = failedModelEvent(error, response);
+      emit(failed.type, { response: failed.response });
+      return;
+    }
     if (chunk.usage) tokens = chunk.usage;
     const choice = chunk.choices?.[0];
     if (!choice) continue;
@@ -269,7 +285,7 @@ export async function handleChat({ body, res, request, probe = false, onProgress
   res.once('close', cancel);
   try {
     if (res.destroyed) return;
-    if (upstream.statusCode !== 200) {
+    if (upstream.statusCode < 200 || upstream.statusCode >= 300) {
       const code = upstream.statusCode >= 400 && upstream.statusCode <= 599 ? upstream.statusCode : 502;
       res.writeHead(code, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: { message: '模型服务拒绝请求。', type: 'api_error' } }));
@@ -281,7 +297,7 @@ export async function handleChat({ body, res, request, probe = false, onProgress
     // Let the owning relay preserve phase deadlines and interrupted-stream
     // classification. Converting an aborted transport into response.failed
     // would hide a summary timeout after Chat has already emitted text.
-    if (error instanceof ProviderError || error instanceof ModelStreamError || error.compactionTimeout || error.upstreamRetryExhausted ||
+    if (error instanceof ProviderError || (onFailure && error instanceof ModelStreamError) || error.compactionTimeout || error.upstreamRetryExhausted ||
         ['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE', 'UND_ERR_SOCKET',
           'UND_ERR_BODY_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'ABORT_ERR'].includes(error.code) ||
         error.cause?.compactionTimeout) throw error;

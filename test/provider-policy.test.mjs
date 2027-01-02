@@ -272,8 +272,10 @@ test('a relay preserves semantic timeouts after pipeline closes the client strea
   upstream.write(': gateway heartbeat\n\n');
   await setImmediate();
   t.mock.timers.tick(1000);
-  for (let i = 0; i < 10 && !relay.failureSignal.aborted; i++) await setImmediate();
-  assert.equal(relay.failureSignal.aborted, true);
+  for (let i = 0; i < 10 && !relay.terminalError; i++) await setImmediate();
+  assert.equal(relay.failureSignal.aborted, false, 'the prior output can drain before the relay is stopped');
+  assert.equal(relay.error, relay.terminalError);
+  assert.equal(relay.error.upstreamOutputStarted, true);
   assert.match(relay.error.message, /长时间未返回有效进度/);
   assert.equal(upstream.destroyed, true);
   await done;

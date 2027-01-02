@@ -13,8 +13,31 @@ import { contextModes, hasFailedCompaction } from './context-policy.mjs';
 import { openSse, sendSse, endSse } from './sse.mjs';
 import { validateUserInputAnswers } from './user-input.mjs';
 import { concurrentTasks, defaultConcurrentTasks } from './task-policy.mjs';
+import { upstreamReply } from './upstream-errors.mjs';
 
 export const efforts = ['low', 'medium', 'high', 'xhigh', 'ultra'];
+
+const receiptKinds = new Set(['command', 'read', 'list', 'search', 'edit', 'web', 'image', 'tool', 'agent']);
+
+function retryReceipts(failedTurns) {
+  const toolCounts = { completed: 0, failed: 0, interrupted: 0, running: 0 };
+  const paths = new Set();
+  for (const { activity = [], changes = [] } of failedTurns) {
+    for (const event of activity) {
+      if (receiptKinds.has(event.kind) && Object.hasOwn(toolCounts, event.status)) toolCounts[event.status]++;
+    }
+    // Keep only small, scoped metadata from the latest changes. Tool arguments,
+    // output, diffs, and paths that may identify credentials stay in the panel.
+    for (const { path } of changes) {
+      if (typeof path !== 'string' || path.length > 160 ||
+          !/^(?:[\p{L}\d_][\p{L}\d_.-]*\/)*[\p{L}\d_][\p{L}\d_.-]*$/u.test(path) ||
+          /secret|passw|credential|token|key|auth|sk-|[a-z0-9]{24}|密码|密钥/i.test(path)) continue;
+      paths.add(path);
+    }
+  }
+  return paths.size || Object.values(toolCounts).some(Boolean)
+    ? { toolCounts, changedPaths: [...paths].slice(0,12) } : null;
+}
 
 // Each account owns this closure, its SQLite connection, jobs, Dot and CLI home.
 export function createWorkspace({ home, providers, ApiError, authenticated, updates, origin,
@@ -324,10 +347,9 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       message.details.lastProgress = { source: job.source, idleMs: message.details.endedAt - job.lastProgress,
         readOnly: job.readOnly };
     }
+    if (message.status === 'error') message.canCompact = false;
     const advance = !closing && (message.status === 'done' || job.interrupted);
-    if (!advance && queue.length) {
-      message.text += '\n\n已取消 ' + queue.length + ' 条排队消息，请重新发送。';
-    }
+    if (!advance && queue.length) message.details.canceledQueue = queue.length;
     saveMessage(message);
     const counts = changeCounts(message.details.changes);
     if (counts) db.prepare('UPDATE chats SET changeSummary = ? WHERE id = ?').run(JSON.stringify(counts), id);
@@ -458,6 +480,8 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       } else {
         message.status = 'error';
         if (error.sessionTurnLimitExceeded) message.details.sessionLimitReached = true;
+        const upstream = upstreamReply(error);
+        if (upstream) message.details.upstreamError = upstream;
         const safe = /^(?:Codex|[\u4e00-\u9fff，。 ])+$/.test(error.message);
         const reason = safe ? error.message : '生成回复失败，请重试。';
         if (error.compactionFailure) {
@@ -465,7 +489,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
           const latest = message.details.compactions?.at(-1);
           if (latest && !latest.endedAt) {
             latest.failedAt = Date.now();
-            latest.error = reason;
+            if (!upstream) latest.error = reason;
             latest.failureCode = error.compactionTimeout ? 'timeout'
               : error.compactionUnsupported ? 'unsupported'
               : error.sessionTurnLimitExceeded ? 'session_limit'
@@ -473,7 +497,7 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
               : error.upstreamRetryExhausted ? 'retry_exhausted' : 'upstream_error';
           }
         }
-        message.text += (message.text ? '\n\n' : '') + reason;
+        if (!upstream) message.text += (message.text ? '\n\n' : '') + reason;
       }
     } finally {
       clearTimeout(timer);
@@ -582,10 +606,15 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
     options.readOnly ||= preferences().readOnly;
     const policy = { effort: options.effort, fastMode: options.fastMode };
     options.provider = providers.current({ ...policy, onPolicyNotice: text => job.onEvent({ type: 'notice', text }) });
+    const id = chat?.id || randomUUID();
+    const previous = chat && latestMessage(id);
+    // A resumed CLI thread would send the failed turn's tool calls and outputs
+    // again. The chat stays intact while the next request gets a clean thread.
+    const recovering = previous?.status === 'error';
+    if (recovering) options.compactFirst = false;
     if (options.compactFirst && options.provider.contextPolicy?.mode === 'rollover') {
       throw new ApiError(409, '当前模型已关闭上下文压缩，请直接继续任务。');
     }
-    const id = chat?.id || randomUUID();
     // Read only this account's current chat, before inserting the new prompt.
     // Root CLI sessions are kept by the root worker, separately from sandbox
     // sessions. Carry scoped panel history when crossing execution boundaries.
@@ -601,18 +630,34 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       ORDER BY rowid DESC LIMIT 24`).all(id).reverse().map(row => ({
         role: row.role, text: promptWithFiles(row.text, JSON.parse(row.files || '[]')),
       })) : [];
-    if (textOnly || options.newSession || (chat?.execution || 'sandbox') !== context) {
+    if (recovering) {
+      // Repeated failed retries may contain no progress of their own. Retain
+      // receipts from earlier failures until a later turn actually completes.
+      const recentTurns = db.prepare(`SELECT status, text, details FROM messages
+        WHERE chatId = ? AND role = 'assistant' ORDER BY rowid DESC LIMIT 8`).all(id);
+      const firstOther = recentTurns.findIndex(turn => turn.status !== 'error');
+      const failures = (firstOther < 0 ? recentTurns : recentTurns.slice(0, firstOther))
+        .map(turn => ({ ...turn, details: JSON.parse(turn.details || '{}') }));
+      const partial = failures.find(turn => turn.details.upstreamError && turn.text.trim());
+      if (partial) history.push({ role: 'assistant', text: partial.text });
+      if (!textOnly) {
+        const receipts = retryReceipts(failures.map(turn => turn.details));
+        if (receipts) history.push({ role: 'assistant', text: '近期未完成任务的执行记录摘要，仅用于核对进度：\n' + JSON.stringify(receipts) });
+        const verify = '需要继续刚才失败的任务时，先用只读检查核对已有结果和当前状态。已完成的操作不要再执行；如果重做会产生副作用且无法确认上次是否执行成功，先请用户确认。';
+        options.instructions = [options.instructions, verify].filter(Boolean).join('\n\n');
+      }
+    }
+    if (textOnly || recovering || options.newSession || (chat?.execution || 'sandbox') !== context) {
       chat = chat ? { ...chat, threadId: null } : chat;
     }
     // This account's last model usage belongs to the resumed CLI context only.
     // Resolve it when a queued task actually starts, after any prior task ends.
-    const prior = chat?.threadId && db.prepare(`SELECT model, provider, details FROM messages
-      WHERE chatId = ? AND role = 'assistant' ORDER BY rowid DESC LIMIT 1`).get(id);
-    const priorDetails = prior && JSON.parse(prior.details || '{}');
-    if (prior && prior.model === options.provider.model && priorDetails.providerId === options.provider.id) {
-      options.contextUsage = priorDetails.usage;
-      options.contextCalls = priorDetails.calls;
-    } else if (prior) options.contextCalls = { count: 0 };
+    if (chat?.threadId && previous?.role === 'assistant') {
+      if (previous.model === options.provider.model && previous.details.providerId === options.provider.id) {
+        options.contextUsage = previous.details.usage;
+        options.contextCalls = previous.details.calls;
+      } else options.contextCalls = { count: 0 };
+    }
     const createdAt = Date.now();
     const message = {
       id: randomUUID(), role: 'assistant', text: '', images: [], files: [], status: 'running',
@@ -872,11 +917,11 @@ export function createWorkspace({ home, providers, ApiError, authenticated, upda
       if (job && messages.at(-1)?.id === job.message.id) messages[messages.length - 1] = liveMessage(job);
       // Missing usage in the latest assistant snapshot can mean compaction
       // cleared it. Older snapshots belong to the retired context window.
-      const last = messages.findLast(message => message.role === 'assistant')?.details;
+      const last = messages.findLast(message => message.role === 'assistant');
       const contextPolicy = job?.message.details.contextPolicy || (providers.configured()
         ? providers.current().contextPolicy : null) || { mode: 'compact', contextWindow: null };
-      return json(res, { chat: { ...publicChat(chat), usage: last?.usage || null, calls: last?.calls,
-        contextPolicy, canCompact: Boolean(chat.threadId) && contextPolicy.mode !== 'rollover' }, messages });
+      return json(res, { chat: { ...publicChat(chat), usage: last?.details.usage || null, calls: last?.details.calls,
+        contextPolicy, canCompact: Boolean(chat.threadId) && last?.status !== 'error' && contextPolicy.mode !== 'rollover' }, messages });
     }
     if (method === 'PATCH') return json(res, patchChat(chat, body));
     if (method === 'DELETE') {

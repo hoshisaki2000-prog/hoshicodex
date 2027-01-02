@@ -165,6 +165,7 @@ export async function runTextTurn({
     if (!terminal || !visible.trim()) throw new Error(failureMessage);
   } catch (error) {
     if (signal?.aborted) throw new DOMException('已停止生成。', 'AbortError');
+    if (relay?.terminalError) throw relay.terminalError;
     if (timeout.aborted) throw new Error('模型回复超时，请稍后重试。');
     if (relay?.error) throw relay.error;
     if ([failureMessage, '纯对话兼容模式只接受文本回复。', '纯对话回复过长，请缩短请求。'].includes(error.message)) throw error;

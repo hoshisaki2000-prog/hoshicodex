@@ -26,6 +26,7 @@ import { createDot } from './dot-ui.js';
 import { watchViewport } from './viewport.js';
 import { fetchJSON } from './fetch-json.js';
 import { compactAt, hasFailedCompaction } from './context-policy.mjs';
+import { formatUpstreamReply } from './upstream-errors.mjs';
 import { createUserInput } from './user-input.js';
 import { createRunningTasks } from './running-tasks.js';
 import { createKeyboardShortcuts } from './keyboard-shortcuts.js';
@@ -651,7 +652,7 @@ function watch(id) {
         return;
       }
       chat.running = false;
-      chat.canCompact ||= message.canCompact;
+      chat.canCompact = message.status !== 'error' && (chat.canCompact || message.canCompact);
       chat.queue = [];
       updateInfo();
       syncSend();
@@ -884,7 +885,7 @@ function updateInfo() {
   waiting.hidden = !count;
   if (count) waiting.replaceChildren(icon('queue'),count+' 条排队',icon('chevron'));
   const rollover = currentContextPolicy().mode === 'rollover';
-  if (rollover) compactNext.delete(chat?.id);
+  if (rollover || messages.at(-1)?.status === 'error') compactNext.delete(chat?.id);
   const pending = compactNext.has(chat?.id);
   status.hidden = !(pending || (prefs.local.showUsage && (usage?.used || chat?.calls?.count)));
   if (!status.hidden) {
@@ -1444,7 +1445,8 @@ function taskStatus(row, message) {
     history.append(el('summary','',items.length === 1 ? '上下文整理记录' : '上下文整理记录 · '+items.length+' 次'));
     for (const item of items) {
       const time = new Date(item.at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
-      const result = item.failedAt ? '失败 · '+item.error : item.endedAt ? '耗时 '+duration(item.endedAt-item.at) : '未完成';
+      const result = item.failedAt ? '失败'+(item.error ? ' · '+item.error : '') :
+        item.endedAt ? '耗时 '+duration(item.endedAt-item.at) : '未完成';
       history.append(el('p','',time+' · '+item.reason+' · '+result));
     }
     row.append(history);
@@ -1537,6 +1539,15 @@ function makeMessage(m, index, existingAnswer, existingInput) {
   }
   details.append(row,m);
   taskStatus(row,m);
+  const upstreamError = formatUpstreamReply(m.details.upstreamError);
+  if (upstreamError) {
+    const error = el('aside','upstream-error');
+    error.append(el('strong','','上游返回的错误'),el('pre','',upstreamError));
+    row.append(error);
+  }
+  if (m.details.canceledQueue) {
+    row.append(el('p','policy-notice','已取消 '+m.details.canceledQueue+' 条排队消息，请重新发送。'));
+  }
   const question = userInput.render(chat?.id,m);
   if (question) {
     if (question === existingInput) {
@@ -1591,7 +1602,7 @@ function makeMessage(m, index, existingAnswer, existingInput) {
     run.prepend('按方案执行');
     row.append(run);
   }
-  if (index === messages.length-1 && !m.details.sessionLimitReached && !hasFailedCompaction(m) &&
+  if (index === messages.length-1 && m.status !== 'error' && !m.details.sessionLimitReached && !hasFailedCompaction(m) &&
       ['blocked','stopped','failed'].includes(m.details.persistence?.state)) {
     const blocked = m.details.persistence.state === 'blocked';
     const label = blocked ? '补充信息并继续' : '继续持久任务';
@@ -1626,6 +1637,11 @@ function resumeOptions(message) {
     if (chat?.id !== id || messages.at(-1)?.id !== message.id || chat.running) return;
     dialog.close();
     return submit(prompt,[],false,[],message.mode || 'default',{compactFirst,resumeFrom:message.id,newSession});
+  }
+  if (message.status === 'error' && !prefs.textOnly) {
+    sheet.append(el('p','note','将在当前工作区启用新会话，带上近期文字和进度摘要。网页里的聊天和文件变更记录仍可查看。'));
+    option('arrowRight','换新会话继续',() => resume(false));
+    return;
   }
   if ((message.details.sessionLimitReached || hasFailedCompaction(message)) && !prefs.textOnly) {
     sheet.append(el('p','note',(hasFailedCompaction(message) ? '当前会话未能完成上下文压缩。' : '提供商仍拒绝当前会话。')+
@@ -1666,7 +1682,9 @@ function replyActions(m,index) {
       const version = navVersion;
       const images = await messageImages(prior);
       dialog.close();
-      if (version === navVersion) await submit(prior.text,images,false,prior.files || [],prior.mode || 'default');
+      if (version !== navVersion || messages.at(-1)?.id !== m.id) return;
+      await submit(prior.text,images,false,prior.files || [],prior.mode || 'default',
+        m.status === 'error' ? { compactFirst:false, resumeFrom:m.id } : undefined);
     });
   }
 }

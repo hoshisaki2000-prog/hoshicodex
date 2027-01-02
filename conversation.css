@@ -100,6 +100,15 @@
 #app.processing .page-title .live-dot { background: var(--accent); box-shadow: 0 0 0 3px var(--tint); }
 #messages .live-status:has(.live-label:empty) { display:none; }
 #messages .message-info + .turn-work { margin-top: -6px; }
+.upstream-error {
+  margin-top: 12px; padding: 12px 14px; border: 1px solid var(--border);
+  border-radius: 14px; background: var(--side); font-size: 13px;
+}
+.upstream-error > strong { color: var(--danger); font-weight: 560; }
+.upstream-error > pre {
+  margin: 4px 0 0; color: var(--text);
+  font: inherit; white-space: pre-wrap; overflow-wrap: anywhere;
+}
 .policy-notice,.persistence-status {
   display: flex; align-items: flex-start; gap: 7px; color: var(--muted);
   margin-top: 9px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere;

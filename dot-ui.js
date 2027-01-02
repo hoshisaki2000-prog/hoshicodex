@@ -1,4 +1,5 @@
 import { dotPreview } from './dot-preview.mjs';
+import { formatUpstreamReply } from './upstream-errors.mjs';
 
 export function createDot({ $, el, button, icon, action, api, report, toast, mobile, markdown, openSheet,
   option, copyText, streamURL, getChats, getPreferences, handoff }) {
@@ -311,7 +312,12 @@ export function createDot({ $, el, button, icon, action, api, report, toast, mob
       typing.setAttribute('aria-label','Dot 正在输入');
       typing.append(el('i'),el('i'),el('i'));
       body.append(typing);
-    } else body.append(el('span','',row.status === 'stopped' ? '回复已停止。' : '未收到回复。'));
+    } else if (!row.upstreamError) body.append(el('span','',row.status === 'stopped' ? '回复已停止。' : '未收到回复。'));
+    if (row.upstreamError) {
+      const error = el('aside','upstream-error');
+      error.append(el('strong','','上游报错'),el('pre','',formatUpstreamReply(row.upstreamError)));
+      body.append(error);
+    }
     if (!mine) entry.append(el('i','orb'));
     entry.append(body);
     if (row.status === 'running' || mine) return entry;

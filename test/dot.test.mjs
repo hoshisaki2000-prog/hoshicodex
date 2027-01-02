@@ -174,10 +174,11 @@ for (const [source, category, expected] of [
   });
 }
 
-test('Dot records trusted upstream diagnostics without exposing provider messages', async t => {
+test('Dot keeps partial text and the upstream error separate and redacts keys from both the page and logs', async t => {
   const source = upstreamError(400, { error: { code: 'session_request_limit_exceeded',
-    type: 'invalid_request_error', message: 'private-api-key private-user-prompt' } });
-  const f = fixture(t, { streamReply: async () => { throw source; } });
+    type: 'invalid_request_error', message: 'Original upstream message.\nKey: offline-test-key' } },
+    { secret: 'offline-test-key' });
+  const f = fixture(t, { streamReply: async ({ onText }) => { onText('Partial Dot reply.'); throw source; } });
   f.state.configured = true;
   f.invoke('/send', { requestId:randomUUID(), prompt:'private-user-prompt' });
   await settle();
@@ -186,12 +187,16 @@ test('Dot records trusted upstream diagnostics without exposing provider message
   assert.equal(label, 'Dot 回复失败');
   assert.equal(detail.category, 'context_full');
   assert.equal(reply.status, 'error');
+  assert.equal(reply.text, 'Partial Dot reply.');
+  assert.equal(reply.upstreamError.message, 'Original upstream message.\nKey: [redacted]');
+  assert.equal(reply.upstreamError.code, 'session_request_limit_exceeded');
   const diagnostics = upstreamDiagnostics(source);
   assert.ok(diagnostics);
   for (const [key, value] of Object.entries(diagnostics)) {
     assert.deepEqual(detail[key === 'category' ? 'upstreamCategory' : key], value);
   }
-  assert.doesNotMatch(JSON.stringify([reply, f.warnings]), /private-/);
+  assert.doesNotMatch(JSON.stringify([reply, f.warnings]), /offline-test-key/);
+  assert.doesNotMatch(JSON.stringify(f.warnings), /Original upstream message/);
 });
 
 test('Dot does not expose unknown diagnostics or treat appended text as a trusted error', async t => {

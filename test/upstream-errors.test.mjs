@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ProviderError, copyUpstreamDiagnostics, upstreamDiagnostics, upstreamError, isUpstreamFailure } from '../upstream-errors.mjs';
+import { ProviderError, copyUpstreamDiagnostics, upstreamDiagnostics, upstreamError, upstreamReply,
+  formatUpstreamReply, isUpstreamFailure } from '../upstream-errors.mjs';
 
 const privateMessage = 'private-prompt private-reply https://private.example.test/path?token=private-token';
 const sessionCodes = ['session_turn_limit_exceeded', 'session_request_limit_exceeded',
@@ -78,14 +79,15 @@ test('HTTP authentication and access failures keep their priority over session r
   }
 });
 
-test('ordinary format errors and diagnostic text alone cannot trigger session recovery', () => {
+test('unknown HTTP 400 errors retain their message without triggering session recovery', () => {
   for (const detail of [null, { error: { code: 'invalid_request_error', message: privateMessage } },
     { error: { message: 'session_turn_limit_exceeded' } },
     { error: { message: 'The prompt quoted session_turn_limit_exceeded as an example.' } }]) {
     const error = upstreamError(400, detail);
     assert.equal(error.sessionTurnLimitExceeded, undefined);
-    assert.match(error.message, /请求格式/);
-    assert.equal(upstreamDiagnostics(error).category, 'protocol');
+    assert.doesNotMatch(error.message, /请求格式/);
+    assert.equal(upstreamDiagnostics(error).category, detail?.error?.code ? 'protocol' : 'upstream_rejected');
+    assert.equal(upstreamReply(error).message, detail?.error?.message?.replace('private-token', '[redacted]'));
   }
 });
 
@@ -164,6 +166,7 @@ test('a safe wrapper preserves trusted diagnostics without copying private excep
   const target = new Error('safe wrapper');
   assert.equal(copyUpstreamDiagnostics(original, target), target);
   assert.deepEqual(upstreamDiagnostics(target), upstreamDiagnostics(original));
+  assert.deepEqual(upstreamReply(target), upstreamReply(original));
   assert.equal(target.sessionTurnLimitExceeded, undefined);
   assert.equal(target.message, 'safe wrapper');
 });
@@ -182,7 +185,7 @@ test('malformed, cyclic and deeply wrapped error payloads are bounded', () => {
   for (const code of [{ toString: null }, {}, [], ['private-prompt'], true, false]) {
     const error = upstreamError(400, { error: { code, message: privateMessage } });
     assert.equal(upstreamDiagnostics(error).upstreamCode, undefined);
-    assert.equal(upstreamDiagnostics(error).category, 'protocol');
+    assert.equal(upstreamDiagnostics(error).category, 'upstream_rejected');
   }
 });
 
@@ -197,4 +200,48 @@ test('successful gateway codes do not turn model lists or completed replies into
 test('numeric secrets are redacted in numeric upstream code fields', () => {
   const error = upstreamError(400, { error: { code: 12345678 } }, { secret: '12345678' });
   assert.equal(upstreamDiagnostics(error).upstreamCode, '[redacted]');
+});
+
+test('explicit upstream_error drives temporary retry despite generic request type or param', () => {
+  for (const status of [200, 400, 404, 422, 429, 502]) {
+    for (const inner of [{ code: 'upstream_error' }, { type: 'upstream_error' }, { status_code: 502 }]) {
+      const error = upstreamError(status, { type: 'error', error: { code: 'invalid_request_error',
+        type: 'invalid_request_error', message: 'Gateway request rejected.',
+        body: JSON.stringify({ ...inner, status: 'failed', param: 'reasoning.effort',
+          message: 'Upstream failed while checking the maximum context length.' }) } },
+      { stream: status === 200 });
+      assert.equal(error.retryable, true);
+      assert.equal(error.rejectedOption, undefined);
+      assert.equal(error.contextWindowExceeded, undefined);
+      assert.equal(error.rateLimited, undefined);
+      assert.equal(upstreamDiagnostics(error).category, 'provider_unavailable');
+      assert.equal(upstreamReply(error).message, 'Upstream failed while checking the maximum context length.');
+    }
+  }
+});
+
+test('upstream message preserves whitespace, punctuation and text beyond 4096 characters with secrets redacted', t => {
+  const logs = [];
+  t.mock.method(console, 'warn', (...args) => logs.push(args));
+  const secret = 'offline+provider/key';
+  const message = 'Request failed: “keep me”\n' + '.'.repeat(5000) +
+    '\nAuthorization: Bearer ' + secret + ' | ' + encodeURIComponent(secret) + ' | sk-0123456789abcdefghijk\n';
+  const error = upstreamError(502, { error: { code: 'upstream_error', message } }, { secret, log: true });
+  assert.equal(upstreamReply(error).message, 'Request failed: “keep me”\n' + '.'.repeat(5000) +
+    '\nAuthorization: Bearer [redacted] | [redacted] | [redacted]\n');
+  assert.match(formatUpstreamReply(upstreamReply(error)), /^HTTP 502 · code=upstream_error\n\nRequest failed:/);
+  assert.doesNotMatch(error.stack, /keep me/);
+  assert.doesNotMatch(JSON.stringify(logs), /keep me|Authorization|offline/);
+});
+
+test('message-only envelopes and plain-text HTTP errors retain their original wording', () => {
+  const message = '返回原文 Error: backend disconnected\nTrace ID = example';
+  for (const body of [message, { message }, { error: message }, { data: { message } }]) {
+    const error = upstreamError(502, body);
+    assert.equal(upstreamReply(error).message, message);
+    assert.equal(error.retryable, true);
+  }
+  assert.equal(isUpstreamFailure({ message }), true);
+  assert.equal(isUpstreamFailure({ type: 'overloaded', message }), true);
+  assert.equal(isUpstreamFailure({ status: 413, message }), true);
 });

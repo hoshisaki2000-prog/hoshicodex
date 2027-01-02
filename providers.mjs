@@ -10,13 +10,14 @@ import { Readable, Writable } from 'node:stream';
 import { finished, pipeline } from 'node:stream/promises';
 import { runTurn } from './codex-bridge.mjs';
 import { handleChat } from './chat-adapter.mjs';
-import { modelLines, responseStream, ModelStreamError } from './model-stream.mjs';
+import { modelLines, parseModelEvent, responseStream, ModelStreamError } from './model-stream.mjs';
 import { guardClarificationStream } from './clarification-stream.mjs';
 import { compactAt, compactAfterCalls, estimateCalls, defaultSessionLimit } from './context-policy.mjs';
 import { retryAfter, withUpstreamRetry } from './upstream-retry.mjs';
 import { primeModelStream } from './upstream-preflight.mjs';
 import { version } from './updates.mjs';
-import { ProviderError, upstreamError, upstreamDetail, upstreamDiagnostics, isUpstreamFailure } from './upstream-errors.mjs';
+import { ProviderError, upstreamError, upstreamDetail, upstreamDiagnostics, upstreamReply, formatUpstreamReply,
+  isUpstreamFailure } from './upstream-errors.mjs';
 export { upstreamError } from './upstream-errors.mjs';
 
 const blocked = new BlockList();
@@ -123,8 +124,8 @@ function requestProvider(target, key, path, body, signal, headers = {}, { header
         if (response.statusCode >= 400) {
           const errorTimer = setTimeout(() => response.destroy(new Error('timeout')), 5000);
           try {
-            detail = await parseBody(response, 65536);
-          } catch { /* Treat unrecognized errors as terminal. */ }
+            detail = await parseBody(response, 65536, true);
+          } catch { /* Preserve the HTTP status when the error body cannot be read. */ }
           finally { clearTimeout(errorTimer); }
         }
         let error = upstreamError(response.statusCode, detail, { secret: key, operation: path, log: true });
@@ -152,7 +153,7 @@ function requestProvider(target, key, path, body, signal, headers = {}, { header
   });
 }
 
-async function parseBody(stream, maxBytes) {
+async function parseBody(stream, maxBytes, errorBody = false) {
   let size = 0;
   const chunks = [];
   for await (const chunk of stream) {
@@ -160,9 +161,23 @@ async function parseBody(stream, maxBytes) {
     if (size > maxBytes) throw new ProviderError('请求或响应过大。');
     chunks.push(chunk);
   }
+  const text = Buffer.concat(chunks).toString('utf8');
+  if (errorBody && isEventStream(stream.headers?.['content-type'])) {
+    for (const frame of text.split(/\r?\n\r?\n/)) {
+      const lines = frame.split(/\r?\n/);
+      const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).replace(/^ /, '')).join('\n');
+      if (!data) continue;
+      const name = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
+      try {
+        const event = parseModelEvent(data, name);
+        if (isUpstreamFailure(event)) return event;
+      } catch { /* Continue looking for the provider's error frame. */ }
+    }
+  }
   try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    return JSON.parse(text);
   } catch {
+    if (errorBody) return text;
     throw new ProviderError('接口未返回有效数据，请检查接口地址和协议。');
   }
 }
@@ -207,11 +222,11 @@ async function compactResponse(upstream, { idleMs = 60_000, secret } = {}) {
   try {
     let result;
     if (isEventStream(upstream.headers['content-type'])) {
-      let data = [];
+      let data = [], name;
       function consume(value) {
         if (value === '[DONE]') return true;
         let event;
-        try { event = JSON.parse(value); }
+        try { event = parseModelEvent(value, name); }
         catch { throw new ProviderError('提供商未返回有效的上下文压缩数据，请检查接口协议。'); }
         if (isUpstreamFailure(event)) {
           throw failure(event);
@@ -221,9 +236,13 @@ async function compactResponse(upstream, { idleMs = 60_000, secret } = {}) {
       }
       for await (const line of modelLines(upstream, { idleMs })) {
         if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
-        if (line || !data.length) continue;
-        const value = data.join('\n'); data = [];
-        if (consume(value)) break;
+        if (line.startsWith('event:')) name = line.slice(6).trim();
+        if (line) continue;
+        if (data.length) {
+          const value = data.join('\n'); data = [];
+          if (consume(value)) break;
+        }
+        name = undefined;
       }
       if (data.length) consume(data.join('\n'));
     } else result = await parseBody(upstream, 16 * 1024 * 1024);
@@ -502,14 +521,11 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
     const error = streamError(event, options);
     if (compacting) compactionError(error);
     if (!primary) return error;
-    handle.error = error;
-    // Once generated output has been exposed, retrying could repeat tool work.
-    // Context errors are handled by the bridge's compaction recovery instead.
-    if (handle.error.retryable) {
-      handle.error.upstreamRetryExhausted = true;
-      failure.abort();
-      lifetime.abort();
+    if (options.outputStarted && !compacting) {
+      error.upstreamOutputStarted = true;
+      handle.terminalError ??= error;
     }
+    handle.error = handle.terminalError || error;
     return error;
   }
   const server = createServer((req, res) => {
@@ -529,8 +545,18 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
     let summaryLimit, summaryTimer;
     let sourceFailure;
     let responseStatus;
+    let outputStarted = false;
+    let textOnlyRequest = probe;
+    let blockedReplay = false;
+    function stopReplay() {
+      if (!primaryRequest || !handle.terminalError) return;
+      blockedReplay = true;
+      throw handle.terminalError;
+    }
     async function relay() {
+      stopReplay();
       const body = await parseBody(req, 48 * 1024 * 1024);
+      textOnlyRequest ||= body.tool_choice === 'none';
       const mainRequest = !probe && scope === 'main' && req.url === '/v1/responses';
       const nativeSummary = !probe && contextCompacting && primaryRequest && req.url === '/v1/responses';
       compactionRequest ||= nativeSummary;
@@ -552,7 +578,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       let summaryCompleted = false;
       const onCompleted = () => {
         summaryCompleted = true;
-        if (!privateSummary && primaryRequest && ((compactionRequest && handle.error?.compactionFailure) ||
+        if (!privateSummary && primaryRequest && !handle.terminalError && ((compactionRequest && handle.error?.compactionFailure) ||
             handle.error?.streamInterrupted)) handle.error = undefined;
         if (mainRequest && !contextCompacting) {
           snapshotPending = true;
@@ -669,6 +695,7 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
       const retryState = { retries: 0 };
       const post = (path, value) => withUpstreamRetry(
         async attemptSignal => {
+          stopReplay();
           // Count transport attempts, including retries and parameter negotiation.
           // A tool batch can produce many results in just one model request.
           if (mainRequest && !contextCompacting) {
@@ -684,16 +711,23 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
             path === '/responses/compact' ? { ...headers, accept: 'application/json' } : headers,
             compactionRequest ? { headerTimeoutMs: null } : undefined);
           responseStatus = upstream.statusCode;
-          return path.endsWith('/compact') ? compactResponse(upstream,
-            { idleMs: Math.max(1, requestDeadline - Date.now()), secret }) : primeModelStream(upstream,
-              event => streamError(event, { httpStatus: upstream.statusCode, secret, operation: path }));
+          if (path.endsWith('/compact')) {
+            return compactResponse(upstream, { idleMs: Math.max(1, requestDeadline - Date.now()), secret });
+          }
+          const source = await primeModelStream(upstream, event => {
+            const error = streamError(event, { httpStatus: upstream.statusCode, secret, operation: path });
+            error.retryAfterMs = retryAfter(upstream.headers['retry-after']);
+            return error;
+          });
+          outputStarted = source.outputStarted;
+          return source;
         },
         { signal: stop, state: retryState, deadline: requestDeadline,
           ...(compactionRequest ? { timeoutError: summaryTimeout } : {}),
           onRetry: detail => { if (primaryRequest) retryEvents.dispatchEvent(new CustomEvent('retry', { detail })); } });
       const streamOptions = { onProgress: primaryRequest ? onProgress : undefined,
         onFailure: event => {
-          const error = onFailure(event, compactionRequest, primaryRequest, { httpStatus: responseStatus, secret,
+          const error = onFailure(event, compactionRequest, primaryRequest, { httpStatus: responseStatus, secret, outputStarted,
             operation: profile.protocol === 'chat' ? '/chat/completions' : '/responses' });
           if (privateSummary) throw error;
           return error;
@@ -803,12 +837,16 @@ async function openRelay(profile, secret, signal, probe, instructions, send, cli
         publicError.sessionRolloverRequired = true;
       }
       if (compactionRequest && !noCompaction) compactionError(publicError);
-      if (primaryRequest) handle.error = publicError;
-      if (primaryRequest && (probe || (error instanceof ModelStreamError && !error.streamInterrupted) ||
-          error.upstreamRetryExhausted || error.compactionTimeout)) {
-        // A semantic timeout is terminal for this task. Interrupt the CLI so
-        // its stream retry cannot silently repeat the same wait. Text-only
-        // protocol failures are terminal too; never replay a rejected tool call.
+      if (primaryRequest && outputStarted && !compactionRequest && !blockedReplay) {
+        publicError.upstreamOutputStarted = true;
+        handle.terminalError ??= publicError;
+      }
+      if (primaryRequest) handle.error = handle.terminalError || publicError;
+      if (primaryRequest && (blockedReplay || probe || (textOnlyRequest && error instanceof ModelStreamError) ||
+          (!handle.terminalError && ((error instanceof ModelStreamError && !error.streamInterrupted) ||
+          error.upstreamRetryExhausted || error.compactionTimeout)))) {
+        // Text-only protocol errors cannot execute tools. Other failures
+        // after output must drain the current stream before ending the turn.
         failure.abort();
         lifetime.abort();
       }
@@ -1064,7 +1102,7 @@ export function createProviders(db, ApiError) {
       if (!answered) throw new ProviderError('接口已连接，但未收到模型回复。');
       return {ok:true, latencyMs:Date.now()-start, model:profile.model};
     } catch (error) {
-      if (error instanceof ProviderError) throw error;
+      if (error instanceof ProviderError || upstreamReply(error)) throw error;
       throw new ApiError(502,signal.aborted ? '连接超时，请稍后再试。' : '模型未返回有效回复，请检查接口协议和模型。');
     } finally {
       testing = false;
@@ -1114,7 +1152,8 @@ export function createProviders(db, ApiError) {
       }
       throw new ApiError(404,'提供商接口不存在。');
     } catch (error) {
-      if (error instanceof ProviderError) throw new ApiError(400,error.message);
+      const upstream = upstreamReply(error);
+      if (upstream || error instanceof ProviderError) throw new ApiError(400,formatUpstreamReply(upstream) || error.message);
       throw error;
     }
   }

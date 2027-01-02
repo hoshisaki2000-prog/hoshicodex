@@ -1,7 +1,7 @@
 import { streamDot } from './dot-model.mjs';
 import { dotPreview } from './dot-preview.mjs';
 import { dotFailure } from './dot-errors.mjs';
-import { upstreamDiagnostics } from './upstream-errors.mjs';
+import { upstreamDiagnostics, upstreamReply } from './upstream-errors.mjs';
 import { openSse, sendSse, endSse } from './sse.mjs';
 
 const defaults = {
@@ -39,15 +39,19 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
       seq INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, kind TEXT NOT NULL,
       text TEXT NOT NULL, createdAt INTEGER NOT NULL, requestId TEXT UNIQUE,
       chatId TEXT REFERENCES chats(id) ON DELETE CASCADE,
-      status TEXT NOT NULL DEFAULT 'done'
+      status TEXT NOT NULL DEFAULT 'done', upstreamError TEXT
     );
     CREATE TABLE IF NOT EXISTS dot_reminders (
       id TEXT PRIMARY KEY, text TEXT NOT NULL, nextAt INTEGER NOT NULL, repeat TEXT NOT NULL
     );
   `);
+  if (!db.prepare('PRAGMA table_info(dot_messages)').all().some(column => column.name === 'upstreamError')) {
+    db.exec('ALTER TABLE dot_messages ADD COLUMN upstreamError TEXT');
+  }
   const insert = db.prepare(`INSERT INTO dot_messages(role,kind,text,createdAt,requestId,chatId,status)
     VALUES (?,?,?,?,?,?,?)`);
   const update = db.prepare('UPDATE dot_messages SET text=?, status=? WHERE seq=?');
+  const finishReply = db.prepare('UPDATE dot_messages SET text=?, status=?, upstreamError=? WHERE seq=?');
   // Waiting questions only exist while their original Codex turn is live.
   db.exec("DELETE FROM dot_messages WHERE kind='question'");
   const removeQuestion = db.prepare("DELETE FROM dot_messages WHERE kind='question' AND requestId=?");
@@ -56,7 +60,7 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
     update.run(interruptedText(row.text),'stopped',row.seq);
   }
   const latest = db.prepare('SELECT max(seq) AS seq FROM dot_messages');
-  const history = db.prepare(`SELECT seq,role,kind,text,createdAt,chatId,status FROM dot_messages
+  const history = db.prepare(`SELECT seq,role,kind,text,createdAt,chatId,status,upstreamError FROM dot_messages
     WHERE seq < ? ORDER BY seq DESC LIMIT 51`);
   const unread = db.prepare(`SELECT count(*) AS total FROM dot_messages
     WHERE seq > ? AND role='assistant' AND status='done'`);
@@ -93,6 +97,8 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
     const messages = rows.slice(0,50).reverse();
     for (const row of messages) {
       if (row.chatId) row.text = dotPreview(row.text);
+      if (row.upstreamError) row.upstreamError = JSON.parse(row.upstreamError);
+      else delete row.upstreamError;
     }
     if (job) {
       const current = messages.find(row => row.seq === job.seq);
@@ -156,6 +162,7 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
   async function generate(turn, messages) {
     let timer;
     let status = 'done';
+    let upstream;
     const startedAt = Date.now();
     const signal = turn.controller.signal;
     try {
@@ -186,7 +193,8 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
           db.prepare('DELETE FROM dot_messages WHERE seq=?').run(turn.seq);
         } else {
           status = 'error';
-          turn.text = [turn.text.trimEnd(),failure.message].filter(Boolean).join('\n\n');
+          upstream = upstreamReply(error);
+          if (!upstream) turn.text = [turn.text.trimEnd(),failure.message].filter(Boolean).join('\n\n');
         }
       }
     } finally {
@@ -196,7 +204,7 @@ export function createDot({ home, db, providers, ApiError, uuid, readValue, save
         if (turn.stopReason === 'restart') turn.text = interruptedText(turn.text);
       }
       job = undefined;
-      update.run(turn.text,status,turn.seq);
+      finishReply.run(turn.text,status,status === 'error' && upstream ? JSON.stringify(upstream) : null,turn.seq);
       notify();
     }
   }

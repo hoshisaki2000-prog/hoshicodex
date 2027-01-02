@@ -12,10 +12,12 @@ import { test } from 'node:test';
 import { runTurn } from '../codex-bridge.mjs';
 import { createProviders } from '../providers.mjs';
 import { ApiError } from '../http.mjs';
+import { upstreamReply } from '../upstream-errors.mjs';
 
 const frame = event => 'data: ' + JSON.stringify(event) + '\n\n';
 
-test('the installed CLI recovers an interrupted text response without replaying a completed tool',
+for (const failure of ['disconnect', 'upstream_error']) {
+test('the installed CLI preserves exposed text and never replays an earlier tool after ' + failure,
   { timeout: 30000 }, async t => {
     const home = mkdtempSync(join(tmpdir(), 'hoshi-live-stream-'));
     mkdirSync(join(home, '.codex'));
@@ -53,7 +55,13 @@ test('the installed CLI recovers an interrupted text response without replaying 
           frame({ type: 'response.completed', response: { id: responseId, status: 'completed', output: [item],
             usage: { input_tokens: 1000, output_tokens: 10, total_tokens: 1010 } } }),
         );
+        if (attempt === 2 && failure === 'upstream_error') chunks.push(frame({
+          type: 'response.failed', response: { status: 'failed',
+            error: { code: 'upstream_error', message: 'Upstream provider returned 502.\nTrace: offline-42.' } },
+        }));
         const source = Readable.from((async function* () {
+          // A gateway can deliver text and failure in the same socket read.
+          if (attempt === 2 && failure === 'upstream_error') { yield chunks.join(''); return; }
           yield* chunks;
           // Let the CLI receive the partial text before the gateway drops EOF.
           if (attempt === 2) await delay(25);
@@ -77,9 +85,17 @@ test('the installed CLI recovers an interrupted text response without replaying 
     const providers = createProviders(db, ApiError);
     await providers.handle('POST', '/api/providers', { protocol: 'responses', model: 'gpt-5.4',
       name: 'offline recovery provider', apiKey: 'offline-test-key', baseUrl: 'https://1.1.1.1/v1' });
-    await runTurn({ home, cwd: home, provider: providers.current(), prompt: 'Finish the existing offline task once.',
-      signal: t.signal, onEvent(event) { events.push(event); } });
-    assert.equal(requests.length, 3);
+    await assert.rejects(runTurn({ home, cwd: home, provider: providers.current(),
+      prompt: 'Finish the existing offline task once.', signal: t.signal, onEvent(event) { events.push(event); },
+    }), error => {
+      assert.equal(error.upstreamOutputStarted, true);
+      if (failure === 'upstream_error') {
+        assert.equal(upstreamReply(error).code, failure);
+        assert.equal(upstreamReply(error).message, 'Upstream provider returned 502.\nTrace: offline-42.');
+      } else assert.equal(error.streamInterrupted, true);
+      return true;
+    });
+    assert.equal(requests.length, 2);
     assert.equal(readFileSync(checkpoint, 'utf8'), 'executed\n');
     for (const request of requests.slice(1)) {
       assert.equal(request.body.input.filter(item => item.type === 'function_call_output' && item.call_id === 'offline-call').length, 1);
@@ -87,6 +103,7 @@ test('the installed CLI recovers an interrupted text response without replaying 
     const commands = events.findLast(event => event.type === 'details').details.activity.filter(item => item.kind === 'command');
     assert.equal(commands.length, 1);
     assert.equal(commands[0].exitCode, 0);
-    assert.match(events.filter(event => event.type === 'delta').map(event => event.text).join(''), /Recovered offline task complete/);
+    assert.match(events.filter(event => event.type === 'delta').map(event => event.text).join(''), /Partial offline reply/);
     assert.doesNotMatch(JSON.stringify(events), /offline-test-key/);
   });
+}

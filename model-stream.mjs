@@ -1,4 +1,4 @@
-import { isUpstreamFailure } from './upstream-errors.mjs';
+import { isUpstreamFailure, upstreamDiagnostics } from './upstream-errors.mjs';
 
 // A gateway can keep sending SSE comments after generation has stopped. Socket
 // timeouts alone cannot detect that case. This limit applies to one model HTTP
@@ -9,8 +9,33 @@ export function isModelProgress(event) {
   if (typeof event?.type === 'string' && event.type.endsWith('.delta') && !event.delta) return false;
   return /^response\.(?:output_|content_part\.|function_call_arguments\.|custom_tool_call_input\.|reasoning|refusal\.|completed$)/.test(event?.type) ||
     (Array.isArray(event?.choices) && event.choices.some(choice =>
-      choice.finish_reason || choice.delta?.content || choice.delta?.reasoning_content ||
-      choice.delta?.reasoning || choice.delta?.tool_calls?.length));
+      choice.finish_reason || choice.delta?.content || choice.delta?.refusal || choice.delta?.reasoning_content ||
+      choice.delta?.reasoning || choice.delta?.tool_calls?.length || choice.message?.content ||
+      choice.message?.refusal || choice.message?.tool_calls?.length));
+}
+
+const failureEvents = new Set(['error', 'response.failed', 'response.incomplete']);
+
+export function parseModelEvent(payload, name) {
+  let event;
+  try { event = JSON.parse(payload); }
+  catch (error) {
+    if (failureEvents.has(name)) return { type: name, message: payload };
+    throw error;
+  }
+  if (failureEvents.has(name) && !isUpstreamFailure(event)) {
+    return typeof event === 'string' ? { type: name, message: event } : { ...event, type: name };
+  }
+  return event;
+}
+
+// Keep the full diagnostic on the relay instead of forwarding arbitrary
+// upstream fields to the CLI. This terminal frame drains already sent content.
+export function failedModelEvent(error, response = {}) {
+  const code = upstreamDiagnostics(error)?.upstreamCode || 'upstream_error';
+  return { type: 'response.failed', response: {
+    ...response, status: 'failed', error: { code: String(code), message: error.message },
+  } };
 }
 
 export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 1024 * 1024, onProgress } = {}) {
@@ -63,30 +88,39 @@ export async function* modelLines(stream, { idleMs = 300_000, maxBytes = 16 * 10
 // End at the protocol's terminal event. Several compatible gateways leave the
 // HTTP connection open after response.completed, so waiting for EOF can hang.
 export async function* responseStream(stream, options) {
-  let data = [];
+  let data = [], frame = [], name;
   function eventOf(value, ended = false) {
-    try { return JSON.parse(value); }
+    try { return parseModelEvent(value, name); }
     catch {
       if (ended) throw interruptedResponse();
       throw new ModelStreamError('模型服务返回了无效的流式数据，请检查接口协议。');
     }
   }
   function completed(event) {
-    if (isUpstreamFailure(event)) { options?.onFailure?.(event); return true; }
+    if (isUpstreamFailure(event)) {
+      const error = options?.onFailure?.(event);
+      if (error) {
+        const failure = failedModelEvent(error);
+        frame = ['event: response.failed', 'data: ' + JSON.stringify(failure)];
+      }
+      return true;
+    }
     if (event?.type === 'response.completed') options?.onCompleted?.();
     return ['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event?.type);
   }
   for await (const line of modelLines(stream, options)) {
     if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
-    if (line || !data.length) { yield line + '\n'; continue; }
+    if (line.startsWith('event:')) name = line.slice(6).trim();
+    if (line) { frame.push(line); continue; }
     const value = data.join('\n');
-    data = [];
-    if (value === '[DONE]') { yield line + '\n'; return; }
     // Notify before publishing the final event delimiter. The CLI cannot report
     // this response's usage until it has consumed that complete SSE event.
-    const terminal = completed(eventOf(value));
-    yield line + '\n';
+    const terminal = value === '[DONE]' || Boolean(data.length && value && completed(eventOf(value)));
+    yield frame.join('\n') + (frame.length ? '\n\n' : '\n');
     if (terminal) return;
+    data = [];
+    frame = [];
+    name = undefined;
   }
   // Compatible gateways sometimes omit only the last empty delimiter. Accept
   // their complete terminal event, but never mistake an EOF after partial text
@@ -94,7 +128,7 @@ export async function* responseStream(stream, options) {
   if (data.length) {
     const value = data.join('\n');
     if (value === '[DONE]' || completed(eventOf(value, true))) {
-      yield '\n';
+      yield frame.join('\n') + '\n\n';
       return;
     }
   }

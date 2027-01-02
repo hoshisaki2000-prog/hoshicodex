@@ -513,7 +513,8 @@ async function executeTurn({
     setProgressRequest?.(null);
     resolveProgress();
     clearTimeout(idleTimer);
-    failure = error;
+    failure = signal?.aborted || error instanceof ContextCompactionError
+      ? error : relay.terminalError || error;
     clearTimeout(compactTimer);
     clearTimeout(reconnectTimer);
     if (interrupt && turnId && child.stdin.writable) {
@@ -532,7 +533,7 @@ async function executeTurn({
     clearTimeout(reconnectTimer);
     reconnectTimer = undefined;
     // An earlier failed attempt must not replace a later error after recovery.
-    relay.error = undefined;
+    if (!relay.terminalError) relay.error = undefined;
     if (announce) {
       visibleProgress();
       onEvent({ type: 'status', text: '已重新连接，正在继续处理' });
@@ -586,7 +587,7 @@ async function executeTurn({
   function compactionFailure(nativeError, fallback, timedOut = false) {
     // Relay errors are already mapped to public messages. RPC messages and CLI
     // stderr are not safe diagnostics, so only inspect their typed error data.
-    const cause = relay.error;
+    const cause = relay.terminalError || relay.error;
     let message = fallback || '上下文压缩失败。已完成的操作会保留，可以换新会话接续任务。';
     // A hard timeout or disconnected CLI is the terminal cause, even when an
     // earlier recoverable upstream attempt left a diagnostic behind.
@@ -616,12 +617,12 @@ async function executeTurn({
   }
 
   function contextRecoveryAvailable() {
-    return !recovered || (relay.error?.preemptiveCompaction &&
-      (preemptiveRecoveryReady || (relay.error.nearCallLimit && relay.error.progressSinceCompact)));
+    return !relay.terminalError && (!recovered || (relay.error?.preemptiveCompaction &&
+      (preemptiveRecoveryReady || (relay.error.nearCallLimit && relay.error.progressSinceCompact))));
   }
 
   function beginRollover(reason) {
-    if (!noCompaction || stopping || userInputRequests.size) return false;
+    if (!noCompaction || stopping || relay.terminalError || userInputRequests.size) return false;
     // Wait for background PTY commands and child tasks before retiring their
     // owning app-server. A yielded exec receipt is not process completion.
     if (pendingTools.size || runningAgents) {
@@ -715,7 +716,7 @@ async function executeTurn({
         // original input after compaction, rather than a generic continuation.
         if (beginCompaction('对话上下文已满，正在压缩后继续', true)) return;
       }
-      return finish(turnError(error.data));
+      return finish(relay.error || turnError(error.data));
     }
     if (id === 1) {
       send({ method: 'initialized', params: {} });
@@ -851,7 +852,7 @@ async function executeTurn({
         // A missing terminal notification can otherwise leave a finished
         // thread looking busy until the thirty-minute turn limit.
         idleTimer = setTimeout(() => {
-          if (!failure && answer.hasFinal()) finish();
+          if (relay.terminalError || (!failure && answer.hasFinal())) finish();
           else finish(new Error('会话已空闲，未收到完整结果。请核对进度后继续。'));
         }, 5000);
       }
@@ -981,6 +982,8 @@ async function executeTurn({
         // Waiting is governed by the original active execution budget; late
         // main-model reconnect notices cannot impose a shorter tool deadline.
         if (waitingRollover) break;
+        if (relay.terminalError) return finish(compacting || automaticCompaction
+          ? compactionFailure(params.error) : relay.terminalError, Boolean(params.willRetry));
         if (params.willRetry) {
           if (!userInputRequests.size && !reconnectTimer) {
             onEvent({ type: 'status', text: '正在重新连接 Codex' });
@@ -996,6 +999,10 @@ async function executeTurn({
         // The main request can terminate after a relay failure has already
         // started waiting. Its late terminal event cannot cancel that handoff.
         if (waitingRollover && beginRollover(waitingRollover)) return;
+        if (relay.terminalError) {
+          for (const item of params.turn.items || []) answer.itemText(item, true);
+          return finish(compacting || automaticCompaction ? compactionFailure(params.turn.error) : relay.terminalError);
+        }
         if (params.turn.status === 'interrupted') return finish(aborted());
         if (params.turn.status !== 'completed') {
           if (compacting || automaticCompaction) return finish(compactionFailure(params.turn.error));
@@ -1017,9 +1024,9 @@ async function executeTurn({
 
   const abort = () => finish(aborted(), true);
   const relayFailure = () => {
-    if (noCompaction && relay.error?.sessionRolloverRequired && beginRollover()) return;
+    if (!relay.terminalError && noCompaction && relay.error?.sessionRolloverRequired && beginRollover()) return;
     finish(compacting || automaticCompaction ? compactionFailure()
-      : relay.error || new Error('模型连接中断，请稍后重试。'), true);
+      : relay.terminalError || relay.error || new Error('模型连接中断，请稍后重试。'), true);
   };
   const relayProgress = () => {
     if (stopping) return;
@@ -1060,7 +1067,20 @@ async function executeTurn({
     try {
       const message = JSON.parse(line);
       if (stopping) {
-        if (message.method === 'turn/completed' && message.params?.turn?.id === turnId) {
+        const params = message.params;
+        if (failure === relay.terminalError && failure?.upstreamOutputStarted &&
+            params?.threadId === activeThread && (params.turnId || params.turn?.id) === turnId) {
+          // The relay can observe a reconnect before stdout drains. Retain the
+          // text already generated for this turn while the CLI shuts down.
+          if (message.method === 'item/agentMessage/delta' || message.method === 'item/plan/delta') {
+            answer.append(params.itemId, params.delta);
+          } else if (['item/started', 'item/completed'].includes(message.method)) {
+            answer.itemText(params.item, message.method === 'item/completed');
+          } else if (message.method === 'turn/completed') {
+            for (const item of params.turn.items || []) answer.itemText(item, true);
+          }
+        }
+        if (message.method === 'turn/completed' && params?.turn?.id === turnId) {
           clearTimeout(interruptTimer);
           child.stdin.end();
         }
@@ -1100,7 +1120,7 @@ async function executeTurn({
     });
     failure ||= compacting || automaticCompaction ? compactionFailure(undefined,
       'Codex 在完成上下文压缩前退出。已完成的操作会保留，可以换新会话接续任务。')
-      : new Error('Codex 在完成回复前退出。已完成的操作会保留，请核对进度后继续。');
+      : relay.terminalError || new Error('Codex 在完成回复前退出。已完成的操作会保留，请核对进度后继续。');
     failure.cliExit = diagnostic;
     console.warn('Codex 执行器提前退出', JSON.stringify(diagnostic));
   }

@@ -11,7 +11,7 @@ import { PassThrough, Readable, Writable } from 'node:stream';
 import { test } from 'node:test';
 import { createProviders, upstreamError } from '../providers.mjs';
 import { ApiError } from '../http.mjs';
-import { upstreamDiagnostics } from '../upstream-errors.mjs';
+import { upstreamDiagnostics, upstreamReply } from '../upstream-errors.mjs';
 
 const frame = event => 'data: ' + JSON.stringify(event) + '\n\n';
 const success = () => [frame({ type: 'response.output_text.delta', delta: 'Offline complete reply.' }),
@@ -282,7 +282,12 @@ test('a rate limit after exposed tool output never replays the pending model req
   for (let i = 0; i < 20 && !f.relay.error; i++) await setImmediate();
   assert.equal(f.requests.length, 1);
   assert.equal(f.relay.error?.rateLimited, true);
-  assert.equal(f.relay.error?.upstreamRetryExhausted, true);
+  assert.equal(f.relay.terminalError, f.relay.error);
+  assert.equal(f.relay.error?.upstreamOutputStarted, true);
+  assert.equal(f.relay.error?.upstreamRetryExhausted, undefined);
+  assert.equal((await f.send()).status, 400);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.relay.failureSignal.aborted, true);
   assert.deepEqual(f.notices, []);
 });
 
@@ -316,6 +321,10 @@ for (const boundary of ['text', 'tool']) {
     assert.equal(f.relay.error?.streamInterrupted, true);
     assert.equal(f.relay.failureSignal.aborted, false);
     assert.doesNotMatch(f.relay.error.message, /private upstream|offline-test-key/);
+    assert.equal(f.relay.error, f.relay.terminalError);
+    assert.equal(f.relay.error.upstreamOutputStarted, true);
+    assert.equal((await f.send()).status, 400);
+    assert.equal(f.requests.length, 1);
   });
 }
 
@@ -335,4 +344,70 @@ test('a child stream reset leaves the main reply and its failure state independe
   assert.equal(main.status, 200);
   assert.match(main.text, /Offline complete reply/);
   assert.equal(f.requests.length, 2);
+});
+
+const originalUpstreamMessage = 'The backend closed the connection.\nTrace ID: offline-gateway.';
+
+for (const protocol of ['responses', 'chat']) {
+  test(protocol + ' retries upstream_error after metadata-only frames', { timeout: 8000 }, async t => {
+    const complete = protocol === 'chat'
+      ? [frame({ choices: [{ delta: { content: 'recovered' }, finish_reason: 'stop' }] })]
+      : success();
+    const metadata = protocol === 'chat'
+      ? [frame({ choices: [{ delta: { role: 'assistant' }, finish_reason: null }] })]
+      : [frame({ type: 'response.created' }),
+        frame({ type: 'response.output_item.added', item: { type: 'message', role: 'assistant', content: [] } }),
+        frame({ type: 'response.content_part.added', part: { type: 'output_text', text: '' } })];
+    const failure = 'event: error\n' + frame({ code: 'upstream_error', message: originalUpstreamMessage });
+    const f = await fixture(t, (_, attempt) => ({ chunks: attempt === 1 ? [...metadata, failure] : complete }), { protocol });
+    const result = await f.send();
+    assert.equal(result.status, 200);
+    assert.equal(f.requests.length, 2);
+    assert.deepEqual(f.notices.map(notice => notice.attempt), [2]);
+    assert.doesNotMatch(result.text, /Trace ID|response\.failed/);
+    assert.match(result.text, /response\.completed/);
+  });
+
+  test(protocol + ' drains partial output and preserves the exact failure even when they share an HTTP chunk', async t => {
+    const partial = protocol === 'chat'
+      ? { choices: [{ delta: { content: 'Partial text.' }, finish_reason: null }] }
+      : { type: 'response.output_text.delta', delta: 'Partial text.' };
+    const failure = { type: 'error', error: { code: 'upstream_error',
+      type: 'invalid_request_error', message: originalUpstreamMessage + ' Token=offline-test-key',
+      headers: { authorization: 'Bearer another-secret' } } };
+    const f = await fixture(t, () => ({ chunks: [frame(partial) + frame(failure)] }), { protocol });
+    const result = await f.send();
+    assert.equal(result.status, 200);
+    assert.match(result.text, /Partial text.*\n[\s\S]*response\.failed/);
+    assert.doesNotMatch(result.text, /Trace ID|offline-test-key|another-secret/);
+    assert.equal(f.relay.error, f.relay.terminalError);
+    assert.equal(f.relay.error.upstreamOutputStarted, true);
+    assert.equal(upstreamReply(f.relay.error).message, originalUpstreamMessage + ' Token=[redacted]');
+    assert.equal(f.relay.failureSignal.aborted, false);
+    assert.equal((await f.send()).status, 400);
+    assert.equal(f.requests.length, 1);
+    assert.deepEqual(f.notices, []);
+  });
+}
+
+test('plain-text HTTP 502 retains the provider message when Retry-After exceeds the existing budget', async t => {
+  const f = await fixture(t, () => ({ status: 502, headers: { 'retry-after': '30' }, type: 'text/plain',
+    chunks: [originalUpstreamMessage] }));
+  assert.equal((await f.send()).status, 400);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.relay.error.upstreamRetryExhausted, true);
+  assert.equal(upstreamReply(f.relay.error).message, originalUpstreamMessage);
+  assert.equal(upstreamReply(f.relay.error).httpStatus, 502);
+});
+
+test('a whitespace-fragmented JSON error envelope is preserved when the gateway omits the code', async t => {
+  const f = await fixture(t, () => ({ type: 'application/json', chunks: [
+    '{\n  "message": ',
+    JSON.stringify(originalUpstreamMessage),
+    '\n}\n',
+  ] }));
+  assert.equal((await f.send()).status, 400);
+  assert.equal(f.requests.length, 1);
+  assert.equal(upstreamReply(f.relay.error).message, originalUpstreamMessage);
+  assert.equal(f.relay.error.retryable, undefined);
 });
